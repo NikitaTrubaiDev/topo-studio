@@ -1,9 +1,11 @@
 import { createContext, useContext } from 'react'
 import { dictionaries, type Language, type Message } from './dictionaries'
 import type { Diagnostic } from '../solver/diagnostics'
+import { fromMillimeters, type LengthUnit } from '../solver/lengthUnits'
 import type { LoadCase } from '../solver/types'
 
 export const LanguageContext = createContext<Language>('en')
+export const LengthUnitContext = createContext<LengthUnit>('mm')
 
 export function formatSignificant(language: Language, value: number | undefined, digits = 4) {
   if (value === undefined) return '—'
@@ -45,6 +47,7 @@ export function translateDiagnostic(language: Language, issue: Diagnostic): stri
 
 export function useTranslation() {
   const language = useContext(LanguageContext)
+  const lengthUnit = useContext(LengthUnitContext)
   const dictionary = dictionaries[language]
   const t = (message: Message) => dictionary[message]
   const caseName = (load: LoadCase) => {
@@ -58,5 +61,6 @@ export function useTranslation() {
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }).format(value)
   const diagnostic = (issue: Diagnostic) => translateDiagnostic(language, issue)
-  return { t, language, caseName, diagnostic, number, significant, fixed }
+  const length = (mm?: number, digits = 5) => significant(mm === undefined ? undefined : fromMillimeters(mm, lengthUnit), digits)
+  return { t, language, caseName, diagnostic, number, significant, fixed, lengthUnit, length, lengthLabel: t(lengthUnit) }
 }

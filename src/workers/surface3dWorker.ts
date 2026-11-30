@@ -24,7 +24,7 @@ scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | Impl
         send({ type: data.type, surface }, [surface.vertices.buffer, surface.triangles.buffer])
       } else {
         const result = prepareImplicitExport(data.field, data.settings, data.resolution)
-        send({ type: data.type, result }, [result.stl, result.obj].filter(buffer => buffer !== undefined))
+        send({ type: data.type, result }, [result.stl, result.obj, result.threeMf].filter(buffer => buffer !== undefined))
       }
     } catch (error) {
       send({ type: 'error', ...(error instanceof CadTriangleBudgetError && { reason: 'triangle-budget' }) })

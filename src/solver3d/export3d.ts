@@ -1,5 +1,6 @@
 import { vertexNormals } from './marchingCubes'
 import { creaseGeometry3D, triangleNormal, type Surface3D } from './surface3d'
+import { storeZip } from './storeZip'
 import { isWatertight } from './surfaceValidation3d'
 
 export { isWatertight } from './surfaceValidation3d'
@@ -43,4 +44,29 @@ export function exportObj3D(mesh: Surface3D, skipValidation = false, creaseDegre
     lines.push(separateNormals ? `f ${a}//${i + 1} ${b}//${i + 2} ${c}//${i + 3}` : `f ${a}//${a} ${b}//${b} ${c}//${c}`)
   }
   return lines.join('\n') + '\n'
+}
+
+/** OBJ and 3MF share an outward, watertight surface at full coordinate precision. */
+export function export3mf3D(mesh: Surface3D, skipValidation = false) {
+  if (!skipValidation && !isWatertight(mesh)) throw new RangeError('3MF requires a watertight surface')
+  const { vertices, triangles } = mesh
+  const xml = '<?xml version="1.0" encoding="UTF-8"?>'
+  const model = [xml, '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+    '<resources><object id="1" type="model"><mesh><vertices>']
+  for (let i = 0; i < vertices.length; i += 3) {
+    model.push(`<vertex x="${vertices[i]}" y="${vertices[i + 1]}" z="${vertices[i + 2]}"/>`)
+  }
+  model.push('</vertices><triangles>')
+  for (let i = 0; i < triangles.length; i += 3) {
+    model.push(`<triangle v1="${triangles[i]}" v2="${triangles[i + 1]}" v3="${triangles[i + 2]}"/>`)
+  }
+  model.push('</triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
+  return storeZip([
+    ['[Content_Types].xml', xml + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>'],
+    ['_rels/.rels', xml + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Target="/3D/3dmodel.model" Id="model" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'],
+    ['3D/3dmodel.model', model.join('\n')],
+  ])
 }

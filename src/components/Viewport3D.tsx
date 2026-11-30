@@ -4,6 +4,7 @@ import {
   DirectionalLight, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
   MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Plane, Raycaster, Scene, SphereGeometry, Vector2, Vector3, WebGLRenderer,
 } from 'three'
+import { fromMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { brickMasks3D, caseColor3D, caseNumber, forceMagnitude3D, validForceMagnitude3D, type EditTool3D, type ForceVector3D } from '../solver3d/design3d'
 import { nodalField3D } from '../solver3d/mesh3d'
@@ -337,21 +338,25 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
   setSections: (values: number[]) => void
   grid: Grid3D
 }) {
-  const { t, fixed } = useTranslation()
+  const { t, length, lengthLabel, lengthUnit } = useTranslation()
   const id = useId()
   const limits = [grid.widthMm, grid.heightMm, grid.depthMm]
   return <div className="section-planes-3d" role="group" aria-label={t('sections3d')}>
-    {sections.map((value, i) => <div key={axes[i]} className="section-axis-3d">
-      <Tooltip message="hint3dSection"><label htmlFor={`${id}-${i}`}>{axes[i]}</label></Tooltip>
-      <input id={`${id}-${i}`} type="range" min="0" max="1" step="0.01" value={value}
-        aria-valuetext={`${fixed(value * limits[i], 1)} ${t('mm')}`}
-        onChange={event => setSections(sections.map((prior, axis) => axis === i ? event.target.valueAsNumber : prior))} />
-      <output>{fixed(value * limits[i], 1)} {t('mm')}</output>
-    </div>)}
+    {sections.map((value, i) => {
+      const limit = fromMillimeters(limits[i], lengthUnit)
+      const coordinate = `${length(value * limits[i])} ${lengthLabel}`
+      return <div key={axes[i]} className="section-axis-3d">
+        <Tooltip message="hint3dSection"><label htmlFor={`${id}-${i}`}>{axes[i]}</label></Tooltip>
+        <input id={`${id}-${i}`} type="range" min={0} max={limit} step={limit / 100} value={value * limit}
+          aria-valuetext={coordinate}
+          onChange={event => setSections(sections.map((prior, axis) => axis === i ? event.target.valueAsNumber / limit : prior))} />
+        <output>{coordinate}</output>
+      </div>
+    })}
   </div>
 }
 
-export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit }: {
+export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit, importedModel }: {
   active: boolean
   problem: SimpProblem3D
   density: Float64Array | undefined
@@ -365,6 +370,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   renderData?: ReturnType<typeof creaseGeometry3D>
   implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean; pending: boolean; mountingFace?: boolean;
     sections: number[]; showEditor: boolean }
+  importedModel?: boolean
   editor: Editor3D
 }) {
   const { t, significant, fixed } = useTranslation()
@@ -383,6 +389,9 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const refinementView = view === 'density'
   const showEdges = wireframe || refinementView
   const [showLoads, setShowLoads] = useState(!implicit)
+  useEffect(() => {
+    if (importedModel) { setShowSupports(true); setShowLoads(true) }
+  }, [importedModel])
   const [localSections, setSections] = useState([1, 1, 1])
   const sections = implicit?.sections ?? localSections
   const sectioned = sections.some(value => value < 1)
@@ -678,7 +687,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   return (
     <section className="panel viewport viewport-3d" aria-label={t('viewport')}>
       <div className="viewport-tools">
-        {!implicitView && <div className="segmented" role="group" aria-label={t('resultView')}>
+        {!implicit && <div className="segmented" role="group" aria-label={t('resultView')}>
           {choices.filter(([value]) => value !== 'density' || femType === 'adaptiveTet4').map(([value, label, tip]) => <Tooltip key={value} message={tip}>
             <button type="button" aria-pressed={mode === value} onClick={() => setMode(value)}>{t(label)}</button>
           </Tooltip>)}
@@ -688,7 +697,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
           <Tooltip message="hint3dCameraStandard"><button type="button" aria-pressed={cameraMode === 'standard'} onClick={() => setCameraMode('standard')}>{t('standard3d')}</button></Tooltip>
         </div>
       </div>
-      {(!implicitView || implicit?.showEditor) && <div className="viewport-tools">
+      {(!implicit || implicit.showEditor) && <div className="viewport-tools">
         <div className="segmented" role="group" aria-label={t('drawTools')}>
           {editTools.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
             <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
@@ -725,7 +734,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         </div>}
       </div>
       <div className="viewport-tools inspection-3d">
-        {!implicitView && <SectionPlanes3D sections={sections} setSections={setSections} grid={grid} />}
+        {!implicit && <SectionPlanes3D sections={sections} setSections={setSections} grid={grid} />}
         {!implicitView && (mode === 'voxels' || refinementView || showGhost) && <div className="mesh-threshold-3d">
           <Tooltip message="hint3dMeshThreshold">
             <label htmlFor="mesh-threshold-3d">{t('threshold')}</label>

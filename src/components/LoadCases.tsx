@@ -17,11 +17,12 @@ function LoadRow({ force, grid, editing, onEdit, onSave, onDelete }: {
   onSave: (force: ForceVector) => void
   onDelete: () => void
 }) {
-  const { t, significant } = useTranslation()
+  const { t, significant, length, lengthLabel } = useTranslation()
   const [invalid, setInvalid] = useState(false)
   const { node, fx, fy } = force
   const x = node % (grid.nelx + 1), y = Math.floor(node / (grid.nelx + 1))
-  const coordinates = `(${x}, ${y})`
+  const coordinates = grid.cellSizeMm === undefined ? `(${x}, ${y})`
+    : `(${length(x * grid.cellSizeMm)}, ${length(y * (grid.cellHeightMm ?? grid.cellSizeMm))}) ${lengthLabel}`
   return <li className="nodal-load">
     <div className="nodal-load-row">
       <button className="nodal-load-edit" type="button" aria-label={t('editForce').replace('{node}', coordinates)}

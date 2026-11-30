@@ -33,6 +33,7 @@ function boltPattern3D({ nelx, nely, nelz }: Grid3D) {
 }
 
 export function boltBracketBores3D(grid: Grid3D) {
+  if (grid.nely < 3 || grid.nelz < 3) return []
   const { y, z, radius, flange } = boltPattern3D(grid)
   const hx = grid.widthMm / grid.nelx, hy = grid.heightMm / grid.nely, hz = grid.depthMm / grid.nelz
   return [y, grid.nely - y].flatMap(cy => [z, grid.nelz - z].map(cz => ({
@@ -65,10 +66,15 @@ export function makePreset3D(
     for (let z = 0; z <= nz; z++) for (let x = 0; x <= nx; x++) {
       if (x <= pad || x >= nx - pad) fix(x, 0, z, x <= pad)
     }
-    const start = Math.ceil(nx * 0.15), end = nx - start
+    const start = Math.min(Math.floor(nx / 2), Math.ceil(nx * 0.15)), end = nx - start
     for (let z = 0; z <= nz; z++) for (let x = start; x <= end; x++) {
       load(x, ny, z, -100 / ((end - start + 1) * (nz + 1)))
     }
+  } else if (ny < 3 || nz < 3) {
+    // At low transverse resolution there are too few cells for distinct bolt bores.
+    for (let z = 0; z <= nz; z++) for (let y = 0; y <= ny; y++) fix(0, y, z)
+    for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) solid[elementIndex(grid, 0, y, z)] = 1
+    load(nx, midY, midZ, -100)
   } else {
     const { y: boltY, z: boltZ, radius: hole, flange } = boltPattern3D(grid)
     const boss = hole + Math.max(1, nz * 0.07)

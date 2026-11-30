@@ -103,8 +103,8 @@ function paint(
 
   const { grid, passive } = problem
   const { nelx, nely } = grid
-  const { cell, left, bottom } = layout
-  const top = bottom - nely * cell
+  const { cell, cellY = cell, left, bottom } = layout
+  const top = bottom - nely * cellY
   const point = (x: number, y: number) => canvasPoint(layout, x, y)
   const deformedPoint = (node: number) => nodePoint(layout, grid, node, positions)
   const palette = stress || mode === 'stress' ? stressPalette : densityPalette
@@ -114,7 +114,7 @@ function paint(
   }
 
   ctx.fillStyle = '#141d25'
-  ctx.fillRect(left, top, nelx * cell, nely * cell)
+  ctx.fillRect(left, top, nelx * cell, nely * cellY)
 
   if (mode === 'cad') {
     ctx.save()
@@ -186,14 +186,14 @@ function paint(
       }
       rasterCtx.putImageData(image, 0, 0)
       ctx.imageSmoothingEnabled = overlays.smooth
-      ctx.drawImage(offscreen, left, top, nelx * cell, nely * cell)
+      ctx.drawImage(offscreen, left, top, nelx * cell, nely * cellY)
     }
   }
 
   ctx.lineWidth = 1
   ctx.strokeStyle = '#607c89'
   if (positions) ctx.setLineDash([4, 4])
-  ctx.strokeRect(left, top, nelx * cell, nely * cell)
+  ctx.strokeRect(left, top, nelx * cell, nely * cellY)
   ctx.setLineDash([])
 
   if (overlays.passive) {
@@ -336,7 +336,7 @@ export function Viewport({
   activeCase: LoadCase
   onChange: (design: Design) => void
 }) {
-  const { t, caseName, number, significant, fixed } = useTranslation()
+  const { t, length, lengthLabel, caseName, number, significant, fixed } = useTranslation()
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rasterRef = useRef<Raster | null>(null)
   const stroke = useRef<{ problem: SimpProblem; original: SimpProblem; last: Point; nodes: Set<number> } | null>(null)
@@ -389,7 +389,7 @@ export function Viewport({
   }, [mode, previewFrame, caseIndex])
   const displacement = deformation ? previewFrame?.displacements[deformation.index] : undefined
   const peak = Math.sqrt(deformation?.peak ?? 0)
-  const autoScale = peak > 1e-12 ? 0.15 * Math.max(nelx, nely) * (grid.cellSizeMm ?? 1) / peak : 1
+  const autoScale = peak > 1e-12 ? 0.15 * Math.max(nelx * (grid.cellSizeMm ?? 1), nely * (grid.cellHeightMm ?? grid.cellSizeMm ?? 1)) / peak : 1
   const magnification = deformationPercent / 100 * autoScale
   const positions = useMemo(() => displacement ? deformedNodes(grid, displacement, magnification) : undefined,
     [grid, displacement, magnification])
@@ -619,11 +619,11 @@ export function Viewport({
           }}
           onPointerCancel={event => { finishAim(event, false); finish(false) }}
           onLostPointerCapture={event => { finishAim(event, false); finish(false) }} />
-        <div className="field-caption">{number(nelx)} × {number(nely)} {t('elements')} · {significant(nelx * (grid.cellSizeMm ?? 1), 5)} × {significant(nely * (grid.cellSizeMm ?? 1), 5)} {t('mm')}</div>
+        <div className="field-caption">{number(nelx)} × {number(nely)} {t('elements')} · {length(nelx * (grid.cellSizeMm ?? 1))} × {length(nely * (grid.cellHeightMm ?? grid.cellSizeMm ?? 1))} {lengthLabel}</div>
         {isBrush && hover && hoverGrid && inside(hoverGrid) && (tool === 'bolt' ? [brushExtent('bolt', radius), radius] : [radius])
           .map((ring, index) => <div key={index} className={`brush-cursor brush-${tool}`} style={{
             left: hover[0], top: hover[1],
-            width: ring * layout.cell * 2, height: ring * layout.cell * 2,
+            width: ring * layout.cell * 2, height: ring * (layout.cellY ?? layout.cell) * 2,
           }} />)}
         {cursorPoint && <div className={`node-cursor${aim ? '' : ' node-preview'}`} style={{
           left: cursorPoint[0], top: cursorPoint[1], borderColor: aim ? caseColor(activeCaseIndex) : undefined,

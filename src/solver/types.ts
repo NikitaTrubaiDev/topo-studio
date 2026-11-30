@@ -1,9 +1,11 @@
-/** Square elements, numbered left to right and bottom to top. */
+/** Rectangular elements, numbered left to right and bottom to top. */
 export interface Grid {
   nelx: number
   nely: number
   /** Side length in mm. Defaults to 1 for element counts without a physical scale. */
   cellSizeMm?: number
+  /** Y pitch in mm. Defaults to the X pitch for older square grids. */
+  cellHeightMm?: number
   /** Plane-stress thickness in mm. Defaults to 1 for legacy solver callers. */
   thicknessMm?: number
 }

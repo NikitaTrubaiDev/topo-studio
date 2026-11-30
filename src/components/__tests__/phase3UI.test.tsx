@@ -61,6 +61,8 @@ it.each(languages)('provides the full set of localized engineering tooltips in %
     'tipCompliance', 'tipSafety', 'tipP95Safety', 'tipDeflection', 'tipMass', 'tipChange',
     'tipIteration', 'tipVolume', 'tipTime', 'tipPeakStress',
     'tipInspect', 'tipVoid', 'tipSolid', 'tipBolt', 'tipErase', 'tipSupports', 'tipLoads',
+    'tipCadFileUnit', 'tipCadMask', 'tipClearCad', 'tipClearCadMask', 'tipExport3mf', 'tipExportDxf',
+    'tipExportStl2d', 'tipExportSvg', 'tipHeight', 'tipImport2d', 'tipImport3d', 'tipLengthUnit', 'tipProportionalGrid',
   ] satisfies Message[]
   expect(Object.keys(messages).sort()).toEqual(Object.keys(dictionaries.en).sort())
   expect(Object.keys(messages).filter(key => key.startsWith('tip')).sort()).toEqual(expectedTips.sort())

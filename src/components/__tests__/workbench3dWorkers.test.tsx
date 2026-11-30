@@ -68,7 +68,8 @@ function preview(worker: ManualWorker, extra: Partial<Preview3D> = {}) {
 }
 
 function button(label: string) {
-  return Array.from(mount.querySelectorAll('button')).find(button => button.textContent?.includes(label))!
+  const scope = label.startsWith('.') ? mount.querySelector('dialog')! : mount
+  return Array.from(scope.querySelectorAll('button')).find(button => button.textContent?.includes(label))!
 }
 
 it.each(['1e155', '1e-200'])('rejects %s N in both the magnitude editor and an existing nodal load', value => {
@@ -138,9 +139,10 @@ it.each(['hex8', 'tet4'])('keeps the solver engine control active after completi
   expect(engine.dataset.engine).toBe('wasm')
 })
 
-it('cancels superseded surface jobs and downloads both formats using the cached validation', () => {
+it('cancels superseded surface jobs and downloads all formats using the cached validation', () => {
   const serializeStl = vi.spyOn(exports3D, 'exportStl3D')
   const serializeObj = vi.spyOn(exports3D, 'exportObj3D')
+  const serialize3mf = vi.spyOn(exports3D, 'export3mf3D')
   const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
   preview(ManualWorker.instances[0])
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
@@ -165,10 +167,11 @@ it('cancels superseded surface jobs and downloads both formats using the cached 
   expect(button('.STL').disabled).toBe(true)
   act(() => latest.onmessage?.({ data: { ...event, requestId: latestRequest.requestId } }))
   expect(button('.STL').disabled || button('.OBJ').disabled).toBe(false)
-  act(() => { button('.STL').click(); button('.OBJ').click() })
+  act(() => { button('.STL').click(); button('.OBJ').click(); button('.3MF').click() })
   expect(serializeStl).toHaveBeenCalledExactlyOnceWith(surface, true)
   expect(serializeObj).toHaveBeenCalledExactlyOnceWith(surface, true)
-  expect(download).toHaveBeenCalledTimes(2)
+  expect(serialize3mf).toHaveBeenCalledExactlyOnceWith(surface, true)
+  expect(download).toHaveBeenCalledTimes(3)
   expect(latest.postMessage).toHaveBeenCalledTimes(1)
 })
 
@@ -194,14 +197,15 @@ it('exports the organic level set directly and cancels superseded export resolut
   const latest = ManualWorker.instances.at(-1)!
   expect(first.terminate).toHaveBeenCalled()
   expect(latest.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 128 }))
-  const stl = new ArrayBuffer(84), obj = new TextEncoder().encode('# OBJ').buffer
-  const data = { type: 'implicit-export', result: { triangles: 4, vertices: 4, valid: { stl: true, obj: true }, stl, obj } } as const
+  const stl = new ArrayBuffer(84), obj = new TextEncoder().encode('# OBJ').buffer, threeMf = new ArrayBuffer(22)
+  const data = { type: 'implicit-export', result: { triangles: 4, vertices: 4, valid: { stl: true, obj: true }, stl, obj, threeMf } } as const
   act(() => first.onmessage?.({ data }))
   expect(button('.STL').disabled).toBe(true)
   act(() => latest.onmessage?.({ data }))
-  act(() => { button('.STL').click(); button('.OBJ').click() })
+  act(() => { button('.STL').click(); button('.OBJ').click(); button('.3MF').click() })
   expect(download.mock.calls).toEqual([
     [stl, 'stl', 'model/stl', 'topostudio-implicit'], [obj, 'obj', 'model/obj', 'topostudio-implicit'],
+    [threeMf, '3mf', 'model/3mf', 'topostudio-implicit'],
   ])
 })
 
@@ -297,7 +301,8 @@ it('keeps edited adaptive loads at the same normalized position when height chan
     height.blur()
   })
   const next = preview(ManualWorker.instances.at(-1)!).problem
-  expect([prior.grid.nely, next.grid.nely]).toEqual([12, 16])
+  expect(next.grid.nely).toBeGreaterThan(prior.grid.nely)
+  expect(next.grid.nelx * next.grid.nely * next.grid.nelz).toBeLessThanOrEqual(24 * 12 * 8)
   const oldLoad = prior.loadCases[0].forces[0], newLoad = next.loadCases[0].forces[0]
   expect(newLoad.node).not.toBe(oldLoad.node)
   expect(newLoad.fy).toBe(-123)

@@ -4,22 +4,24 @@ import { nodeIndex, type Grid, type NodalForce, type SimpProblem, type Support }
 export type Point = [number, number]
 export type CanvasLayout = ReturnType<typeof canvasLayout>
 
-export function canvasLayout(width: number, height: number, { nelx, nely }: Grid) {
-  const cell = Math.min(Math.max(1, width - 68) / nelx, Math.max(1, height - 82) / nely)
-  return { cell, left: (width - nelx * cell) / 2, bottom: (height + nely * cell) / 2 + 3 }
+export function canvasLayout(width: number, height: number, { nelx, nely, cellSizeMm = 1, cellHeightMm = cellSizeMm }: Grid) {
+  const aspect = cellHeightMm / cellSizeMm
+  const cell = Math.min(Math.max(1, width - 68) / nelx, Math.max(1, height - 82) / (nely * aspect))
+  const cellY = cell * aspect
+  return { cell, ...(cellY !== cell && { cellY }), left: (width - nelx * cell) / 2, bottom: (height + nely * cellY) / 2 + 3 }
 }
 
-export function canvasPoint({ left, bottom, cell }: CanvasLayout, x: number, y: number): Point {
-  return [left + x * cell, bottom - y * cell]
+export function canvasPoint({ left, bottom, cell, cellY = cell }: CanvasLayout, x: number, y: number): Point {
+  return [left + x * cell, bottom - y * cellY]
 }
 
-export function gridPoint({ left, bottom, cell }: CanvasLayout, [x, y]: Point): Point {
+export function gridPoint({ left, bottom, cell, cellY = cell }: CanvasLayout, [x, y]: Point): Point {
   const snap = (coordinate: number) => {
     // Remove floating-point drift at cell edges and at the midpoint between nodes.
     const halfCell = Math.round(coordinate * 2) / 2
     return Math.abs(coordinate - halfCell) < 1e-10 ? halfCell : coordinate
   }
-  return [snap((x - left) / cell), snap((bottom - y) / cell)]
+  return [snap((x - left) / cell), snap((bottom - y) / cellY)]
 }
 
 export function nearestNode(grid: Grid, [x, y]: Point): number {

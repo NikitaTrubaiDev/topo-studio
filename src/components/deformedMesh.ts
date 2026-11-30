@@ -3,13 +3,13 @@ import { nodeIndex, type Grid } from '../solver/types'
 export const DEFORMED_DENSITY_THRESHOLD = 0.05
 
 export function deformedNodes(grid: Grid, displacement: Float64Array, magnification: number): Float64Array {
-  const { nelx, nely, cellSizeMm = 1 } = grid
+  const { nelx, nely, cellSizeMm = 1, cellHeightMm = cellSizeMm } = grid
   const positions = new Float64Array(displacement.length)
   for (let y = 0; y <= nely; y++) {
     for (let x = 0; x <= nelx; x++) {
       const offset = 2 * nodeIndex(grid, x, y)
       positions[offset] = x + displacement[offset] * magnification / cellSizeMm
-      positions[offset + 1] = y + displacement[offset + 1] * magnification / cellSizeMm
+      positions[offset + 1] = y + displacement[offset + 1] * magnification / cellHeightMm
     }
   }
   return positions

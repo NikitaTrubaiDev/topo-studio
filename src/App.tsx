@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { ConvergenceChart, type Sample } from './components/ConvergenceChart'
 import { Controls } from './components/Controls'
 import { Engineering } from './components/Engineering'
-import { LanguageContext, useTranslation } from './i18n'
+import { LanguageContext, LengthUnitContext, useTranslation } from './i18n'
 import { dictionaries, languages, type Language } from './i18n/dictionaries'
 import { Viewport, type ViewMode } from './components/Viewport'
 import { LoadCases } from './components/LoadCases'
@@ -14,11 +14,20 @@ import { initialPhysicalDensity } from './solver/density'
 import { addLoadCase, attachmentError, hasFreeLoad, loadCaseIndex, recordDesign, redoDesign, replaceLoadCase, supportError, undoDesign, type Design, type DesignHistory } from './solver/design'
 import { defaultParams, makePreset, materials, printableBellcrankPivot } from './solver/presets'
 import { getDiagnostic, type Diagnostic } from './solver/diagnostics'
-import { loadProject, projectGrid, saveProject, type Settings } from './solver/project'
+import { loadProject, projectGrid, resolutions, saveProject, type Settings } from './solver/project'
+import { lengthUnits, type LengthUnit } from './solver/lengthUnits'
+import { importDrawing2D, rasterizeDrawing2D } from './solver/import2d'
 import { ManufacturingDensity } from './solver/manufacturing'
 import type { TimedSnapshot, WorkerCommand, WorkerEvent } from './workers/protocol'
 
 const initialHistory: DesignHistory = { past: [], future: [] }
+
+function preserveDrawingVoid(design: Design, drawingMask?: Uint8Array): Design {
+  if (!drawingMask) return design
+  const solid = design.passive?.solid?.map((bit, e) => drawingMask[e] ? 0 : bit)
+  const voidMask = drawingMask.map((bit, e) => bit || design.passive?.void?.[e] || 0)
+  return { ...design, passive: { solid, void: voidMask } }
+}
 
 type RunState = 'ready' | 'running' | 'pausing' | 'paused' | 'stepping' | 'complete' | 'error'
 
@@ -26,6 +35,7 @@ const initialSettings: Settings = {
   preset: 'mbb', resolution: '48 × 16', material: 'steel', widthMm: 120, thicknessMm: 10, params: defaultParams,
 }
 const languageKey = 'topostudio-language'
+const lengthUnitKey = 'topostudio-length-unit'
 const Workbench3D = lazy(() => import('./components/Workbench3D'))
 const ImplicitWorkbench3D = lazy(() => import('./components/ImplicitWorkbench3D'))
 const workbenchTabs = [
@@ -62,6 +72,15 @@ export default function App() {
       return 'en'
     }
   })
+  const [lengthUnit, setLengthUnit] = useState<LengthUnit>(() => {
+    try {
+      const saved = localStorage.getItem(lengthUnitKey)
+      return lengthUnits.find(value => value === saved) ?? 'mm'
+    } catch { return 'mm' }
+  })
+  useEffect(() => {
+    try { localStorage.setItem(lengthUnitKey, lengthUnit) } catch { /* Storage may be disabled. */ }
+  }, [lengthUnit])
   useEffect(() => {
     document.documentElement.lang = language
     document.title = `TopoStudio · ${dictionaries[language][description]}`
@@ -72,9 +91,9 @@ export default function App() {
   }, [solverBlocked, tab, visited])
 
   const workbenches = { planar: Workbench, fem: Workbench3D, implicit: ImplicitWorkbench3D }
-  return <LanguageContext.Provider value={language}>
+  return <LanguageContext.Provider value={language}><LengthUnitContext.Provider value={lengthUnit}>
     <WorkbenchHeader tab={tab} setTab={setTab} description={description} language={language} setLanguage={setLanguage}
-      transport={<div className="transport-slot" ref={setTransportSlot} />} />
+      lengthUnit={lengthUnit} setLengthUnit={setLengthUnit} transport={<div className="transport-slot" ref={setTransportSlot} />} />
     {workbenchTabs.map(([mode]) => {
       const Pane = workbenches[mode]
       const selected = mode === tab
@@ -88,15 +107,17 @@ export default function App() {
         </div>}
       </div>
     })}
-  </LanguageContext.Provider>
+  </LengthUnitContext.Provider></LanguageContext.Provider>
 }
 
-function WorkbenchHeader({ tab, setTab, description, language, setLanguage, transport }: {
+function WorkbenchHeader({ tab, setTab, description, language, setLanguage, lengthUnit, setLengthUnit, transport }: {
   tab: WorkbenchTab
   setTab: (value: WorkbenchTab) => void
   description: typeof workbenchTabs[number][2]
   language: Language
   setLanguage: (value: Language) => void
+  lengthUnit: LengthUnit
+  setLengthUnit: (value: LengthUnit) => void
   transport?: ReactNode
 }) {
   const { t } = useTranslation()
@@ -123,6 +144,12 @@ function WorkbenchHeader({ tab, setTab, description, language, setLanguage, tran
       </Tooltip>)}
     </div>
     {transport}
+    <Tooltip message="tipLengthUnit">
+      <select className="length-unit-switcher" aria-label={t('lengthUnit')} value={lengthUnit}
+        onChange={event => setLengthUnit(event.target.value as LengthUnit)}>
+        {lengthUnits.map(unit => <option key={unit} value={unit}>{t(unit)}</option>)}
+      </select>
+    </Tooltip>
     <div className="segmented language-switcher" role="group" aria-label={t('language')}>
       {languages.map(value => <button key={value} type="button" aria-pressed={language === value}
         onClick={() => setLanguage(value)}>{value.toUpperCase()}</button>)}
@@ -137,6 +164,8 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
   const loadRequest = useRef(0)
   const projectFile = useRef<HTMLInputElement>(null)
   const [settings, setSettings] = useState(initialSettings)
+  const drawingFile = useRef<HTMLInputElement>(null)
+  const [drawingStatus, setDrawingStatus] = useState<'cadReading' | 'cadDrawingError'>()
   const [runState, setRunState] = useState<RunState>('ready')
   const [frame, setFrame] = useState<TimedSnapshot>()
   const [samples, setSamples] = useState<Sample[]>([])
@@ -151,9 +180,17 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
   const workerRef = useRef<Worker | null>(null)
   const paintRequest = useRef<number | undefined>(undefined)
   const queued = useRef<TimedSnapshot | undefined>(undefined)
-  const presetProblem = useMemo(() => makePreset(
-    settings.preset, projectGrid(settings), settings.params, materials[settings.material],
-  ), [settings])
+  const drawing = settings.drawing
+  const drawingMask = useMemo(() => drawing ? rasterizeDrawing2D(drawing, resolutions[settings.resolution]).passiveVoid : undefined,
+    [drawing, settings.resolution])
+  const drawingFraction = useMemo(() => drawingMask
+    ? drawingMask.reduce((total, bit) => total + Number(!bit), 0) / drawingMask.length : 1, [drawingMask])
+  const presetProblem = useMemo(() => {
+    const grid = projectGrid(settings), material = materials[settings.material]
+    if (!drawing || !drawingMask) return makePreset(settings.preset, grid, settings.params, material)
+    return { grid, material, params: { ...settings.params, symmetry: 'none' as const, volFrac: settings.params.volFrac * drawingFraction },
+      supports: [], loadCases: [{ id: 'imported', name: drawing.name, generatedNumber: 1, forces: [] }], passive: { void: drawingMask } }
+  }, [settings, drawing, drawingMask, drawingFraction])
   const design = history.present
   const problem = useMemo(() => ({ ...presetProblem, ...design }), [presetProblem, design])
   const activeCase = problem.loadCases[Math.max(0, loadCaseIndex(problem.loadCases, selectedCaseId))]
@@ -232,8 +269,16 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
   }
 
   function changeSettings(value: Settings) {
+    if (value.drawing && value.resolution !== settings.resolution) {
+      try { rasterizeDrawing2D(value.drawing, resolutions[value.resolution]) }
+      catch { setDrawingStatus('cadDrawingError'); return }
+    }
+    loadRequest.current++
+    setDrawingStatus(undefined)
     reset()
-    if (value.preset !== settings.preset || value.resolution !== settings.resolution) {
+    const next = projectGrid(value)
+    if (value.drawing !== drawing || value.preset !== settings.preset || value.resolution !== settings.resolution
+      || next.nelx !== grid.nelx || next.nely !== grid.nely) {
       setHistory(initialHistory)
       setSelectedCaseId(undefined)
     }
@@ -245,10 +290,12 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
     try {
       const loaded = loadProject(await file.text())
       if (request !== loadRequest.current) return
+      const mask = loaded.settings.drawing && rasterizeDrawing2D(loaded.settings.drawing, resolutions[loaded.settings.resolution]).passiveVoid
+      setDrawingStatus(undefined)
       reset()
       setSettings(loaded.settings)
       setProjectRevision(current => current + 1)
-      setHistory({ ...initialHistory, present: loaded.design })
+      setHistory({ ...initialHistory, present: preserveDrawingVoid(loaded.design, mask) })
       setSelectedCaseId(undefined)
       setMode('density')
       setProjectError(undefined)
@@ -258,9 +305,26 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
     }
   }
 
+  async function importDrawing(file: File) {
+    const request = ++loadRequest.current
+    setDrawingStatus('cadReading')
+    try {
+      const model = importDrawing2D(file.name, await file.text())
+      if (request !== loadRequest.current) return
+      rasterizeDrawing2D(model, resolutions[settings.resolution])
+      changeSettings({ ...settings, drawing: { ...model, name: file.name }, widthMm: model.widthMm, heightMm: model.heightMm,
+        params: { ...settings.params, symmetry: 'none', overhang: undefined } })
+      setMode('density')
+      setProjectRevision(current => current + 1)
+      setProjectError(undefined)
+    } catch {
+      if (request === loadRequest.current) setDrawingStatus('cadDrawingError')
+    }
+  }
+
   function edit(next: Design) {
     reset()
-    setHistory(current => recordDesign(current, presetProblem, next))
+    setHistory(current => recordDesign(current, presetProblem, preserveDrawingVoid(next, drawingMask)))
   }
 
   function undo() {
@@ -288,7 +352,7 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
             case 'frame': {
               const { snapshot } = data
               const { iteration, compliance, volFrac, done } = snapshot
-              setSamples(current => [...current, { iteration, compliance, volFrac }])
+              setSamples(current => [...current, { iteration, compliance, volFrac: volFrac / drawingFraction }])
               queued.current = snapshot
               if (paintRequest.current === undefined) {
                 paintRequest.current = requestAnimationFrame(() => {
@@ -327,11 +391,11 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
     }
   }
 
-  const canRun = !solverBlocked && !constraint && (runState === 'ready' || runState === 'paused')
+  const canRun = !solverBlocked && drawingStatus !== 'cadReading' && !constraint && (runState === 'ready' || runState === 'paused')
   const metrics = [
     { label: t('iteration'), tip: 'tipIteration', value: number(frame?.iteration), unit: '' },
     { label: t('compliance'), tip: 'tipCompliance', value: significant(frame?.compliance), unit: `${t('N')}·${t('mm')}` },
-    { label: t('volume'), tip: 'tipVolume', value: fixed(frame && frame.volFrac * 100, 1), unit: '%' },
+    { label: t('volume'), tip: 'tipVolume', value: fixed(frame && frame.volFrac * 100 / drawingFraction, 1), unit: '%' },
     { label: t('change'), tip: 'tipChange', value: fixed(frame?.change, 4), unit: '' },
     { label: t('time'), tip: 'tipTime', value: fixed(frame?.iterMs, 1), unit: t('ms') },
     { label: t('peakStress'), tip: 'tipPeakStress', value: significant(frame?.maxVonMises), unit: t('MPa') },
@@ -348,7 +412,21 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
           <button type="button" onClick={reset} disabled={solverBlocked || runState === 'ready'}><span aria-hidden="true">↺</span> {t('reset')}</button>
       </div>)}
       <main className={`workspace${setupVisible ? '' : ' workspace-expanded'}`}>
-        <Controls settings={settings} setSettings={changeSettings} hidden={!setupVisible}>
+        <Controls settings={settings} setSettings={changeSettings} hidden={!setupVisible} drawingControls={<>
+          <Tooltip message="tipImport2d"><button type="button" className="tool-button" onClick={() => drawingFile.current?.click()}>{t('import2d')}</button></Tooltip>
+          <input ref={drawingFile} type="file" accept=".dxf,.svg" hidden onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            if (file) void importDrawing(file)
+            event.currentTarget.value = ''
+          }} />
+          {drawing && <>
+            <p className="hint">{t('cadPlace2d')}</p>
+            <Tooltip message="tipClearCad"><button type="button" className="tool-button" onClick={() =>
+              changeSettings({ ...settings, drawing: undefined, widthMm: initialSettings.widthMm, heightMm: undefined })}>{t('clearCad')}</button></Tooltip>
+          </>}
+          {drawingStatus && <p className={drawingStatus === 'cadReading' ? 'hint' : 'error'}
+            role={drawingStatus === 'cadReading' ? 'status' : 'alert'}>{t(drawingStatus)}</p>}
+        </>}>
           <LoadCases grid={grid} cases={problem.loadCases} active={activeCase} onSelect={setSelectedCaseId}
             onChange={next => { if (next !== activeCase) edit(replaceLoadCase(problem, next)) }}
             onAdd={() => {
@@ -366,7 +444,7 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
         </Controls>
         <div className="results">
           <div className="result-header">
-            <h2>{t(settings.preset)}</h2>
+            <h2>{drawing?.name ?? t(settings.preset)}</h2>
             <div className="action-row result-actions">
               <span className={`status status-${runState}`} role="status"><i />{t(runState)}</span>
               <button className="tool-button" type="button" aria-expanded={setupVisible} aria-controls="simulation-setup"

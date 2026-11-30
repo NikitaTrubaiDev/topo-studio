@@ -73,7 +73,7 @@ it.each(languages)('disables incompatible L-bracket symmetry, resets YZ, and exp
   expect(symmetry.value).toBe('z')
 })
 
-it('shows the physical filter radius and blocks Play and Step for stretched cells', () => {
+it('shows the physical filter radius and adapts stretched cells before running', () => {
   act(() => root.render(<Workbench3D active={false} header={transport => transport} />))
   const width = mount.querySelector<HTMLInputElement>('#widthMm-3d')!
   const play = mount.querySelector<HTMLButtonElement>('button.play')!
@@ -85,9 +85,10 @@ it('shows the physical filter radius and blocks Play and Step for stretched cell
     width.value = '10000'
     width.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
   })
-  expect(mount.querySelector('[role="alert"]')?.textContent).toContain('more than 4 times')
-  expect(width.getAttribute('aria-invalid')).toBe('true')
-  expect(play.disabled && step.disabled).toBe(true)
+  expect(mount.querySelector('[role="alert"]')).toBeNull()
+  expect(mount.querySelector('#widthMm-3d')).toHaveProperty('value', '10000')
+  expect(mount.querySelector('#aspect-ratio-3d')?.textContent).toContain('Proportional grid')
+  expect(play.disabled || step.disabled).toBe(false)
 })
 
 it('portals tooltips into the nearest open dialog or the body', () => {

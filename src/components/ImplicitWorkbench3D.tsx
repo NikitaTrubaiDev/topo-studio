@@ -1,4 +1,5 @@
 import type { WorkbenchProps } from '../App'
+import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
 import { presets3D, resolutions3D, type Preset3D } from '../solver3d/presets3d'
@@ -14,8 +15,8 @@ export default function ImplicitWorkbench3D(props: WorkbenchProps) {
 
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
   resolution, changeResolution, settings, change, color, changeColor, fill, frame, threshold, setThreshold, status,
-  geometry, surfaceTension, changeSurfaceTension }: ImplicitSetupProps) {
-  const { t, number, significant, fixed } = useTranslation()
+  geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
+  const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const organic = settings.style === 'organicBionic'
   const size = [grid.widthMm, grid.heightMm, grid.depthMm]
   const metrics = frame?.metrics
@@ -33,14 +34,16 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
         </div>
       </div>
       <LabeledControl id="implicit-preset-3d" name={t('implicitShape3d')} tip="hint3dImplicitPreset">
-        <select id="implicit-preset-3d" value={preset} onChange={event => selectPreset(event.target.value as Preset3D)}
-          aria-describedby="implicit-shape-detail-3d">
+        <select id="implicit-preset-3d" value={importedName ? 'imported' : preset} onChange={event => selectPreset(event.target.value as Preset3D)}
+          aria-describedby={importedName ? undefined : 'implicit-shape-detail-3d'}>
+          {importedName && <option value="imported">{importedName}</option>}
           {presets3D.map(value => <option key={value} value={value}>{t(value)}</option>)}
         </select>
       </LabeledControl>
-      <p className="hint" id="implicit-shape-detail-3d">{t(`${preset}Detail`)}</p>
+      {!importedName && <p className="hint" id="implicit-shape-detail-3d">{t(`${preset}Detail`)}</p>}
+      {importControls}
       <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
-        <select id="implicit-quality-3d" value={resolution} onChange={event => changeResolution(Number(event.target.value))}>
+        <select id="implicit-quality-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
           {qualities.map((label, i) => <option key={label} value={i}>{t(label)} {resolutions3D[i].join('×')}</option>)}
         </select>
       </LabeledControl>
@@ -79,11 +82,12 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
             <Tooltip message="hint3dOrganicBlend" info={t('implicitBlend3d')}>
               <label htmlFor="implicit-blendMm-3d">{t('implicitBlend3d')}</label>
             </Tooltip>
-            <output>{fixed(settings.blendMm, 2)} {t('mm')}</output>
+            <output>{length(settings.blendMm)} {lengthLabel}</output>
           </div>
-          <input id="implicit-blendMm-3d" type="range" min={0} max={Math.max(settings.blendMm, Math.max(...size) / 20)} step="any" value={settings.blendMm}
-            aria-valuetext={`${fixed(settings.blendMm, 2)} ${t('mm')}`}
-            onChange={event => change({ ...settings, blendMm: event.target.valueAsNumber })} />
+          <input id="implicit-blendMm-3d" type="range" min={0} max={fromMillimeters(Math.max(settings.blendMm, Math.max(...size) / 20), lengthUnit)} step="any"
+            value={fromMillimeters(settings.blendMm, lengthUnit)}
+            aria-valuetext={`${length(settings.blendMm)} ${lengthLabel}`}
+            onChange={event => change({ ...settings, blendMm: toMillimeters(event.target.valueAsNumber, lengthUnit) })} />
         </div>
       </>}
       <LabeledControl id="implicit-finish-3d" name={t('surfaceFinish3d')} tip="hint3dSurfaceFinish">
@@ -110,7 +114,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
               <dd>{significant(frame?.compliance)} {t('N')}·{t('mm')}</dd></div>
           </>}
           <div><dt><Tooltip message="hint3dDeflection" info={t('deflection')}>{t('deflection')}</Tooltip></dt>
-            <dd>{significant(metrics?.maxDeflection)} {t('mm')}</dd></div>
+            <dd>{length(metrics?.maxDeflection)} {lengthLabel}</dd></div>
           <div><dt><Tooltip message="hint3dSafety" info={t('safety')}>{t('safety')}</Tooltip></dt>
             <dd className={safetyClass}>{significant(safety)}</dd></div>
           {organic && <div><dt><Tooltip message="hint3dOrganicP95" info={t('p95Safety')}>{t('p95Safety')}</Tooltip></dt>
@@ -129,7 +133,7 @@ function ImplicitControls3D({ settings, change, span, fill, threshold, setThresh
   span: number
   fill?: number
 }) {
-  const { t, fixed, language } = useTranslation()
+  const { t, fixed, language, length, lengthLabel, lengthUnit } = useTranslation()
   const selects = [
     ['lattice', 'implicitType3d', 'hint3dImplicitType', [['gyroid', 'gyroid3d'], ['schwarzP', 'schwarzP3d'], ['diamond', 'diamond3d'], ['lidinoid', 'lidinoid3d']]],
     ['composition', 'implicitComposition3d', 'hint3dImplicitComposition', [['carvedLattice', 'carvedLattice3d'], ['hybridCore', 'hybridCore3d'], ['gradedLattice', 'gradedLattice3d']]],
@@ -152,12 +156,12 @@ function ImplicitControls3D({ settings, change, span, fill, threshold, setThresh
     {limits.map(([key, label, hint, min, max]) => <div key={key} className="field-3d">
       <div className="parameter-label">
         <Tooltip message={hint} info={t(label)}><label htmlFor={`implicit-${key}-3d`}>{t(label)}</label></Tooltip>
-        <output>{fixed(settings[key], 2)} {t('mm')}</output>
+        <output>{length(settings[key])} {lengthLabel}</output>
       </div>
-      <input id={`implicit-${key}-3d`} type="range" min={min} max={max} step="any" value={settings[key]}
-        aria-valuetext={`${fixed(settings[key], 2)} ${t('mm')}`}
+      <input id={`implicit-${key}-3d`} type="range" min={fromMillimeters(min, lengthUnit)} max={fromMillimeters(max, lengthUnit)} step="any" value={fromMillimeters(settings[key], lengthUnit)}
+        aria-valuetext={`${length(settings[key])} ${lengthLabel}`}
         onChange={event => {
-          const value = event.target.valueAsNumber
+          const value = toMillimeters(event.target.valueAsNumber, lengthUnit)
           if (Number.isFinite(value)) change({ ...settings, [key]: Math.min(max, Math.max(min, value)) })
         }} />
     </div>)}

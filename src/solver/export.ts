@@ -3,20 +3,20 @@ import earcut from 'earcut'
 import { signedArea, type ContourLoop, type Point2 } from './contour'
 import type { Grid } from './types'
 
-const scaleOf = (grid: Grid) => grid.cellSizeMm ?? 1
+const scaleOf = (grid: Grid) => [grid.cellSizeMm ?? 1, grid.cellHeightMm ?? grid.cellSizeMm ?? 1] as const
 const decimal = (value: number) => String(Number(value.toFixed(8)))
 
 export function exportSvg(loops: readonly ContourLoop[], grid: Grid): string {
-  const scale = scaleOf(grid)
-  const width = decimal(grid.nelx * scale)
-  const height = decimal(grid.nely * scale)
+  const [sx, sy] = scaleOf(grid)
+  const width = decimal(grid.nelx * sx)
+  const height = decimal(grid.nely * sy)
   const path = loops.map(({ points }) => points.map(([x, y], i) =>
-    `${i === 0 ? 'M' : 'L'}${decimal(x * scale)} ${decimal((grid.nely - y) * scale)}`).join(' ') + ' Z').join(' ')
+    `${i === 0 ? 'M' : 'L'}${decimal(x * sx)} ${decimal((grid.nely - y) * sy)}`).join(' ') + ' Z').join(' ')
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}mm" height="${height}mm" viewBox="0 0 ${width} ${height}">\n  <path d="${path}" fill-rule="evenodd"/>\n</svg>\n`
 }
 
 export function exportDxf(loops: readonly ContourLoop[], grid: Grid): string {
-  const scale = scaleOf(grid)
+  const [sx, sy] = scaleOf(grid)
   const codes: (string | number)[] = [
     0, 'SECTION', 2, 'HEADER', 9, '$ACADVER', 1, 'AC1015', 9, '$INSUNITS', 70, 4, 0, 'ENDSEC',
     0, 'SECTION', 2, 'TABLES', 0, 'TABLE', 2, 'LAYER', 5, '10', 100, 'AcDbSymbolTable', 70, 1,
@@ -25,7 +25,7 @@ export function exportDxf(loops: readonly ContourLoop[], grid: Grid): string {
   ]
   for (const { points } of loops) {
     codes.push(0, 'LWPOLYLINE', 100, 'AcDbEntity', 8, 'CONTOUR', 100, 'AcDbPolyline', 90, points.length, 70, 1)
-    for (const [x, y] of points) codes.push(10, decimal(x * scale), 20, decimal(y * scale))
+    for (const [x, y] of points) codes.push(10, decimal(x * sx), 20, decimal(y * sy))
   }
   codes.push(0, 'ENDSEC', 0, 'EOF')
   return codes.join('\r\n') + '\r\n'
@@ -46,11 +46,11 @@ function redundant(a: Point2, b: Point2, c: Point2) {
   return area2(a, b, c) === 0 && between(a, b, c)
 }
 
-function removeRedundant(points: Point2[], scale: number): Point2[] {
+function removeRedundant(points: Point2[], [sx, sy]: readonly [number, number]): Point2[] {
   const result: Point2[] = []
   for (const [x, y] of points) {
     // Build caps and walls from the exact coordinates stored in the STL.
-    const point: Point2 = [Math.fround(x * scale), Math.fround(y * scale)]
+    const point: Point2 = [Math.fround(x * sx), Math.fround(y * sy)]
     const last = result.at(-1)
     if (last && last[0] === point[0] && last[1] === point[1]) continue
     while (result.length >= 2 && redundant(result.at(-2)!, result.at(-1)!, point)) result.pop()

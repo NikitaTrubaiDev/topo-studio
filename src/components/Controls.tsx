@@ -1,35 +1,31 @@
 import type { ReactNode } from 'react'
 import { useTranslation } from '../i18n'
+import { LengthInput } from './LengthInput'
 import { Tooltip } from './Tooltip'
 import { materials, presets, type PresetId } from '../solver/presets'
-import { partBounds, resolutions, type MaterialId, type Settings } from '../solver/project'
+import { projectGrid, resolutions, type MaterialId, type Settings } from '../solver/project'
 import type { BuildDirection, SimpParams, Symmetry } from '../solver/types'
 
 export const buildLabels = { '+Y': 'up', '-Y': 'down', '+X': 'right', '-X': 'left' } as const
 const mirrorLabels = { none: 'none', x: 'mirrorX', y: 'mirrorY', xy: 'mirrorXY' } as const
 
-export function Controls({ settings, setSettings, children, hidden }: {
-  settings: Settings; setSettings: (value: Settings) => void; children: ReactNode; hidden: boolean
+export function Controls({ settings, setSettings, drawingControls, children, hidden }: {
+  settings: Settings; setSettings: (value: Settings) => void; drawingControls?: ReactNode; children: ReactNode; hidden: boolean
 }) {
-  const { t, language } = useTranslation()
-  const { preset, resolution, material, params, widthMm } = settings
-  const grid = resolutions[resolution]
+  const { t, language, length, lengthLabel } = useTranslation()
+  const { preset, resolution, material, params, widthMm, drawing } = settings
+  const grid = projectGrid(settings)
+  const heightMm = grid.nely * (grid.cellHeightMm ?? grid.cellSizeMm ?? 1)
   const format = new Intl.NumberFormat(language, { maximumFractionDigits: 2 })
   const patch = (value: Partial<Settings>) => setSettings({ ...settings, ...value })
   const parameter = (value: Partial<SimpParams>) => patch({ params: { ...params, ...value } })
-  const dimension = (key: 'widthMm' | 'thicknessMm', label: string) => (
+  const dimension = (key: 'widthMm' | 'heightMm' | 'thicknessMm', label: string) => (
     <>
-      <Tooltip message={key === 'widthMm' ? 'tipWidth' : 'tipThickness'} info={label}>
-        <label htmlFor={key}>{label} ({t('mm')})</label>
+      <Tooltip message={key === 'heightMm' ? 'tipHeight' : key === 'widthMm' ? 'tipWidth' : 'tipThickness'} info={label}>
+        <label htmlFor={key}>{label} ({lengthLabel})</label>
       </Tooltip>
-      <input id={key} key={settings[key]} className="field-input" type="number" step="any"
-        min={partBounds.min} max={partBounds.max} defaultValue={settings[key]}
-        onBlur={event => {
-          const { valueAsNumber: value } = event.currentTarget
-          if (value >= partBounds.min && value <= partBounds.max && value !== settings[key]) patch({ [key]: value })
-          else event.currentTarget.value = String(settings[key])
-        }}
-        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
+      <LengthInput id={key} value={settings[key] ?? heightMm} readOnly={!!drawing && key !== 'thicknessMm'}
+        onChange={value => patch({ [key]: value, ...(key === 'widthMm' && settings.heightMm === undefined && { heightMm }) })} />
     </>
   )
 
@@ -38,10 +34,13 @@ export function Controls({ settings, setSettings, children, hidden }: {
       <h2>{t('setup')}</h2>
       <section>
         <label htmlFor="preset">{t('preset')}</label>
-        <select id="preset" value={preset} onChange={event => patch({ preset: event.target.value as PresetId })}>
+        <select id="preset" value={drawing ? 'drawing' : preset} onChange={event => patch({ preset: event.target.value as PresetId,
+          ...(drawing && { drawing: undefined, widthMm: 120, heightMm: undefined }) })}>
+          {drawing && <option value="drawing">{drawing.name}</option>}
           {(Object.keys(presets) as PresetId[]).map(id => <option key={id} value={id}>{t(id)}</option>)}
         </select>
-        <p className="hint">{t(`${preset}Detail`)}</p>
+        {!drawing && <p className="hint">{t(`${preset}Detail`)}</p>}
+        {drawingControls}
         <Tooltip message="tipResolution" info={t('resolution')}><label htmlFor="resolution">{t('resolution')}</label></Tooltip>
         <select id="resolution" value={resolution} onChange={event => patch({ resolution: event.target.value })}>
           {Object.keys(resolutions).map(option => <option key={option}>{option}</option>)}
@@ -50,7 +49,10 @@ export function Controls({ settings, setSettings, children, hidden }: {
       <section>
         <h3>{t('geometry')}</h3>
         {dimension('widthMm', t('width'))}
-        <p className="hint">{t('height')} · {format.format(widthMm * grid.nely / grid.nelx)} {t('mm')}</p>
+        {dimension('heightMm', t('height'))}
+        {settings.heightMm !== undefined && <Tooltip message="tipProportionalGrid" info={t('resolution')}>
+          <span className="hint">{t('proportionalGrid').replace('{grid}', `${grid.nelx} × ${grid.nely}`)}</span>
+        </Tooltip>}
         {dimension('thicknessMm', t('thickness'))}
       </section>
       <section>
@@ -63,7 +65,7 @@ export function Controls({ settings, setSettings, children, hidden }: {
           onChange={event => parameter({ volFrac: event.target.valueAsNumber })} />
         <div className="parameter-label">
           <Tooltip message="tipRadius" info={t('radius')}><label htmlFor="radius">{t('radius')}</label></Tooltip>
-          <output>{format.format(params.rmin)} {t('elementShort')} · {format.format(params.rmin * widthMm / grid.nelx)} {t('mm')}</output>
+          <output>{format.format(params.rmin)} {t('elementShort')} · {length(params.rmin * Math.min(widthMm / grid.nelx, heightMm / grid.nely))} {lengthLabel}</output>
         </div>
         <input id="radius" type="range" min={1} max={4} step={0.1} value={params.rmin}
           onChange={event => parameter({ rmin: event.target.valueAsNumber })} />

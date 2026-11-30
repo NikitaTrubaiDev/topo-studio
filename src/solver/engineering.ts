@@ -6,7 +6,8 @@ export function engineeringMetrics(
   density: Float32Array, result?: Pick<IterationSnapshot, 'displacements' | 'p95VonMises' | 'maxVonMises'>,
 ) {
   const mask = passive?.void
-  const unitMass = (grid.cellSizeMm ?? 1) ** 2 * (grid.thicknessMm ?? 1) * material.densityKgM3 * 1e-6
+  const hx = grid.cellSizeMm ?? 1
+  const unitMass = hx * (grid.cellHeightMm ?? hx) * (grid.thicknessMm ?? 1) * material.densityKgM3 * 1e-6
   const initialMass = (density.length - (mask ? mask.reduce((sum, bit) => sum + bit, 0) : 0)) * unitMass
   const mass = densitySum(density) * unitMass
   const saved = initialMass > 0 ? 100 * (1 - mass / initialMass) : 0

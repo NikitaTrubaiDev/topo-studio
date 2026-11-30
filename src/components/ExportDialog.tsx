@@ -1,5 +1,7 @@
 import { useTranslation } from '../i18n'
 import { useLayoutEffect, useMemo, useRef } from 'react'
+import { Tooltip } from './Tooltip'
+import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { getDiagnostic } from '../solver/diagnostics'
 import { DEFAULT_STL_THICKNESS_MM, exportDxf, exportStl, exportSvg } from '../solver/export'
 import type { ContourLoop } from '../solver/contour'
@@ -27,7 +29,7 @@ export function ExportDialog({ loops, grid, settings, setSettings, onClose }: {
   setSettings: (settings: ContourSettings) => void
   onClose: () => void
 }) {
-  const { t, diagnostic, fixed, number } = useTranslation()
+  const { t, diagnostic, fixed, number, lengthLabel, lengthUnit } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
     dialog.current?.showModal()
@@ -55,12 +57,12 @@ export function ExportDialog({ loops, grid, settings, setSettings, onClose }: {
       <label htmlFor="contour-smoothing">{t('smoothing')} <output>{number(smoothing)}</output></label>
       <input id="contour-smoothing" type="range" min="0" max="12" step="1" value={smoothing}
         onChange={event => setSettings({ ...settings, smoothing: event.target.valueAsNumber })} />
-      <label htmlFor="stl-thickness">{t('extrusion')}
+      <label htmlFor="stl-thickness">{t('extrusion').replace('{unit}', lengthLabel)}
         {thicknessOverride !== undefined && <small className="hint">{t('thicknessOverride')}</small>}
       </label>
-      <input id="stl-thickness" className="field-input" type="number" min="0.01" step="any"
-        value={Number.isNaN(thickness) ? '' : thickness}
-        onChange={event => setSettings({ ...settings, thicknessOverride: event.target.valueAsNumber })} />
+      <input id="stl-thickness" className="field-input" type="number" min={fromMillimeters(0.01, lengthUnit)} step="any"
+        value={Number.isNaN(thickness) ? '' : fromMillimeters(thickness, lengthUnit)}
+        onChange={event => setSettings({ ...settings, thicknessOverride: toMillimeters(event.target.valueAsNumber, lengthUnit) })} />
       {thicknessOverride !== undefined && <button type="button" className="tool-button" onClick={() =>
         setSettings({ ...settings, thicknessOverride: undefined })}>{t('resetThickness')}</button>}
       <p className="contour-summary" aria-live="polite">
@@ -70,9 +72,9 @@ export function ExportDialog({ loops, grid, settings, setSettings, onClose }: {
       {!loops.length && <p className="hint">{t('noMaterial')} {t('helpThreshold')}</p>}
       {error && <p className="error" role="alert">{diagnostic(error)}</p>}
       <div className="action-row export-actions">
-        <button className="tool-button" disabled={!loops.length} onClick={() => download(exportSvg(loops, grid), 'svg', 'image/svg+xml')}>{t('download').replace('{format}', 'SVG')}</button>
-        <button className="tool-button" disabled={!loops.length} onClick={() => download(exportDxf(loops, grid), 'dxf', 'application/dxf')}>{t('download').replace('{format}', 'DXF')}</button>
-        <button className="tool-button" disabled={!mesh} onClick={() => mesh && download(mesh.data, 'stl', 'model/stl')}>{t('download').replace('{format}', 'STL')}</button>
+        <Tooltip message="tipExportSvg"><button className="tool-button" disabled={!loops.length} onClick={() => download(exportSvg(loops, grid), 'svg', 'image/svg+xml')}>{t('download').replace('{format}', 'SVG')}</button></Tooltip>
+        <Tooltip message="tipExportDxf"><button className="tool-button" disabled={!loops.length} onClick={() => download(exportDxf(loops, grid), 'dxf', 'application/dxf')}>{t('download').replace('{format}', 'DXF')}</button></Tooltip>
+        <Tooltip message="tipExportStl2d"><button className="tool-button" disabled={!mesh} onClick={() => mesh && download(mesh.data, 'stl', 'model/stl')}>{t('download').replace('{format}', 'STL')}</button></Tooltip>
       </div>
     </dialog>
   )

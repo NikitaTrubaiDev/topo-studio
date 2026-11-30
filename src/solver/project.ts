@@ -1,3 +1,5 @@
+import { proportionalGrid2D, type Drawing2D } from './import2d'
+import type { Point2 } from './contour'
 import { DiagnosticError } from './diagnostics'
 import { isValidForce, type Design } from './design'
 import { materials, presets, type PresetId } from './presets'
@@ -20,23 +22,26 @@ export interface Settings {
   resolution: string
   material: MaterialId
   widthMm: number
+  heightMm?: number
+  drawing?: Drawing2D & { name: string }
   thicknessMm: number
   params: SimpParams
 }
 
 export type { Design } from './design'
 
-export function projectGrid({ resolution, widthMm, thicknessMm }: Settings): Grid {
-  const grid = resolutions[resolution]
-  return { ...grid, cellSizeMm: widthMm / grid.nelx, thicknessMm }
+export function projectGrid({ resolution, widthMm, heightMm, thicknessMm }: Pick<Settings, 'resolution' | 'widthMm' | 'heightMm' | 'thicknessMm'>): Grid {
+  const tier = resolutions[resolution]
+  const grid = heightMm === undefined ? undefined : proportionalGrid2D(widthMm, heightMm, tier)
+  return { ...(grid ?? { ...tier, cellSizeMm: widthMm / tier.nelx }), thicknessMm }
 }
 
 export function saveProject(settings: Settings, design: Design) {
   const { resolution, ...configuration } = settings
-  const { nelx, nely } = resolutions[resolution]
+  const { nelx, nely } = projectGrid(settings)
   const { supports, loadCases, passive } = design
   return JSON.stringify({
-    version: 1, ...configuration, grid: { nelx, nely }, supports, loadCases,
+    version: 1, ...configuration, ...(settings.heightMm !== undefined && { resolution }), grid: { nelx, nely }, supports, loadCases,
     passive: {
       solid: passive?.solid && Array.from(passive.solid),
       void: passive?.void && Array.from(passive.void),
@@ -83,14 +88,30 @@ export function loadProject(json: string): { settings: Settings; design: Design 
   check(raw.version === 1, 'version')
   const grid = object(raw.grid, 'grid')
   check(typeof grid.nelx === 'number' && typeof grid.nely === 'number', 'grid')
-  const resolution = resolutionLabel(grid.nelx, grid.nely)
-  check(Object.hasOwn(resolutions, resolution), 'grid')
+  const resolution = raw.resolution ?? resolutionLabel(grid.nelx, grid.nely)
+  check(typeof resolution === 'string' && Object.hasOwn(resolutions, resolution), 'grid')
   const nodes = (grid.nelx + 1) * (grid.nely + 1)
   const elements = grid.nelx * grid.nely
   const preset = choice(raw.preset, Object.keys(presets) as PresetId[], 'preset')
   const material = choice(raw.material, Object.keys(materials) as MaterialId[], 'material')
-  const widthMm = number(raw.widthMm, 'widthMm', partBounds.min, partBounds.max)
+  const bounds = raw.drawing === undefined ? partBounds : { min: Number.MIN_VALUE, max: Number.MAX_VALUE }
+  const widthMm = number(raw.widthMm, 'widthMm', bounds.min, bounds.max)
   const thicknessMm = number(raw.thicknessMm, 'thicknessMm', partBounds.min, partBounds.max)
+  const heightMm = raw.heightMm === undefined ? undefined : number(raw.heightMm, 'heightMm', bounds.min, bounds.max)
+  const expected = projectGrid({ resolution, widthMm, heightMm, thicknessMm })
+  check(grid.nelx === expected.nelx && grid.nely === expected.nely, 'grid')
+  let drawing: Settings['drawing']
+  if (raw.drawing !== undefined) {
+    const { name, loops } = object(raw.drawing, 'drawing')
+    check(typeof name === 'string' && name.trim() && heightMm !== undefined && Array.isArray(loops) && loops.length > 0, 'drawing')
+    drawing = { name, widthMm, heightMm, loops: loops.map(value => {
+      check(Array.isArray(value) && value.length >= 3, 'drawing')
+      return value.map(point => {
+        check(Array.isArray(point) && point.length === 2, 'drawing')
+        return [number(point[0], 'drawing', 0, widthMm), number(point[1], 'drawing', 0, heightMm)] as Point2
+      })
+    }) }
+  }
   const p = object(raw.params, 'params')
   const params: SimpParams = {
     penal: number(p.penal, 'penal', 1, 5), rmin: number(p.rmin, 'rmin', 1, 4),
@@ -156,5 +177,6 @@ export function loadProject(json: string): { settings: Settings; design: Design 
   const voidMask = readMask(masks.void)
   check(!solid?.some((bit, i) => bit && voidMask?.[i]), 'passive')
   const passive: PassiveMasks | undefined = solid || voidMask ? { solid, void: voidMask } : undefined
-  return { settings: { preset, resolution, material, widthMm, thicknessMm, params }, design: { supports, loadCases, passive } }
+  return { settings: { preset, resolution, material, widthMm, thicknessMm, params,
+    ...(heightMm !== undefined && { heightMm }), ...(drawing && { drawing }) }, design: { supports, loadCases, passive } }
 }

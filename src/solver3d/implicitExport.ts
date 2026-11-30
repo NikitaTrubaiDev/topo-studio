@@ -1,4 +1,4 @@
-﻿import { exportObj3D, exportStl3D } from './export3d'
+import { export3mf3D, exportObj3D, exportStl3D } from './export3d'
 import { createImplicitEvaluator, type ImplicitField, type ImplicitSettings, type Point3 } from './implicitSdf'
 import { marchPaddedScalar3D } from './marchingCubes'
 import { validateSurface3D } from './surfaceValidation3d'
@@ -61,5 +61,6 @@ export function prepareImplicitExport(field: ImplicitField, settings: ImplicitSe
   const valid = validateSurface3D(surface)
   const stl = valid.stl ? exportStl3D(surface, true) : undefined
   const obj = valid.obj ? new TextEncoder().encode(exportObj3D(surface, true)).buffer : undefined
-  return { vertices: surface.vertices.length / 3, triangles: surface.triangles.length / 3, valid, stl, obj }
+  const threeMf = valid.obj ? export3mf3D(surface, true) : undefined
+  return { vertices: surface.vertices.length / 3, triangles: surface.triangles.length / 3, valid, stl, obj, threeMf }
 }

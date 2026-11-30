@@ -3,7 +3,7 @@ import { attachmentError, isValidForce, MAX_NODAL_FORCE, supportError } from './
 import { densitySum, ManufacturingDensity } from './manufacturing'
 import { Multigrid2D } from './multigrid'
 import { elementDofs, Stiffness2D } from './stiffness'
-import { centerB, elementStiffness, planeStressD } from './elementQ4'
+import { elementStiffness, planeStressD, strainDisplacement } from './elementQ4'
 import { pcg, PcgWorkspace } from './pcg'
 import type { IterationSnapshot, SimpProblem } from './types'
 
@@ -32,6 +32,7 @@ export class Simp2D {
   private readonly fixedVolume: number
   private readonly ke: Float64Array
   private readonly stressD: Float64Array
+  private readonly centerB: Float64Array
   private readonly design: Float64Array
   private readonly density: Float64Array
   private readonly modulus: Float64Array
@@ -59,7 +60,8 @@ export class Simp2D {
       throw new DiagnosticError({ code: 'gridSize' })
     }
     const cellSize = grid.cellSizeMm ?? 1
-    if (!Number.isFinite(cellSize) || cellSize <= 0) throw new DiagnosticError({ code: 'elementSize' })
+    const cellHeight = grid.cellHeightMm ?? cellSize
+    if (!Number.isFinite(cellSize) || cellSize <= 0 || !Number.isFinite(cellHeight) || cellHeight <= 0) throw new DiagnosticError({ code: 'elementSize' })
     if (!Number.isFinite(material.E0) || !(material.E0 > material.Emin && material.Emin > 0)
       || !(material.nu > -1 && material.nu < 0.5)) {
       throw new DiagnosticError({ code: 'invalidMaterial' })
@@ -75,8 +77,8 @@ export class Simp2D {
     const nodes = (nelx + 1) * (nely + 1)
     const thickness = grid.thicknessMm ?? 1
     if (!Number.isFinite(thickness) || thickness <= 0) throw new DiagnosticError({ code: 'partThickness' })
-    this.ke = elementStiffness(thickness, material.nu)
-    // Square element stiffness is invariant to side length. Strain scales as 1 / side length.
+    this.ke = elementStiffness(thickness, material.nu, 1, cellHeight / cellSize)
+    this.centerB = strainDisplacement(0, 0, 1, cellHeight / cellSize)
     this.stressD = planeStressD(1 / cellSize, material.nu)
     this.dofs = elementDofs(grid)
     this.fixed = new Uint8Array(nodes * 2)
@@ -179,9 +181,9 @@ export class Simp2D {
           }
           physicalGradient[e] -= penal * (E0 - Emin) * density[e] ** (penal - 1) * Math.max(0, energy)
         }
-        const ex = dotElement(centerB, 0, u, dofs, start)
-        const ey = dotElement(centerB, 8, u, dofs, start)
-        const gamma = dotElement(centerB, 16, u, dofs, start)
+        const ex = dotElement(this.centerB, 0, u, dofs, start)
+        const ey = dotElement(this.centerB, 8, u, dofs, start)
+        const gamma = dotElement(this.centerB, 16, u, dofs, start)
         const sx = modulus[e] * (stressD[0] * ex + stressD[1] * ey)
         const sy = modulus[e] * (stressD[3] * ex + stressD[4] * ey)
         const shear = modulus[e] * stressD[8] * gamma
