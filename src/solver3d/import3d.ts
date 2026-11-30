@@ -2,6 +2,9 @@ import earcut from 'earcut'
 import { toMillimeters, type ImportLengthUnit } from '../solver/lengthUnits'
 import { triangleNormal, type Surface3D } from './surface3d'
 
+const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
+const cadNumber = (raw: string) => decimal.test(raw) ? Number(raw) : NaN
+
 function mesh(vertices: number[], triangles: number[], unit: ImportLengthUnit): Surface3D {
   if (!triangles.length || triangles.length % 3 || vertices.length % 3
     || vertices.some(value => !Number.isFinite(toMillimeters(value, unit)))
@@ -21,22 +24,31 @@ export function parseStl3D(data: ArrayBuffer, unit: ImportLengthUnit = 'mm'): Su
       for (let i = 0; i < 9; i++) vertices.push(view.getFloat32(start + 12 + i * 4, true))
     }
   } else {
-    const source = new TextDecoder().decode(data).trim()
-    if (!/^solid\b/i.test(source) || !/\bendsolid\b/i.test(source)) throw new RangeError('Invalid STL')
-    const body = source.replace(/^\s*(?:solid|endsolid)\b[^\r\n]*/gim, '')
+    const source = new TextDecoder('utf-8', { fatal: true }).decode(data).trim()
+    const solids = /^[^\S\r\n]*solid(?:[^\S\r\n]+[^\r\n]*)?\r?\n([\s\S]*?)^[^\S\r\n]*endsolid(?:[^\S\r\n]+[^\r\n]*)?\r?$/gim
     const facets = /\s*facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)\s+outer\s+loop((?:\s+vertex\s+\S+\s+\S+\s+\S+){3})\s+endloop\s+endfacet/igy
-    let offset = 0
-    for (;;) {
-      facets.lastIndex = offset
-      const facet = facets.exec(body)
-      if (!facet) {
-        if (body.slice(offset).trim()) throw new RangeError('Invalid STL facet')
-        break
+    let end = 0
+    for (const solid of source.matchAll(solids)) {
+      if (source.slice(end, solid.index).trim()) throw new RangeError('Invalid STL')
+      end = solid.index + solid[0].length
+      const body = solid[1]
+      let offset = 0
+      for (;;) {
+        facets.lastIndex = offset
+        const facet = facets.exec(body)
+        if (!facet) {
+          if (body.slice(offset).trim()) throw new RangeError('Invalid STL facet')
+          break
+        }
+        if (!facet.slice(1, 4).every(value => Number.isFinite(cadNumber(value)))) throw new RangeError('Invalid STL normal')
+        const fields = facet[4].trim().split(/\s+/)
+        for (let i = 0; i < fields.length; i += 4) {
+          vertices.push(cadNumber(fields[i + 1]), cadNumber(fields[i + 2]), cadNumber(fields[i + 3]))
+        }
+        offset = facets.lastIndex
       }
-      if (!facet.slice(1, 4).every(value => Number.isFinite(Number(value)))) throw new RangeError('Invalid STL normal')
-      vertices.push(...facet[4].trim().split(/\s+/).filter(value => value.toLowerCase() !== 'vertex').map(Number))
-      offset = facets.lastIndex
     }
+    if (source.slice(end).trim()) throw new RangeError('Invalid STL')
   }
   return mesh(vertices, Array.from({ length: vertices.length / 3 }, (_, i) => i), unit)
 }
@@ -47,10 +59,15 @@ export function parseObj3D(source: string, unit: ImportLengthUnit = 'mm'): Surfa
     const [kind, ...values] = line.split('#', 1)[0].trim().split(/\s+/)
     if (kind === 'v') {
       if (values.length < 3) throw new RangeError('Incomplete OBJ vertex')
-      vertices.push(...values.slice(0, 3).map(Number))
+      const coordinates = values.slice(0, 3).map(cadNumber)
+      if (!coordinates.every(Number.isFinite)) throw new RangeError('Invalid OBJ vertex')
+      vertices.push(...coordinates)
     }
     if (kind !== 'f') continue
     const face = values.map(value => {
+      if (!/^[+-]?\d+(?:\/[+-]?\d+|\/\/[+-]?\d+|\/[+-]?\d+\/[+-]?\d+)?$/.test(value)) {
+        throw new RangeError('Invalid OBJ face reference')
+      }
       const raw = Number(value.split('/', 1)[0])
       const index = raw < 0 ? vertices.length / 3 + raw : raw - 1
       if (!Number.isInteger(index) || index < 0 || 3 * index >= vertices.length) throw new RangeError('Invalid OBJ index')
@@ -107,8 +124,13 @@ export async function parseStep3D(data: ArrayBuffer): Promise<Surface3D> {
   const vertices: number[] = [], triangles: number[] = []
   for (const part of result.meshes) {
     const offset = vertices.length / 3
-    for (const value of part.attributes.position.array) vertices.push(value)
-    for (const index of part.index.array) triangles.push(offset + index)
+    const positions = part.attributes.position.array, indices = part.index.array
+    if (positions.length % 3 || indices.length % 3) throw new RangeError('Invalid STEP tessellation')
+    for (const value of positions) vertices.push(value)
+    for (const index of indices) {
+      if (!Number.isInteger(index) || index < 0 || index >= positions.length / 3) throw new RangeError('Invalid STEP triangle')
+      triangles.push(offset + index)
+    }
   }
   return mesh(vertices, triangles, 'mm')
 }

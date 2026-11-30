@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { LanguageContext } from '../../i18n'
+import { LanguageContext, LengthUnitContext } from '../../i18n'
 import { dictionaries, languages } from '../../i18n/dictionaries'
 import { marchingCubes } from '../../solver3d/marchingCubes'
 import { makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
@@ -11,7 +11,7 @@ import { Simp3D, validateProblem3D } from '../../solver3d/simp3d'
 import { ProblemError3D } from '../../solver3d/types3d'
 import type { Preview3D, WorkerCommand3D } from '../../workers/protocol3d'
 import { Tooltip } from '../Tooltip'
-import { surfaceMesh } from '../Viewport3D'
+import { SectionPlanes3D, surfaceMesh } from '../Viewport3D'
 import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D from '../Workbench3D'
 
@@ -89,6 +89,18 @@ it('shows the physical filter radius and adapts stretched cells before running',
   expect(mount.querySelector('#widthMm-3d')).toHaveProperty('value', '10000')
   expect(mount.querySelector('#aspect-ratio-3d')?.textContent).toContain('Proportional grid')
   expect(play.disabled || step.disabled).toBe(false)
+})
+
+it('keeps a section at the same percentage when the displayed unit changes', () => {
+  const grid = { ...presetGrid3D([24, 12, 8]), widthMm: 300.000000000001 }
+  for (const [unit, text] of [['mm', '225 mm'], ['cm', '22.5 cm'], ['m', '0.225 m']] as const) {
+    act(() => root.render(<LengthUnitContext.Provider value={unit}>
+      <SectionPlanes3D sections={[0.75, 1, 1]} setSections={() => {}} grid={grid} />
+    </LengthUnitContext.Provider>))
+    const slider = mount.querySelector('input')!
+    expect(slider.valueAsNumber).toBe(75)
+    expect(slider.getAttribute('aria-valuetext')).toBe(text)
+  }
 })
 
 it('portals tooltips into the nearest open dialog or the body', () => {

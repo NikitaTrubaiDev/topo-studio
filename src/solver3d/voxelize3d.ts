@@ -18,13 +18,22 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
   const { vertices, triangles } = mesh
   if (!triangles.length || triangles.length % 3 || vertices.length % 3) throw new RangeError('Empty triangle mesh')
   const used = new Uint8Array(vertices.length / 3)
-  for (const index of triangles) {
-    if (index >= used.length) throw new RangeError('Triangle index outside mesh')
-    used[index] = 1
+  const nondegenerate = new Uint8Array(triangles.length / 3)
+  let validTriangles = 0
+  for (let i = 0; i < triangles.length; i += 3) {
+    const a = triangles[i], b = triangles[i + 1], c = triangles[i + 2]
+    if (Math.max(a, b, c) >= used.length) throw new RangeError('Triangle index outside mesh')
+    const normal = triangleNormal(vertices, a, b, c)
+    if (!normal.every(Number.isFinite)) throw new RangeError('Invalid mesh geometry')
+    if (!normal.some(Boolean)) continue
+    used[a] = used[b] = used[c] = 1
+    nondegenerate[i / 3] = 1
+    validTriangles++
   }
+  if (!validTriangles) throw new RangeError('Empty solid')
   const { origin, spans } = bounds3D(vertices, used)
   const tolerance = Math.max(...spans) * 1e-10
-  if (!tolerance) throw new RangeError('Degenerate mesh')
+  if (!(tolerance > 0) || !Number.isFinite(tolerance)) throw new RangeError('Degenerate mesh')
   const welded: number[] = [], indices = new Uint32Array(used.length)
   const buckets = new Map<string, number[]>()
   function weld(point: Point) {
@@ -52,6 +61,7 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
   const faces: number[] = []
   const stride = welded.length / 3
   for (let i = 0; i < triangles.length; i += 3) {
+    if (!nondegenerate[i / 3]) continue
     const a = indices[triangles[i]], b = indices[triangles[i + 1]], c = indices[triangles[i + 2]]
     // A STEP face at a pole may contain zero-area triangles after welding.
     if (!triangleNormal(welded, a, b, c).some(Boolean)) continue
@@ -65,7 +75,16 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
   for (const count of edges.values()) {
     if (count !== 2) throw new RangeError('The triangle mesh is not closed')
   }
-  return { vertices: Float64Array.from(welded), triangles: Uint32Array.from(faces) }
+  if (faces.length === 3 * validTriangles) return { vertices: Float64Array.from(welded), triangles: Uint32Array.from(faces) }
+  // Welding can collapse tiny isolated facets. Exclude their unused vertices from the domain bounds.
+  const remap = new Int32Array(stride).fill(-1)
+  const surviving: number[] = []
+  for (const index of faces) {
+    if (remap[index] >= 0) continue
+    remap[index] = surviving.length / 3
+    surviving.push(welded[3 * index], welded[3 * index + 1], welded[3 * index + 2])
+  }
+  return { vertices: Float64Array.from(surviving), triangles: Uint32Array.from(faces, index => remap[index]) }
 }
 
 function bounds3D(vertices: Float64Array, used?: Uint8Array) {

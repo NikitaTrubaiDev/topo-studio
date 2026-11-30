@@ -15,6 +15,7 @@ import { addLoadCase, attachmentError, hasFreeLoad, loadCaseIndex, recordDesign,
 import { defaultParams, makePreset, materials, printableBellcrankPivot } from './solver/presets'
 import { getDiagnostic, type Diagnostic } from './solver/diagnostics'
 import { loadProject, projectGrid, resolutions, saveProject, type Settings } from './solver/project'
+import { DrawingBudgetError, maxDrawingFileBytes } from './solver/drawingLimits'
 import { lengthUnits, type LengthUnit } from './solver/lengthUnits'
 import { importDrawing2D, rasterizeDrawing2D } from './solver/import2d'
 import { ManufacturingDensity } from './solver/manufacturing'
@@ -165,7 +166,7 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
   const projectFile = useRef<HTMLInputElement>(null)
   const [settings, setSettings] = useState(initialSettings)
   const drawingFile = useRef<HTMLInputElement>(null)
-  const [drawingStatus, setDrawingStatus] = useState<'cadReading' | 'cadDrawingError'>()
+  const [drawingStatus, setDrawingStatus] = useState<'cadReading' | 'cadDrawingError' | 'cadDrawingBudget'>()
   const [runState, setRunState] = useState<RunState>('ready')
   const [frame, setFrame] = useState<TimedSnapshot>()
   const [samples, setSamples] = useState<Sample[]>([])
@@ -271,7 +272,10 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
   function changeSettings(value: Settings) {
     if (value.drawing && value.resolution !== settings.resolution) {
       try { rasterizeDrawing2D(value.drawing, resolutions[value.resolution]) }
-      catch { setDrawingStatus('cadDrawingError'); return }
+      catch (error) {
+        setDrawingStatus(error instanceof DrawingBudgetError ? 'cadDrawingBudget' : 'cadDrawingError')
+        return
+      }
     }
     loadRequest.current++
     setDrawingStatus(undefined)
@@ -287,6 +291,7 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
 
   async function importProject(file: File) {
     const request = ++loadRequest.current
+    setDrawingStatus(undefined)
     try {
       const loaded = loadProject(await file.text())
       if (request !== loadRequest.current) return
@@ -309,6 +314,7 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
     const request = ++loadRequest.current
     setDrawingStatus('cadReading')
     try {
+      if (file.size > maxDrawingFileBytes) throw new DrawingBudgetError()
       const model = importDrawing2D(file.name, await file.text())
       if (request !== loadRequest.current) return
       rasterizeDrawing2D(model, resolutions[settings.resolution])
@@ -317,8 +323,8 @@ function Workbench({ active, header, solverBlocked, onSolverBusyChange }: Workbe
       setMode('density')
       setProjectRevision(current => current + 1)
       setProjectError(undefined)
-    } catch {
-      if (request === loadRequest.current) setDrawingStatus('cadDrawingError')
+    } catch (error) {
+      if (request === loadRequest.current) setDrawingStatus(error instanceof DrawingBudgetError ? 'cadDrawingBudget' : 'cadDrawingError')
     }
   }
 

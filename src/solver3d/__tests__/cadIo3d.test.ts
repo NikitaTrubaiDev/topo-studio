@@ -80,12 +80,12 @@ describe('3D CAD import and voxelization', () => {
   it('combines keep-in and keep-out shells in the original coordinates', () => {
     const source = parseStl3D(extrude(square))
     const mask = parseStl3D(extrude([[0, 0], [4, 0], [4, 8], [0, 8]]))
-    for (const mesh of [source, mask]) {
-      mesh.vertices = mesh.vertices.map((value, i) => value + [75, -100, 145][i % 3])
-    }
+    source.vertices = source.vertices.map((value, i) => value + [75, -100, 145][i % 3])
+    mask.vertices = mask.vertices.map((value, i) => value + [95, -100, 145][i % 3])
     const kept = voxelize3D(source, tier, false, { mesh: mask, mode: 'inside' })
     const removed = voxelize3D(source, tier, false, { mesh: mask, mode: 'outside' })
-    expect(keepAt(kept, 10, 40, 10)).toBe(true)
+    expect(keepAt(kept, 10, 40, 10)).toBe(false)
+    expect(keepAt(kept, 35, 40, 10)).toBe(true)
     expect(keepAt(kept, 70, 40, 10)).toBe(false)
     expect(Array.from(kept.passiveVoid)).toEqual(Array.from(removed.passiveVoid, bit => 1 - bit))
   })
@@ -96,6 +96,30 @@ describe('3D CAD import and voxelization', () => {
     await expect(parseStep3D(new TextEncoder().encode('broken STEP').buffer)).rejects.toThrow('STEP')
     await expect(parseStep3D(new TextEncoder().encode('ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;').buffer))
       .rejects.toThrow('STEP')
+  })
+
+  it('rejects misplaced STL delimiters and malformed OBJ numbers or indices', () => {
+    const text = new TextDecoder().decode(stlText(parseStl3D(extrude(square))))
+    const encode = (source: string) => new TextEncoder().encode(source).buffer
+    expect(() => parseStl3D(encode(text.replace('solid topostudio', 'solid endsolid')))).not.toThrow()
+    expect(() => parseStl3D(encode(text.replace(/\r\nendsolid topostudio$/, '').replace('solid topostudio', 'solid endsolid'))))
+      .toThrow()
+    expect(() => parseStl3D(encode(text + '\nfacet normal 0 0 0'))).toThrow()
+    expect(parseStl3D(encode(text + '\n' + text)).triangles.length).toBe(2 * parseStl3D(encode(text)).triangles.length)
+    expect(() => parseObj3D('v 0x0 0 0\nv 1 0 0\nv 1 2 0\nf 1 2 3')).toThrow('vertex')
+    expect(() => parseObj3D('v 0 0 0\nv 1 0 0\nv 1 2 0\nf 1 2 3/')).toThrow('face reference')
+  })
+
+  it('excludes detached zero-area CAD facets from the physical grid bounds', () => {
+    const mesh = parseStl3D(extrude(square))
+    const a = mesh.vertices.length / 3
+    const vertices = new Float64Array(mesh.vertices.length + 9)
+    vertices.set(mesh.vertices)
+    vertices.set([1e15, 1e15, 1e15, 1e15, 1e15, 1e15, 1e15, 1e15, 1e15], mesh.vertices.length)
+    const triangles = Uint32Array.from([...mesh.triangles, a, a + 1, a + 2])
+    const result = voxelize3D({ vertices, triangles }, tier)
+    expect(result.grid).toMatchObject({ widthMm: 80, heightMm: 80, depthMm: 20 })
+    expect(result.passiveVoid.every(value => !value)).toBe(true)
   })
 
   it('loads the real NX STEP cube distributed with occt-import-js in millimetres', async () => {
@@ -111,6 +135,14 @@ describe('3D CAD import and voxelization', () => {
     expect(result.grid.heightMm).toBeCloseTo(300, 9)
     expect(result.grid.depthMm).toBeCloseTo(300, 9)
     expect(result.passiveVoid.every(value => value === 0)).toBe(true)
+  })
+
+  it.each(['mm', 'm', 'in'])('honors embedded %s units in STEP even when a mesh file unit is selected', async unit => {
+    const require = createRequire(import.meta.url)
+    const directory = require.resolve('occt-import-js/package.json')
+    const bytes = await readFile(join(directory, '..', `test/testfiles/cube-units/cube-${unit}.step`))
+    const { grid } = voxelize3D(await importModel3D(`cube-${unit}.step`, Uint8Array.from(bytes).buffer, 'cm'), tier)
+    for (const span of [grid.widthMm, grid.heightMm, grid.depthMm]) expect(span).toBeCloseTo(1000, 9)
   })
 
   it('reports an impossible element budget before allocating the mask', () => {

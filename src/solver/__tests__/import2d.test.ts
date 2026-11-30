@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { dictionaries, languages } from '../../i18n/dictionaries'
 import type { ContourLoop, Point2 } from '../contour'
+import { DrawingBudgetError, maxDrawingFileBytes, maxDrawingPoints } from '../drawingLimits'
 import { elementStiffness, strainDisplacement } from '../elementQ4'
 import { exportDxf, exportStl, exportSvg } from '../export'
 import { importDrawing2D, parseDxf2D, parseSvg2D, proportionalGrid2D, rasterizeDrawing2D } from '../import2d'
@@ -91,6 +92,31 @@ describe('SVG import', () => {
     expect(shape.widthMm).toBeCloseTo(25.4, 10)
     expect(shape.heightMm).toBeCloseTo(50.8, 10)
   })
+
+  it('scales explicitly measured shapes with their group transform', () => {
+    const shape = parseSvg2D('<svg><g transform="scale(2 3)"><rect width="1cm" height="2cm"/></g></svg>')
+    expect(shape.widthMm).toBeCloseTo(20)
+    expect(shape.heightMm).toBeCloseTo(60)
+  })
+
+  it('keeps an elliptical path hole with compact arc flags and both sweep directions', () => {
+    for (const sweep of [0, 1]) {
+      const shape = parseSvg2D(`<svg width="100mm" height="80mm" viewBox="0 0 100 80">
+        <path fill-rule="evenodd" d="M0 0h100v80H0z M30 40a20 10 0 0${sweep}40 0a20 10 0 0${sweep}-40 0z"/>
+      </svg>`)
+      const result = rasterizeDrawing2D(shape, tier)
+      expect(shape.loops).toHaveLength(2)
+      expect(cell(result, 50, 40)).toBe(1)
+      expect(cell(result, 50, 25)).toBe(0)
+      expect(cell(result, 68, 40)).toBe(1)
+    }
+  })
+
+  it('reflects the previous control for shorthand cubic and quadratic path segments', () => {
+    const parse = (d: string) => parseSvg2D(`<svg><path d="${d}"/></svg>`)
+    expect(parse('M0 0 C0 5 5 10 10 10 S20 5 20 0 Q15 -5 10 -5 T0 0 Z'))
+      .toEqual(parse('M0 0 C0 5 5 10 10 10 C15 10 20 5 20 0 Q15 -5 10 -5 Q5 -5 0 0 Z'))
+  })
 })
 
 const loops: ContourLoop[] = [
@@ -148,6 +174,27 @@ it('rejects malformed or empty drawings', () => {
   expect(() => parseDxf2D(drawing(line([0, 0], [3, 0])))).toThrow('closed')
   expect(() => parseSvg2D('<svg><path d="M 0 0 L 10 5 0 z"/></svg>')).toThrow()
   expect(() => parseSvg2D('<svg><rect width="1" height="2"/>')).toThrow()
+  expect(() => parseSvg2D('<svg><rect width="5" height="7"/><g data-x=5/></svg>')).toThrow('attributes')
+  expect(() => parseSvg2D('<svg><rect width="5" height="7"/><polygon points="0,0 3,bad4 5,0"/></svg>')).toThrow('numbers')
+  expect(() => parseSvg2D('<svg><rect width="5" height="7"/></svg> stray')).toThrow()
+  const rectangle = drawing([0, 'LWPOLYLINE', 90, 4, 70, 1,
+    ...profile(0, 0, 5, 7).flatMap(([x, y]) => [10, x, 20, y])])
+  expect(() => parseDxf2D(rectangle.replace(/\r\n0\r\nEOF$/, ''))).toThrow('Incomplete DXF')
+  expect(() => parseDxf2D(rectangle.replace('90\r\n4', '90\r\n5'))).toThrow('Invalid DXF vertex')
+})
+
+it('guards original text size and the contour expansion budget for both drawing formats', () => {
+  const huge = ' '.repeat(maxDrawingFileBytes + 1)
+  for (const parse of [parseDxf2D, parseSvg2D]) expect(() => parse(huge)).toThrow(DrawingBudgetError)
+  const circles = Math.ceil(maxDrawingPoints / 200)
+  expect(() => parseDxf2D(drawing(Array.from({ length: circles }, () => [0, 'CIRCLE', 10, 0, 20, 0, 40, 4]).flat())))
+    .toThrow(DrawingBudgetError)
+  expect(() => parseSvg2D(`<svg><circle r="4"/>${'<circle r="4"/>'.repeat(circles)}</svg>`)).toThrow(DrawingBudgetError)
+})
+
+it('bounds rasterization when many segments span the full height of a tall drawing', () => {
+  const loops = Array.from({ length: 1_500 }, (_, i) => profile(i / 1_500, 0, 0.5 / 1_500, 10_000))
+  expect(() => rasterizeDrawing2D({ widthMm: 1, heightMm: 10_000, loops }, tier)).toThrow(DrawingBudgetError)
 })
 
 it('provides complete localized CAD controls, units and tooltips in all supported dictionaries', () => {

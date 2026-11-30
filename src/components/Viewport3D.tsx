@@ -4,7 +4,6 @@ import {
   DirectionalLight, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
   MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Plane, Raycaster, Scene, SphereGeometry, Vector2, Vector3, WebGLRenderer,
 } from 'three'
-import { fromMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { brickMasks3D, caseColor3D, caseNumber, forceMagnitude3D, validForceMagnitude3D, type EditTool3D, type ForceVector3D } from '../solver3d/design3d'
 import { nodalField3D } from '../solver3d/mesh3d'
@@ -338,18 +337,17 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
   setSections: (values: number[]) => void
   grid: Grid3D
 }) {
-  const { t, length, lengthLabel, lengthUnit } = useTranslation()
+  const { t, length, lengthLabel } = useTranslation()
   const id = useId()
   const limits = [grid.widthMm, grid.heightMm, grid.depthMm]
   return <div className="section-planes-3d" role="group" aria-label={t('sections3d')}>
     {sections.map((value, i) => {
-      const limit = fromMillimeters(limits[i], lengthUnit)
       const coordinate = `${length(value * limits[i])} ${lengthLabel}`
       return <div key={axes[i]} className="section-axis-3d">
         <Tooltip message="hint3dSection"><label htmlFor={`${id}-${i}`}>{axes[i]}</label></Tooltip>
-        <input id={`${id}-${i}`} type="range" min={0} max={limit} step={limit / 100} value={value * limit}
+        <input id={`${id}-${i}`} type="range" min={0} max={100} step={1} value={Math.round(100 * value)}
           aria-valuetext={coordinate}
-          onChange={event => setSections(sections.map((prior, axis) => axis === i ? event.target.valueAsNumber / limit : prior))} />
+          onChange={event => setSections(sections.map((prior, axis) => axis === i ? event.target.valueAsNumber / 100 : prior))} />
         <output>{coordinate}</output>
       </div>
     })}
