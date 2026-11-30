@@ -170,19 +170,18 @@ it('names the English Hex8 option Bricks for rectangular cells', () => {
   expect(dictionaries.en.hex8Elements3d).toBe('Hex8 (Bricks)')
 })
 
-it('shows section planes and opens load placement without exposing FEM views in the implicit tab', () => {
+it('shows section planes and keeps boundary placement visible without exposing FEM views in the implicit tab', () => {
   act(() => root.render(<ImplicitWorkbench3D active={false} header={transport => transport} />))
   function labels() { return Array.from(mount.querySelectorAll('label, button'), node => node.textContent) }
   expect(labels()).not.toContain(dictionaries.en.meshWireframe3d)
   expect(labels()).not.toContain(dictionaries.en.removedGhost3d)
   expect(labels()).not.toContain(dictionaries.en.femMesh3d)
-  expect(labels()).not.toContain(dictionaries.en.placeLoad3d)
+  expect(labels()).toContain(dictionaries.en.boundaryAddLoad3d)
   expect(mount.querySelectorAll('.section-planes-3d input')).toHaveLength(3)
-  const editor = mount.querySelector('details')!
-  act(() => {
-    editor.open = true
-    editor.dispatchEvent(new Event('toggle'))
-  })
-  expect(labels()).toContain(dictionaries.en.placeLoad3d)
+  expect(mount.querySelector('.boundary-editor-3d h2')?.textContent).toBe(dictionaries.en.boundaryStudio3d)
+  const loadTool = Array.from(mount.querySelectorAll<HTMLButtonElement>('.boundary-tools-3d button'))
+    .find(button => button.textContent === dictionaries.en.boundaryAddLoad3d)!
+  act(() => loadTool.click())
+  expect(labels()).toContain(dictionaries.en.boundaryBore3d)
   expect(mount.querySelector('.load-list-3d li')).not.toBeNull()
 })

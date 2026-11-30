@@ -1,5 +1,6 @@
 import { adaptiveBoundary3D, maxAdaptiveTetrahedra3D, tetCoordinates3D, type AdaptiveMesh3D } from './adaptiveMesh3d'
-import { brickMasks3D, rigidComponents3D, rigidComponentsStable3D } from './design3d'
+import { brickMasks3D, rigidComponents3D, rigidComponentsStable3D, rigidRankAt3D } from './design3d'
+import { assembleBoundaryRhs3D, compileBoundaryRegions3D, gravityIntegration3D } from './loads3d'
 import { elasticity3D } from './elementH8'
 import { tet4Stiffness } from './elementT4'
 import { cellSize, ProblemError3D, type SimpProblem3D } from './types3d'
@@ -336,7 +337,9 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
   const brickMasks = brickMasks3D(problem)
   const solid = Uint8Array.from(mesh.bricks, e => brickMasks.solid[e])
   const voidMask = Uint8Array.from(mesh.bricks, e => brickMasks.voidMask[e])
-  const { supports, loadCases } = adaptiveBoundary3D(problem, mesh)
+  const legacy = adaptiveBoundary3D(problem, mesh)
+  const regions = compileBoundaryRegions3D(problem, mesh)
+  const supports = [...legacy.supports, ...regions.supports]
   const { nodes, elements } = mesh.stats
   const { neighbors, tetrahedra, positions } = mesh
   const components = rigidComponents3D(voidMask, nodes, e => neighbors.subarray(4 * e, 4 * e + 4),
@@ -349,23 +352,13 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
     if (live[s.node] < 0) continue
     for (const [d, flag] of [s.fixX, s.fixY, s.fixZ].entries()) if (flag) fixed[3 * s.node + d] = 1
   }
-  const loaded = new Uint8Array(nodes)
-  const forces = loadCases.map(({ forces }) => {
-    const rhs = new Float64Array(fixed.length)
-    for (const { node, fx, fy, fz } of forces) {
-      if (!(fx || fy || fz)) continue
-      if (!(live[node] >= 0)) throw new ProblemError3D('attachment3dError')
-      loaded[node] = 1
-      if (!fixed[3 * node]) rhs[3 * node] += fx
-      if (!fixed[3 * node + 1]) rhs[3 * node + 1] += fy
-      if (!fixed[3 * node + 2]) rhs[3 * node + 2] += fz
-    }
-    return rhs
-  })
-  if (!forces.some(rhs => rhs.some(value => value !== 0))) throw new ProblemError3D('load3dError')
+  const cases = legacy.loadCases.map(({ forces }, i) => [...forces, ...regions.cases[i]])
+  const boundary = assembleBoundaryRhs3D(problem, fixed, supports, cases, gravityIntegration3D(problem, voidMask, mesh), node => live[node] >= 0)
   const { widthMm, heightMm, depthMm } = problem.grid
-  if (!rigidComponentsStable3D(components, supports, Math.max(widthMm, heightMm, depthMm),
-    n => positions.subarray(3 * n, 3 * n + 3), loaded)) throw new ProblemError3D('componentSupport3dError')
+  const span = Math.max(widthMm, heightMm, depthMm)
+  const position = (n: number) => positions.subarray(3 * n, 3 * n + 3)
+  if (rigidRankAt3D(supports, nodes, span, position) < 6) throw new ProblemError3D('support3dError')
+  if (!rigidComponentsStable3D(components, supports, span, position, boundary.loaded)) throw new ProblemError3D('componentSupport3dError')
   const representatives = Int32Array.from(mesh.levels, (_, e) => e)
   const sy = problem.params.symmetry?.includes('y'), sz = problem.params.symmetry?.includes('z')
   if (sy || sz) {
@@ -381,5 +374,5 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
       representatives[e] = rep
     }
   }
-  return { solid, voidMask, fixed, forces, representatives, allowed, brickMasks: { solid: brickMasks.solid, void: brickMasks.voidMask } }
+  return { solid, voidMask, fixed, ...boundary, representatives, allowed, brickMasks: { solid: brickMasks.solid, void: brickMasks.voidMask } }
 }

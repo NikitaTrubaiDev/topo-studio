@@ -46,7 +46,7 @@ async function selectEngine(engine: SolverEngine3D) {
   if (request !== engineRequest) return
   backend = next
   solver?.setBackend(backend)
-  send({ type: 'engine', engine: backend ? 'wasm' : 'js' })
+  send({ type: 'engine', engine: solver?.engine ?? (backend ? 'wasm' : 'js') })
 }
 
 function reportEngineFallback(next: Simp3D | LevelSet3D) {

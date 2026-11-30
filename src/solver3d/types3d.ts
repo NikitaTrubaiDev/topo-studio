@@ -35,6 +35,8 @@ export interface Support3D {
   fixX: boolean
   fixY: boolean
   fixZ: boolean
+  /** Additional homogeneous constraints n·u = 0 in global coordinates. */
+  directions?: readonly Vector3D[]
 }
 
 export interface Force3D {
@@ -47,7 +49,34 @@ export interface Force3D {
 export interface LoadCase3D {
   id: string
   forces: readonly Force3D[]
+  loads?: readonly LoadRegion3D[]
 }
+
+export type Vector3D = readonly [number, number, number]
+export type SelectionMode3D = 'face' | 'bore' | 'point'
+export type Axis3D = 'x' | 'y' | 'z' | 'normal' | 'bore'
+
+export type PointTarget3D = { kind: 'point'; center: Vector3D; radiusMm?: number }
+export type FaceTarget3D = { kind: 'face'; center: Vector3D; normal: Vector3D; areaMm2: number; facets: Float64Array }
+export type BoreTarget3D = {
+  kind: 'bore'; center: Vector3D; axis: Vector3D; radiusMm: number; lengthMm: number; facets: Float64Array
+}
+/** Surface facets are packed as consecutive triples of XYZ vertices in model mm. */
+export type BoundaryTarget3D = PointTarget3D | FaceTarget3D | BoreTarget3D
+
+export type LoadRegion3D = { id: string } & (
+  | { kind: 'force'; target: BoundaryTarget3D; vector: Vector3D }
+  | { kind: 'torque'; target: BoundaryTarget3D; axis: Axis3D; momentNm: number }
+  | { kind: 'pressure'; target: FaceTarget3D; pressureMPa: number }
+  | { kind: 'bearing'; target: BoreTarget3D; vector: Vector3D }
+  | { kind: 'gravity'; acceleration: Vector3D }
+)
+
+export type SupportRegion3D = { id: string } & (
+  | { kind: 'fixed'; target: BoundaryTarget3D }
+  | { kind: 'pin'; target: BoreTarget3D; restraint: 'radial' | 'xyz' }
+  | { kind: 'roller'; target: BoundaryTarget3D; axis: Exclude<Axis3D, 'bore'> }
+)
 
 export interface SimpProblem3D {
   elementType?: ElementType3D
@@ -57,6 +86,7 @@ export interface SimpProblem3D {
   material: Material
   params: SimpParams3D
   supports: readonly Support3D[]
+  supportRegions?: readonly SupportRegion3D[]
   loadCases: readonly LoadCase3D[]
   /** One mask entry per brick. In Tet4 mode all five tetrahedra inherit it. */
   passive?: PassiveMasks
@@ -90,7 +120,7 @@ export const maxCellAspectRatio3D = 4
 
 export type ProblemIssue3D = 'settings3dError' | 'aspectRatio3dError' | 'mask3dError' | 'support3dError' | 'load3dError'
   | 'forceMagnitude3dError' | 'componentSupport3dError' | 'attachment3dError' | 'volume3dError' | 'solve3dError' | 'adaptiveBudget3dError'
-  | 'levelSetLoadPath3dError'
+  | 'levelSetLoadPath3dError' | 'region3dError' | 'direction3dError' | 'coordinate3dError'
 
 export class ProblemError3D extends Error {
   constructor(readonly code: ProblemIssue3D, readonly relativeResidual?: number) {

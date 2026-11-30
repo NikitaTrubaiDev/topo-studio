@@ -7,6 +7,7 @@ import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEve
 import * as exports3D from '../../solver3d/export3d'
 import * as downloads from '../ExportDialog'
 import { nodePosition } from '../../solver3d/types3d'
+import { LengthUnitContext } from '../../i18n'
 import App from '../../App'
 import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D from '../Workbench3D'
@@ -87,6 +88,33 @@ it.each(['1e155', '1e-200'])('rejects %s N in both the magnitude editor and an e
   }
   expect(ManualWorker.instances).toHaveLength(1)
 })
+
+it.each([['FEM', Workbench3D, 'cm', 10], ['SDF', ImplicitWorkbench3D, 'm', 1000]] as const)(
+  'applies a coordinate load and a coordinate support through the shared %s panel',
+  (_, Workbench, unit, scale) => {
+    act(() => root.render(<LengthUnitContext.Provider value={unit}><Workbench active header={transport => transport} /></LengthUnitContext.Provider>))
+    const request = () => {
+      const command = ManualWorker.instances.at(-1)!.postMessage.mock.calls[0][0]
+      if (!('type' in command) || command.type !== 'preview') throw new Error('Expected preview command')
+      return command.problem
+    }
+    const { grid } = request()
+    const point = [grid.widthMm, grid.heightMm / 2, grid.depthMm / 2]
+    for (const [i, axis] of ['x', 'y', 'z'].entries()) slide(`.boundary-coordinates-3d input[name="${axis}"]`, String(point[i] / scale))
+    const apply = () => act(() => mount.querySelector<HTMLButtonElement>('.boundary-coordinates-3d button[type="submit"]')!.click())
+    apply()
+    expect(request().loadCases[0].loads).toMatchObject([{ kind: 'force', target: { kind: 'point', center: point } }])
+    const support = Array.from(mount.querySelectorAll<HTMLButtonElement>('.boundary-editor-3d button'))
+      .find(button => button.textContent === 'Support')!
+    act(() => support.click())
+    slide('.boundary-coordinates-3d input[name="radius"]', String(5 / scale))
+    apply()
+    expect(request().supportRegions).toMatchObject([{ kind: 'fixed', target: { kind: 'point', center: point, radiusMm: 5 } }])
+    act(() => button('Undo').click())
+    expect(request().supportRegions).toBeUndefined()
+    act(() => button('Redo').click())
+    expect(request().supportRegions).toHaveLength(1)
+  })
 
 it('keeps controls responsive during high-resolution nonlinear Tet4 preview and rejects stale replies', () => {
   const first = ManualWorker.instances[0]

@@ -12,7 +12,10 @@ export function firstVisibleMeshHit3D(ray: Raycaster, root: Object3D, planes: re
   root.traverseVisible(object => {
     if (object instanceof Mesh && !Array.isArray(object.material) && object.material.visible) meshes.push(object)
   })
-  return ray.intersectObjects(meshes, false).find(hit => hit.distance <= maxDistance && pointVisible3D(hit.point, planes))
+  return ray.intersectObjects(meshes, false).find(hit => {
+    const material = (hit.object as Mesh).material
+    return (hit.distance <= maxDistance || (!Array.isArray(material) && !material.depthTest)) && pointVisible3D(hit.point, planes)
+  })
 }
 
 export function snapEditNode3D(grid: Grid3D, hit: Vector3, voidMask: Uint8Array, planes: readonly Plane[]) {

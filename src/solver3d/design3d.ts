@@ -1,7 +1,9 @@
-import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type Force3D, type Grid3D, type SimpProblem3D, type Support3D } from './types3d'
+import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoundaryTarget3D, type Force3D,
+  type Grid3D, type SimpProblem3D, type Support3D, type Vector3D } from './types3d'
+import { basis3D, norm3D, unit3D, xyz3D } from './vectors3d'
 
 export type ForceVector3D = Omit<Force3D, 'node'>
-export type Boundary3D = Pick<SimpProblem3D, 'supports' | 'loadCases'>
+export type Boundary3D = Pick<SimpProblem3D, 'supports' | 'supportRegions' | 'loadCases'>
 export type EditTool3D = 'orbit' | 'load' | 'support'
 const supportAxes = ['fixX', 'fixY', 'fixZ'] as const
 export type SupportKind3D = 'fixed' | 'pin' | typeof supportAxes[number]
@@ -38,6 +40,23 @@ export function remapBoundary3D(design: Boundary3D, oldGrid: Grid3D, grid: Grid3
   const counts = [grid.nelx, grid.nely, grid.nelz]
   const oldCounts = [oldGrid.nelx, oldGrid.nely, oldGrid.nelz]
   const physicalScale = cellSize(grid)
+  const scale = [grid.widthMm / oldGrid.widthMm, grid.heightMm / oldGrid.heightMm, grid.depthMm / oldGrid.depthMm]
+  const transform = (point: Vector3D) => xyz3D(point.map((value, i) => value * scale[i]))
+  const remapTarget = <T extends BoundaryTarget3D>(target: T): T => {
+    if (scale.every(value => value === 1)) return target
+    const center = transform(target.center)
+    if (target.kind === 'point') return { ...target, center }
+    const facets = target.facets.map((value, i) => value * scale[i % 3])
+    const determinant = scale.reduce((product, value) => product * value, 1)
+    if (target.kind === 'face') {
+      const normal = xyz3D(target.normal.map((value, i) => value / scale[i]))
+      return { ...target, center, facets, normal: unit3D(normal), areaMm2: target.areaMm2 * determinant * norm3D(normal) }
+    }
+    const axis = transform(target.axis), axialScale = norm3D(axis)
+    return { ...target, center, facets, axis: unit3D(axis), lengthMm: target.lengthMm * axialScale,
+      radiusMm: target.radiusMm * Math.sqrt(determinant / axialScale) }
+  }
+  const remapRegion = <T extends { target: BoundaryTarget3D }>(region: T): T => ({ ...region, target: remapTarget(region.target) })
   const mapping = new Map<number, number>()
   function remap(node: number) {
     if (!Number.isInteger(node) || node < 0 || node >= nodeCount(oldGrid)) return -1
@@ -67,6 +86,7 @@ export function remapBoundary3D(design: Boundary3D, oldGrid: Grid3D, grid: Grid3
     if (node < 0) continue
     const merged = supports.get(node) ?? { node, fixX: false, fixY: false, fixZ: false }
     for (const axis of supportAxes) merged[axis] ||= support[axis]
+    if (support.directions?.length) merged.directions = [...merged.directions ?? [], ...support.directions]
     supports.set(node, merged)
   }
   const loadCases = design.loadCases.map(load => {
@@ -80,9 +100,12 @@ export function remapBoundary3D(design: Boundary3D, oldGrid: Grid3D, grid: Grid3
       merged.fz += force.fz
       forces.set(node, merged)
     }
-    return { ...load, forces: [...forces.values()].filter(force => forceMagnitude3D(force) > 0) }
+    return { ...load, forces: [...forces.values()].filter(force => forceMagnitude3D(force) > 0),
+      ...(load.loads && { loads: load.loads.map(region => region.kind === 'gravity' ? region : remapRegion(region)) }) }
   })
-  return { supports: [...supports.values()], loadCases }
+  return { supports: [...supports.values()], loadCases, ...(design.supportRegions && {
+    supportRegions: design.supportRegions.map(remapRegion),
+  }) }
 }
 
 /** Brick masks are mirrored across the same representatives used by the optimizer. */
@@ -181,10 +204,7 @@ export function rigidRankAt3D(supports: readonly Support3D[], count: number, sca
   for (const support of supports) {
     if (!Number.isInteger(support.node) || support.node < 0 || support.node >= count) continue
     const [x, y, z] = Array.from(position(support.node), value => value / scale - 0.5)
-    const rows = rigidModes(x, y, z)
-    for (let axis = 0; axis < 3; axis++) {
-      if (!support[supportAxes[axis]]) continue
-      const row = rows[axis]
+    for (const row of supportRows(support, rigidModes(x, y, z))) {
       for (const direction of basis) {
         const projection = row.reduce((total, value, i) => total + value * direction[i], 0)
         for (let i = 0; i < 6; i++) row[i] -= projection * direction[i]
@@ -195,6 +215,17 @@ export function rigidRankAt3D(supports: readonly Support3D[], count: number, sca
     }
   }
   return basis.length
+}
+
+function supportRows(support: Support3D, modes: number[][]) {
+  const rows = modes.filter((_, i) => support[supportAxes[i]])
+  for (const [x, y, z] of support.directions ?? []) rows.push(
+    modes[0].map((value, i) => x * value + y * modes[1][i] + z * modes[2][i]))
+  return rows
+}
+
+export function supportDirections3D({ fixX, fixY, fixZ, directions }: Support3D) {
+  return [...basis3D.filter((_, i) => [fixX, fixY, fixZ][i]), ...directions ?? []]
 }
 
 function rigidModes(x: number, y: number, z: number) {
@@ -270,8 +301,7 @@ export function rigidComponentsStable3D({ count, firstBody, joints }: ReturnType
   for (const support of supports) {
     const body = firstBody[support.node]
     if (!(body >= 0)) continue
-    const modes = modesAt(support.node)
-    supportAxes.forEach((axis, i) => { if (support[axis]) addRow(modes[i], body) })
+    for (const row of supportRows(support, modesAt(support.node))) addRow(row, body)
     if (pivots.size === 6 * count) return true
   }
   for (const [node, bodies] of joints) {

@@ -7,7 +7,8 @@ declare module 'occt-import-js' {
       angularDeflection: number
     }): {
       success: boolean
-      meshes?: { attributes: { position: { array: number[] } }; index: { array: number[] } }[]
+      meshes?: { attributes: { position: { array: number[] } }; index: { array: number[] };
+        brep_faces?: { first: number; last: number }[] }[]
     }
   }
 

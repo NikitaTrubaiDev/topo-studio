@@ -35,7 +35,9 @@ scope.onmessage = async ({ data }: MessageEvent<ImportRequest3D>) => {
     const voxel = voxelizePrepared3D(source.mesh, data.tier, data.adaptive, mask && { mesh: mask.source.mesh, mode: mask.mode })
     send({ type: 'result', result: { source, mask, ...voxel } }, [
       source.mesh.vertices.buffer, source.mesh.triangles.buffer, voxel.passiveVoid.buffer,
+      ...(source.mesh.brepFaces ? [source.mesh.brepFaces.buffer] : []),
       ...(mask ? [mask.source.mesh.vertices.buffer, mask.source.mesh.triangles.buffer] : []),
+      ...(mask?.source.mesh.brepFaces ? [mask.source.mesh.brepFaces.buffer] : []),
     ])
   } catch (error) {
     send({ type: 'error', budget: error instanceof GridBudgetError })

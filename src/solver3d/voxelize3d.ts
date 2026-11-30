@@ -59,6 +59,7 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
   }
   const edges = new Map<number, number>()
   const faces: number[] = []
+  const groups: number[] = []
   const stride = welded.length / 3
   for (let i = 0; i < triangles.length; i += 3) {
     if (!nondegenerate[i / 3]) continue
@@ -66,6 +67,7 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
     // A STEP face at a pole may contain zero-area triangles after welding.
     if (!triangleNormal(welded, a, b, c).some(Boolean)) continue
     faces.push(a, b, c)
+    if (mesh.brepFaces) groups.push(mesh.brepFaces[i / 3])
     for (const [from, to] of [[a, b], [b, c], [c, a]]) {
       const key = Math.min(from, to) * stride + Math.max(from, to)
       edges.set(key, (edges.get(key) ?? 0) + 1)
@@ -75,7 +77,8 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
   for (const count of edges.values()) {
     if (count !== 2) throw new RangeError('The triangle mesh is not closed')
   }
-  if (faces.length === 3 * validTriangles) return { vertices: Float64Array.from(welded), triangles: Uint32Array.from(faces) }
+  const metadata = mesh.brepFaces && { brepFaces: Int32Array.from(groups) }
+  if (faces.length === 3 * validTriangles) return { ...metadata, vertices: Float64Array.from(welded), triangles: Uint32Array.from(faces) }
   // Welding can collapse tiny isolated facets. Exclude their unused vertices from the domain bounds.
   const remap = new Int32Array(stride).fill(-1)
   const surviving: number[] = []
@@ -84,7 +87,7 @@ export function prepareMesh3D(mesh: Surface3D): Surface3D {
     remap[index] = surviving.length / 3
     surviving.push(welded[3 * index], welded[3 * index + 1], welded[3 * index + 2])
   }
-  return { vertices: Float64Array.from(surviving), triangles: Uint32Array.from(faces, index => remap[index]) }
+  return { ...metadata, vertices: Float64Array.from(surviving), triangles: Uint32Array.from(faces, index => remap[index]) }
 }
 
 function bounds3D(vertices: Float64Array, used?: Uint8Array) {
@@ -176,5 +179,5 @@ export function voxelizePrepared3D(mesh: Surface3D, tier: GridTier3D, adaptive: 
   const region = mask && insideMask(mask.mesh, grid, origin)
   const passiveVoid = inside.map((bit, i) => Number(!bit || (!!region && !!region[i] !== (mask?.mode === 'inside'))))
   if (passiveVoid.every(Boolean)) throw new RangeError('No solid cells at the selected resolution')
-  return { grid, passiveVoid }
+  return { grid, passiveVoid, origin }
 }

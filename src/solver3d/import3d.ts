@@ -122,17 +122,27 @@ export async function parseStep3D(data: ArrayBuffer): Promise<Surface3D> {
   })
   if (!result.success || !result.meshes?.length) throw new RangeError('Invalid or empty STEP model')
   const vertices: number[] = [], triangles: number[] = []
+  const faces: number[] = []
+  let faceId = 0
   for (const part of result.meshes) {
     const offset = vertices.length / 3
     const positions = part.attributes.position.array, indices = part.index.array
     if (positions.length % 3 || indices.length % 3) throw new RangeError('Invalid STEP tessellation')
+    const groups = new Int32Array(indices.length / 3).fill(-1)
+    for (const { first, last } of part.brep_faces ?? []) {
+      if (Number.isInteger(first) && Number.isInteger(last) && first >= 0 && last >= first && last < groups.length) {
+        groups.fill(faceId, first, last + 1)
+      }
+      faceId++
+    }
+    for (const face of groups) faces.push(face)
     for (const value of positions) vertices.push(value)
     for (const index of indices) {
       if (!Number.isInteger(index) || index < 0 || index >= positions.length / 3) throw new RangeError('Invalid STEP triangle')
       triangles.push(offset + index)
     }
   }
-  return mesh(vertices, triangles, 'mm')
+  return { ...mesh(vertices, triangles, 'mm'), brepFaces: Int32Array.from(faces) }
 }
 
 export async function importModel3D(name: string, data: ArrayBuffer, unit: ImportLengthUnit = 'mm') {

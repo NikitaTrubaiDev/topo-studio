@@ -1,4 +1,5 @@
 import { Multigrid3D } from './multigrid3d'
+import { projectDirections3D, type DirectionalConstraints3D } from './loads3d'
 import { Stiffness3D } from './stiffness3d'
 import type { UnstructuredStiffness3D } from './unstructuredTet4'
 import { nodeCount, type ElementType3D, type Grid3D, type Support3D } from './types3d'
@@ -32,12 +33,15 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
   private readonly product: Float64Array
   private readonly trial: Float64Array
   private readonly preconditioned: Float64Array
+  private readonly constrained?: DirectionalConstraints3D
 
   constructor(grid: Grid3D, readonly Ke: Float64Array, readonly fixed: Uint8Array,
-    options: { nu?: number; elementType?: ElementType3D; matrices?: readonly Float64Array[]; stiffness?: S } = {}) {
+    options: { nu?: number; elementType?: ElementType3D; matrices?: readonly Float64Array[]; stiffness?: S;
+      directions?: DirectionalConstraints3D } = {}) {
     const { nu, elementType = 'hex8', matrices = [Ke], stiffness } = options
     const operator = stiffness ?? new Stiffness3D(grid, matrices, fixed, elementType)
     this.stiffness = operator as S
+    this.constrained = options.directions
     if (operator instanceof Stiffness3D && nu !== undefined && Math.min(grid.nelx, grid.nely, grid.nelz) >= 4) {
       this.multigrid = new Multigrid3D(operator, nu, elementType)
     }
@@ -61,6 +65,7 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
 
   apply(u: Float64Array, out: Float64Array) {
     this.stiffness.apply(u, out)
+    projectDirections3D(out, this.constrained)
   }
 
   /** u holds the previous solution on entry and the solution in mm on exit. */
@@ -71,6 +76,7 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
     const precondition = () => {
       if (multigrid) multigrid.apply(residual, preconditioned)
       else for (let j = 0; j < u.length; j++) preconditioned[j] = inverseDiagonal[j] * residual[j]
+      projectDirections3D(preconditioned, this.constrained)
       return dot(residual, preconditioned)
     }
     let scale = 0
@@ -84,6 +90,8 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
       u[j] = fixed[j] ? 0 : u[j] / scale
     }
     if (u.some(value => !Number.isFinite(value))) u.fill(0)
+    projectDirections3D(u, this.constrained)
+    projectDirections3D(rhs, this.constrained)
     let energy = 0
     const refresh = () => {
       this.apply(u, product)
@@ -153,6 +161,7 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
     // Check the true residual before returning a warm start to subsequent iterations.
     errorSquared = refresh()
     for (let j = 0; j < u.length; j++) u[j] = fixed[j] ? 0 : u[j] * scale
+    projectDirections3D(u, this.constrained)
     const finite = u.every(Number.isFinite)
     return { converged: finite && errorSquared <= target, iterations, relativeResidual: Math.sqrt(errorSquared / normSquared) }
   }

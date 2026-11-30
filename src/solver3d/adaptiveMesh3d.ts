@@ -1,4 +1,4 @@
-import { brickMasks3D } from './design3d'
+import { brickMasks3D, snapNode3D } from './design3d'
 import { tetFaces } from './elementT4'
 import { cellSize, elementIndex, nodePosition, nodeIndex3D, ProblemError3D, type Grid3D, type SimpProblem3D } from './types3d'
 
@@ -114,7 +114,11 @@ function featureTargets(problem: SimpProblem3D, options: AdaptiveOptions3D, dims
   }
   // Keep edited boundary conditions at their exact coordinates even when the
   // optional surrounding refinement is disabled.
-  const anchors = [...supports.filter(s => s.fixX || s.fixY || s.fixZ), ...loadCases.flatMap(load => load.forces.filter(f => f.fx || f.fy || f.fz))]
+  const regions = [...problem.supportRegions ?? [], ...loadCases.flatMap(load => load.loads ?? [])]
+  const pointAnchors = regions.flatMap(region => region.kind !== 'gravity' && region.target.kind === 'point' && region.target.center.every(Number.isFinite)
+    ? [{ node: snapNode3D(grid, region.target.center) }] : [])
+  const anchors = [...supports.filter(s => s.fixX || s.fixY || s.fixZ || s.directions?.length),
+    ...loadCases.flatMap(load => load.forces.filter(f => f.fx || f.fy || f.fz)), ...pointAnchors]
   for (const { node } of anchors) {
     if (node < 0 || node >= (nx + 1) * (ny + 1) * (nz + 1) || !Number.isInteger(node)) continue
     if (options.refineLoads) markPoint(node, Math.floor(size / 4), 1)
@@ -410,9 +414,11 @@ export function adaptiveBoundary3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D)
   const steps = cellSize(grid)
   const flags = ['fixX', 'fixY', 'fixZ'] as const
   const byNode = new Map<number, number>()
+  const directed = new Map<number, NonNullable<SimpProblem3D['supports'][number]['directions']>>()
   for (const s of problem.supports) {
     const value = flags.reduce((mask, axis, i) => mask | (s[axis] ? 1 << i : 0), byNode.get(s.node) ?? 0)
     byNode.set(s.node, value)
+    if (s.directions?.length) directed.set(s.node, [...directed.get(s.node) ?? [], ...s.directions])
   }
   const original = new Map<number, number>()
   const supports: SimpProblem3D['supports'][number][] = []
@@ -420,7 +426,8 @@ export function adaptiveBoundary3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D)
     const q = axes.map(d => mesh.positions[3 * node + d] / steps[d])
     const lo = q.map((v, d) => Math.max(0, Math.min(counts[d], Math.floor(v + 1e-9))))
     const hi = q.map((v, d) => Math.max(0, Math.min(counts[d], Math.ceil(v - 1e-9))))
-    if (lo.every((v, d) => v === hi[d])) original.set(nodeIndex3D(grid, ...point(lo)), node)
+    const ref = lo.every((v, d) => v === hi[d]) ? nodeIndex3D(grid, ...point(lo)) : undefined
+    if (ref !== undefined) original.set(ref, node)
     if (!byNode.size) continue
     let mask = 7
     for (const corner of corners) {
@@ -428,7 +435,8 @@ export function adaptiveBoundary3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D)
       mask &= byNode.get(reference) ?? 0
       if (!mask) break
     }
-    if (mask) supports.push({ node, fixX: !!(mask & 1), fixY: !!(mask & 2), fixZ: !!(mask & 4) })
+    const directions = ref === undefined ? undefined : directed.get(ref)
+    if (mask || directions?.length) supports.push({ node, fixX: !!(mask & 1), fixY: !!(mask & 2), fixZ: !!(mask & 4), directions })
   }
   return { supports, original,
     loadCases: problem.loadCases.map(load => ({ ...load, forces: load.forces.map(f => ({ ...f, node: original.get(f.node) ?? -1 })) })) }

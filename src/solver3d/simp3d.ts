@@ -4,6 +4,8 @@ import { brickMasks3D, forceMagnitude3D, nodeTouchesMaterial3D, rigidComponents3
 import { elasticity3D, h8Corners, h8Stiffness, strainDisplacementH8, vonMises3D } from './elementH8'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
 import { DensityFilter3D, projectDensity3D } from './filter3d'
+import { assembleBoundaryRhs3D, compileBoundaryRegions3D, gravityIntegration3D,
+  type DirectionalConstraints3D, type GravityIntegration3D } from './loads3d'
 import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
@@ -44,13 +46,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
   const { grid, params, material, passive, supports, loadCases, elementType = 'hex8' } = problem
   const { nelx, nely, nelz } = grid
   const count = elementCount(grid)
-  if (elementType === 'adaptiveTet4') {
-    if (problem.adaptive && ![1, 2].includes(problem.adaptive.maxLevel)) throw new ProblemError3D('settings3dError')
-    const mesh = problem.mesh ?? generateAdaptiveMesh3D(problem)
-    validateProblem3D({ ...problem, elementType: 'hex8' })
-    return unstructuredSetup3D(problem, mesh)
-  }
-  if ((elementType !== 'hex8' && elementType !== 'tet4') || ![nelx, nely, nelz, params.maxIter].every(value => Number.isSafeInteger(value) && value > 0)
+  if (!['hex8', 'tet4', 'adaptiveTet4'].includes(elementType) || ![nelx, nely, nelz, params.maxIter].every(value => Number.isSafeInteger(value) && value > 0)
     || ![grid.widthMm, grid.heightMm, grid.depthMm, material.E0, material.Emin, material.yieldMPa,
       material.densityKgM3, params.rmin, params.volFrac, params.moveLimit].every(positive)
     || !(material.nu > -1 && material.nu < 0.5) || material.Emin > material.E0
@@ -77,36 +73,39 @@ export function validateProblem3D(problem: SimpProblem3D) {
   const validNode = (node: number) => Number.isInteger(node) && node >= 0 && node < nodes
   for (const support of supports) {
     if (!validNode(support.node)) throw new ProblemError3D('support3dError')
-    if ((support.fixX || support.fixY || support.fixZ) && !nodeTouchesMaterial3D(grid, support.node, voidMask)) {
+    if ((support.fixX || support.fixY || support.fixZ || support.directions?.length) && !nodeTouchesMaterial3D(grid, support.node, voidMask)) {
       throw new ProblemError3D('attachment3dError')
     }
   }
-  const fixed = fixedDofs3D(grid, supports)
-  if (rigidRank3D(grid, supports) < 6) throw new ProblemError3D('support3dError')
   const ids = new Set<string>()
-  const loaded = new Uint8Array(nodes)
-  const forces = loadCases.map(load => {
+  for (const load of loadCases) {
     if (!load.id || ids.has(load.id)) throw new ProblemError3D('load3dError')
     ids.add(load.id)
-    const rhs = new Float64Array(fixed.length)
     for (const { node, fx, fy, fz } of load.forces) {
       if (!validNode(node)) throw new ProblemError3D('load3dError')
       const magnitude = forceMagnitude3D({ fx, fy, fz })
       if (magnitude !== 0) {
         if (!validForceMagnitude3D(magnitude)) throw new ProblemError3D('forceMagnitude3dError')
         if (!nodeTouchesMaterial3D(grid, node, voidMask)) throw new ProblemError3D('attachment3dError')
-        loaded[node] = 1
       }
-      if (!fixed[3 * node]) rhs[3 * node] += fx
-      if (!fixed[3 * node + 1]) rhs[3 * node + 1] += fy
-      if (!fixed[3 * node + 2]) rhs[3 * node + 2] += fz
     }
-    if (rhs.some(value => !Number.isFinite(value))) throw new ProblemError3D('load3dError')
-    return rhs
-  })
-  if (!forces.some(rhs => rhs.some(value => value !== 0))) throw new ProblemError3D('load3dError')
-  validateComponentSupports(problem, voidMask, loaded)
-  if (elementType === 'hex8') return { solid, voidMask, fixed, forces, representatives, allowed, brickMasks: { solid, void: voidMask } }
+  }
+  if (elementType === 'adaptiveTet4') {
+    if (problem.adaptive && ![1, 2].includes(problem.adaptive.maxLevel)) throw new ProblemError3D('settings3dError')
+    return unstructuredSetup3D(problem, problem.mesh ?? generateAdaptiveMesh3D(problem))
+  }
+  const regions = compileBoundaryRegions3D(problem)
+  const restraints = [...supports, ...regions.supports]
+  const fixed = fixedDofs3D(grid, restraints)
+  if (rigidRank3D(grid, restraints) < 6) throw new ProblemError3D('support3dError')
+  const cases = loadCases.map(({ forces }, i) => [...forces, ...regions.cases[i]])
+  const setup = (elements: Uint8Array) => {
+    const boundary = assembleBoundaryRhs3D(problem, fixed, restraints, cases, gravityIntegration3D(problem, elements),
+      node => nodeTouchesMaterial3D(grid, node, voidMask))
+    validateComponentSupports({ ...problem, supports: restraints }, voidMask, boundary.loaded)
+    return boundary
+  }
+  if (elementType === 'hex8') return { solid, voidMask, fixed, ...setup(voidMask), representatives, allowed, brickMasks: { solid, void: voidMask } }
 
   const tetSolid = new Uint8Array(5 * count), tetVoid = new Uint8Array(5 * count)
   const tetRepresentatives = new Int32Array(5 * count)
@@ -127,7 +126,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
       tetVoid[e] = voidMask[brick]
     }
   }
-  return { solid: tetSolid, voidMask: tetVoid, fixed, forces, representatives: tetRepresentatives, allowed,
+  return { solid: tetSolid, voidMask: tetVoid, fixed, ...setup(tetVoid), representatives: tetRepresentatives, allowed,
     brickMasks: { solid, void: voidMask } }
 }
 
@@ -146,12 +145,13 @@ export class Analysis3D {
   private readonly strain = new Float64Array(6)
   private readonly loadedNodes: Uint8Array
   private readonly displacementNodes: Uint8Array
+  private readonly workingForce?: Float64Array
   readonly displacements: Float64Array[]
   readonly vonMises: Float64Array
   readonly gradient: Float64Array
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
-    backend?: WasmBackend3D) {
+    backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, private readonly gravity?: GravityIntegration3D) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
@@ -163,7 +163,8 @@ export class Analysis3D {
     this.geometry = mesh && adaptiveElementTemplates3D(mesh, nu)
     this.matrices = this.geometry?.matrices ?? templates.map(t => t.Ke)
     this.B = this.geometry?.strains ?? templates.map(t => t.B)
-    this.backend = backend
+    this.backend = directions?.size ? undefined : backend
+    if (gravity) this.workingForce = new Float64Array(fixed.length)
     this.D = elasticity3D(1, problem.material.nu)
     this.displacements = forces.map(force => new Float64Array(force.length))
     this.loadedNodes = new Uint8Array(fixed.length / 3)
@@ -178,6 +179,7 @@ export class Analysis3D {
   get engine(): SolverEngine3D { return this.backend ? 'wasm' : 'js' }
 
   setBackend(backend?: WasmBackend3D) {
+    if (this.directions?.size) return
     if (this.backend === backend) return
     const previous = this.wasm
     this.wasm = undefined
@@ -203,7 +205,7 @@ export class Analysis3D {
     const { grid, elementType, material: { nu } } = this.problem
     const { matrices, fixed, mesh, geometry } = this
     const pcg = this.pcg ??= new Pcg3D(grid, matrices[0], fixed,
-      { nu, elementType, stiffness: mesh && new UnstructuredStiffness3D(mesh, nu, fixed, geometry), matrices })
+      { nu, elementType, stiffness: mesh && new UnstructuredStiffness3D(mesh, nu, fixed, geometry), matrices, directions: this.directions })
     const { E0, Emin } = this.problem.material
     pcg.prepare(density, E0, Emin, penal)
     return this.analyze(density, penal, tolerance, undefined, pcg)
@@ -227,7 +229,12 @@ export class Analysis3D {
     gradient.fill(0)
     vonMises.fill(0)
     for (let c = 0; c < this.forces.length; c++) {
-      const force = this.forces[c], u = this.displacements[c]
+      const force = this.workingForce ?? this.forces[c], u = this.displacements[c]
+      if (this.gravity) {
+        force.set(this.forces[c])
+        this.gravity.addForce(c, force, density)
+        for (let d = 0; d < force.length; d++) if (this.fixed[d]) force[d] = 0
+      }
       const wasmResult = wasm?.solve(force, u, tolerance)
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
@@ -265,6 +272,7 @@ export class Analysis3D {
         const partial = wasm.gradient
         for (let e = 0; e < gradient.length; e++) gradient[e] += partial[e]
       }
+      this.gravity?.addGradient(c, gradient, u)
     }
     if (!Number.isFinite(compliance) || !Number.isFinite(maxDeflection) || vonMises.some(value => !Number.isFinite(value))) {
       throw new ProblemError3D('solve3dError')
@@ -352,6 +360,7 @@ export class Simp3D {
   }
 
   setBackend(backend?: WasmBackend3D) {
+    if (this.setup.directions.size) backend = undefined
     if (this.backend === backend) return
     this.backend = backend
     this.analysis?.setBackend(backend)
@@ -441,14 +450,20 @@ export class Simp3D {
     const { representatives, solid, voidMask } = this.setup
     const { moveLimit, volFrac } = this.problem.params
     // Normalize the gradient ratio before bisection so the update is load-scale invariant.
-    let scale = 0
+    let scale = 0, least = 0
     for (let e = 0; e < this.dc.length; e++) {
       if (solid[e] || voidMask[e] || representatives[e] !== e || this.dv[e] === 0) continue
-      scale = Math.max(scale, -this.dc[e] / this.dv[e])
+      const ratio = -this.dc[e] / this.dv[e]
+      scale = Math.max(scale, ratio)
+      least = Math.min(least, ratio)
     }
+    // At fixed volume a common shift of the sensitivity per unit volume
+    // preserves the descent direction. Self-weight may give mixed signs.
+    const shift = this.setup.gravity && least < 0 ? 1.05 * -least : 0
+    scale += shift
     if (!positive(scale)) return 0
     for (let e = 0; e < this.dc.length; e++) {
-      if (representatives[e] === e) this.dc[e] = this.dv[e] > 0 ? (-this.dc[e] / this.dv[e]) / scale : 0
+      if (representatives[e] === e) this.dc[e] = this.dv[e] > 0 ? (-this.dc[e] / this.dv[e] + shift) / scale : 0
     }
     const target = volFrac * this.totalVolume
     const linearOffset = this.beta ? 0 : dot(this.physical, this.volumes) - dot(this.design, this.volumeWeights)
@@ -488,7 +503,8 @@ export class Simp3D {
       this.matchVolume()
     }
     const volume = this.density(this.design, this.physical)
-    const analysis = this.analysis ??= new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend)
+    const analysis = this.analysis ??= new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend,
+      this.setup.directions, this.setup.gravity)
     const { compliance, maxDeflection } = analysis.solve(this.physical, params.penal, this.iteration <= 10 ? 1e-5 : 1e-6)
     if (this.backend && analysis.engine === 'js') this.setBackend()
     const { vonMises, displacements } = analysis

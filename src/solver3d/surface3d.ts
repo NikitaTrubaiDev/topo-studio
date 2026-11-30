@@ -10,6 +10,8 @@ export class CadTriangleBudgetError extends RangeError {}
   pinned?: Uint8Array
   /** Adaptive material element that emitted each triangle. */
   faceElements?: Uint32Array
+  /** Source B-Rep face ordinal per triangle, or -1 for ungrouped triangles. */
+  brepFaces?: Int32Array
 }
 
 export function triangleNormal(vertices: ArrayLike<number>, a: number, b: number, c: number): [number, number, number] {

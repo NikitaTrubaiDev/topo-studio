@@ -1,20 +1,25 @@
-import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
+﻿import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
 import {
   ACESFilmicToneMapping, ArrowHelper, BackSide, BoxGeometry, BufferAttribute, BufferGeometry, Color, ConeGeometry, CylinderGeometry,
-  DirectionalLight, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
-  MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Plane, Raycaster, Scene, SphereGeometry, Vector2, Vector3, WebGLRenderer,
+  DirectionalLight, DoubleSide, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
+  MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Plane, Raycaster, Scene, SphereGeometry,
+  Vector2, Vector3, WebGLRenderer,
 } from 'three'
 import { useTranslation } from '../i18n'
+import { fromMillimeters } from '../solver/lengthUnits'
 import { brickMasks3D, caseColor3D, caseNumber, forceMagnitude3D, validForceMagnitude3D, type EditTool3D, type ForceVector3D } from '../solver3d/design3d'
 import { nodalField3D } from '../solver3d/mesh3d'
-import { cellSize, nodeIndex3D, nodePosition, type Grid3D, type SimpProblem3D } from '../solver3d/types3d'
+import type { SurfacePicking3D } from '../solver3d/surfacePicking3d'
+import { cellSize, nodeIndex3D, nodePosition, type BoundaryTarget3D, type Grid3D, type SelectionMode3D, type SimpProblem3D } from '../solver3d/types3d'
 import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
 import { sampleImplicitField, type ImplicitField, type ImplicitSettings, type Point3 } from '../solver3d/implicitSdf'
 import { createCamera3D, isFitShortcut, type CameraMode3D, type QuickView3D } from './camera3d'
 import { canRaymarchImplicit, implicitStressPalette, makeImplicitPicker, makeImplicitRaymarch, type ImplicitColorMode } from './implicitShader'
 import { useImplicitPreview3D } from './implicitWorker3D'
 import { createSoftwareViewport3D } from './softwareViewport3D'
-import { designDomainMesh3D, firstVisibleMeshHit3D, snapEditNode3D } from './viewportPicking3d'
+import { designDomainMesh3D, firstVisibleMeshHit3D, pointVisible3D, snapEditNode3D } from './viewportPicking3d'
+import { selectionModes3D, type BoundaryEntry3D } from './LoadsConstraints3D'
+import { addRegionGlyphs3D, targetHighlight3D } from './boundaryGlyphs3d'
 import { Tooltip } from './Tooltip'
 import type { FemEvent3D, FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, TimedSnapshot3D } from '../workers/protocol3d'
 
@@ -55,7 +60,7 @@ function disposeGroup(group: Group | Scene) {
 
 function layoutForces(problem: SimpProblem3D) {
   const { grid, loadCases } = problem
-  const forces = loadCases.flatMap(load => load.forces.map(force => ({ ...force, caseId: load.id, magnitude: forceMagnitude3D(force) }))
+  const forces = loadCases.flatMap(load => load.forces.map((force, index) => ({ ...force, index, caseId: load.id, magnitude: forceMagnitude3D(force) }))
     .filter(force => validForceMagnitude3D(force.magnitude)))
   const max = forces.reduce((peak, force) => Math.max(peak, force.magnitude), 0)
   const span = Math.max(grid.widthMm, grid.heightMm, grid.depthMm)
@@ -84,6 +89,7 @@ function addBoundaryOverlays(problem: SimpProblem3D, supportLayer: Group, forceL
   const { grid, supports } = problem
   const size = Math.min(...cellSize(grid))
   const marker = new InstancedMesh(new BoxGeometry(), new MeshBasicMaterial({ color: '#54dac8', clippingPlanes }), supports.length)
+  marker.userData.boundaries = supports.map(({ node }): BoundaryEntry3D => ({ kind: 'nodalSupport', node }))
   const matrix = new Object3D()
   supports.forEach((support, i) => {
     matrix.position.fromArray(nodePosition(grid, support.node))
@@ -99,6 +105,7 @@ function addBoundaryOverlays(problem: SimpProblem3D, supportLayer: Group, forceL
   const head = new InstancedMesh(new ConeGeometry(1, 1, 8),
     new MeshBasicMaterial({ toneMapped: false, depthTest: !editing, depthWrite: !editing, clippingPlanes }), forces.length)
   shaft.renderOrder = head.renderOrder = editing ? 2 : 0
+  shaft.userData.boundaries = head.userData.boundaries = forces.map(({ caseId, index }): BoundaryEntry3D => ({ kind: 'nodalLoad', caseId, index }))
   const y = new Vector3(0, 1, 0)
   forces.forEach(({ point, direction, length, caseId: id }, i) => {
     const tip = Math.min(length * 0.34, size * 1.4)
@@ -159,6 +166,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   domain.position.copy(center)
   scene.add(domain)
   const model = new Group(), implicitLayer = new Group(), ghost = new Group(), supports = new Group(), loads = new Group()
+  const stock = new Group(), selection = new Group(), hover = new Group()
   const marker = new Mesh(new SphereGeometry(Math.min(...cellSize(grid)) * 0.28, 12, 8),
     new MeshBasicMaterial({ color: '#e9feff', depthTest: false, depthWrite: false }))
   const arrow = new ArrowHelper(new Vector3(0, 1, 0), new Vector3(), 1, '#fbb075')
@@ -171,7 +179,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   }
   marker.renderOrder = 3
   marker.visible = arrow.visible = false
-  scene.add(model, implicitLayer, ghost, supports, loads, marker, arrow)
+  scene.add(model, implicitLayer, ghost, stock, selection, hover, supports, loads, marker, arrow)
   const camera = new PerspectiveCamera(37, 1, span * 0.01, span * 25)
   let pendingRender = 0, implicitView = false
   const render = () => {
@@ -202,7 +210,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   resize()
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
-  return { model, implicitLayer, ghost, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
+  return { model, implicitLayer, ghost, stock, selection, hover, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
     raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
     picker: undefined as ReturnType<typeof makeImplicitPicker> | undefined,
     setImplicitView(value: boolean) {
@@ -322,14 +330,25 @@ type Editor3D = {
   setTool: (tool: EditTool3D) => void
   force: ForceVector3D
   caseId: string
-  place: (node: number) => void
-  remove: (node: number) => void
+  place?: (node: number) => void
+  remove?: (node: number) => void
+  regions?: {
+    selection: SelectionMode3D
+    select: (mode: SelectionMode3D) => void
+    getPicker: () => SurfacePicking3D
+    radiusMm: number
+    highlighted?: BoundaryTarget3D
+    hoveredLoad?: string
+    gravity: boolean
+    place: (target?: BoundaryTarget3D) => void
+    remove: (entry: BoundaryEntry3D) => void
+  }
 }
 
 const editTools = [
-  ['orbit', 'orbitInspect3d', 'hint3dOrbitInspect'],
-  ['load', 'placeLoad3d', 'hint3dPlaceLoad'],
-  ['support', 'placeSupport3d', 'hint3dPlaceSupport'],
+  ['orbit', 'boundaryOrbit3d', 'hint3dOrbitInspect'],
+  ['load', 'boundaryAddLoad3d', 'hint3dPlaceLoad'],
+  ['support', 'boundaryAddSupport3d', 'hint3dPlaceSupport'],
 ] as const
 
 export function SectionPlanes3D({ sections, setSections, grid }: {
@@ -354,7 +373,8 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
   </div>
 }
 
-export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit, importedModel }: {
+export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit,
+  importedModel, showMountingFace }: {
   active: boolean
   problem: SimpProblem3D
   density: Float64Array | undefined
@@ -367,11 +387,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   setThreshold: (value: number) => void
   renderData?: ReturnType<typeof creaseGeometry3D>
   implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean; pending: boolean; mountingFace?: boolean;
-    sections: number[]; showEditor: boolean }
+    sections: number[]; showEditor?: boolean }
   importedModel?: boolean
+  showMountingFace?: boolean
   editor: Editor3D
 }) {
-  const { t, significant, fixed } = useTranslation()
+  const { t, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const hintId = useId()
   const canvas = useRef<HTMLCanvasElement>(null)
   const backend = useRef<ReturnType<typeof createViewportBackend> | undefined>(undefined)
@@ -379,14 +400,15 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const [failed, setFailed] = useState(false)
   const [fallbackNeeded, setFallbackNeeded] = useState(false)
   const [cameraMode, setCameraMode] = useState<CameraMode3D>('nx')
-  const [showSupports, setShowSupports] = useState(!implicit)
+  const [showSupports, setShowSupports] = useState(true)
   const [wireframe, setWireframe] = useState(false)
   const [showGhost, setShowGhost] = useState(false)
   const [ghostOpacity, setGhostOpacity] = useState(0.15)
   const femView = view === 'voxels' || view === 'density'
   const refinementView = view === 'density'
   const showEdges = wireframe || refinementView
-  const [showLoads, setShowLoads] = useState(!implicit)
+  const [showLoads, setShowLoads] = useState(true)
+  const [pointerTarget, setPointerTarget] = useState<BoundaryTarget3D>()
   useEffect(() => {
     if (importedModel) { setShowSupports(true); setShowLoads(true) }
   }, [importedModel])
@@ -401,11 +423,13 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const { grid, params, passive } = problem
   const { voidMask } = useMemo(() => brickMasks3D({ grid, params, passive }), [grid, params, passive])
   const tool = editor.tool
+  const { getPicker, selection: selectionMode, highlighted, radiusMm, gravity, hoveredLoad } = editor.regions ?? {}
+  const activePicker = tool !== 'orbit' && !(tool === 'load' && gravity) ? getPicker : undefined
   const implicitView = view === 'implicit'
   const implicitField = implicit?.field
   const implicitSettings = implicit?.settings
   const implicitColor = implicit?.color
-  const mountingFace = implicit?.mountingFace
+  const mountingFace = showMountingFace ?? implicit?.mountingFace
   const sectionMax = useMemo<Point3 | undefined>(() => {
     if (!sectioned) return
     const [x, y, z] = sections
@@ -418,8 +442,16 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       type: 'implicit-mesh', field: implicitField, settings: implicitSettings, resolution: 64, sectionMax,
     } : undefined, [active, fallbackNeeded, implicitField, implicitSettings, sectionMax])
   const fallback = useImplicitPreview3D(fallbackRequest)
-  const placeNode = useEffectEvent((node: number) => editor.place(node))
-  const removeNode = useEffectEvent((node: number) => editor.remove(node))
+  const placeNode = useEffectEvent((node: number) => editor.place?.(node))
+  const placeRegion = useEffectEvent((target?: BoundaryTarget3D) => editor.regions?.place(target))
+  const removeBoundary = useEffectEvent((entry: BoundaryEntry3D) => {
+    if (editor.regions) editor.regions.remove(entry)
+    else if (entry.kind === 'nodalSupport') editor.remove?.(entry.node)
+    else if (entry.kind === 'nodalLoad') {
+      const force = problem.loadCases.find(load => load.id === entry.caseId)?.forces[entry.index]
+      if (force) editor.remove?.(force.node)
+    }
+  })
 
   useEffect(() => {
     if (!active || !canvas.current) return
@@ -531,8 +563,9 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     disposeGroup(supports)
     disposeGroup(loads)
     addBoundaryOverlays(problem, supports, loads, editor.caseId, tool === 'load', planes)
+    addRegionGlyphs3D(problem, supports, loads, editor.caseId, planes, hoveredLoad)
     render()
-  }, [active, problem, editor.caseId, tool])
+  }, [active, problem, editor.caseId, tool, hoveredLoad])
 
   useEffect(() => {
     if (!active || (!femView && !showGhost) || !density) return
@@ -596,98 +629,182 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
 
   useEffect(() => {
     const current = scene.current
+    if (!current) return
+    const { stock, model, implicitLayer, ghost, planes, render } = current
+    disposeGroup(stock)
+    model.visible = implicitLayer.visible = ghost.visible = !activePicker
+    if (activePicker) {
+      const skin = surfaceMesh(problem, activePicker().surface, planes)
+      skin.material.side = DoubleSide
+      stock.add(skin)
+    }
+    render()
+  }, [active, grid, activePicker, sectioned])
+
+  useEffect(() => {
+    const current = scene.current
+    if (!current) return
+    const { selection, hover, planes, render } = current
+    disposeGroup(selection)
+    disposeGroup(hover)
+    const cell = Math.min(...cellSize(grid))
+    if (highlighted) selection.add(targetHighlight3D(highlighted, '#ffc375', cell, planes))
+    if (activePicker && pointerTarget && highlighted !== pointerTarget) hover.add(targetHighlight3D(pointerTarget, '#76fafa', cell, planes))
+    render()
+  }, [active, activePicker, grid, highlighted, pointerTarget])
+
+  const { fx, fy, fz } = editor.force
+  useEffect(() => {
+    const current = scene.current
     const element = canvas.current
     if (!current || !element) return
     const editScene = current
-    const { camera, model, implicitLayer, planes, loads, supports, marker, arrow, controls, render } = current
+    const { camera, model, implicitLayer, stock, planes, loads, supports, marker, arrow, controls, render } = current
     controls.setEditing(tool !== 'orbit')
-    if (tool === 'orbit') { render(); return }
     const ray = new Raycaster()
     const direction = new Vector3()
-    const span = Math.max(grid.widthMm, grid.heightMm, grid.depthMm)
-    const magnitude = forceMagnitude3D(editor.force)
-    const forces = layoutForces(problem)
-    const max = forces.reduce((peak, force) => Math.max(peak, force.magnitude), 0)
     let fallback: ReturnType<typeof designDomainMesh3D> | undefined
+    let previous: BoundaryTarget3D | undefined
+    let rightDown: [number, number] | undefined
     const layer = implicitView ? implicitLayer : model
     function aim(event: MouseEvent) {
       const rect = element!.getBoundingClientRect()
+      if (!rect.width || !rect.height) return false
       camera.updateMatrixWorld()
       ray.setFromCamera(new Vector2(2 * (event.clientX - rect.left) / rect.width - 1,
         1 - 2 * (event.clientY - rect.top) / rect.height), camera)
       const forward = ray.ray.direction.dot(camera.getWorldDirection(direction))
       ray.near = camera.near / forward
       ray.far = camera.far / forward
+      return true
     }
-    function snap(event: MouseEvent) {
-      aim(event)
-      const hit = editScene.picker ? editScene.picker(ray) : firstVisibleMeshHit3D(ray,
-        layer.children.some(child => child.visible) ? layer : (fallback ??= designDomainMesh3D(grid, voidMask, sectioned)), planes)
-      return hit && snapEditNode3D(grid, hit.point, voidMask, planes)
+    function stockHit() { return firstVisibleMeshHit3D(ray, stock, planes) }
+    function modelHit() {
+      if (activePicker) return stockHit()
+      if (editScene.picker && implicitView) return editScene.picker(ray)
+      return firstVisibleMeshHit3D(ray, layer.children.some(child => child.visible) ? layer
+        : (fallback ??= designDomainMesh3D(grid, voidMask, sectioned)), planes)
+    }
+    function pick(): BoundaryTarget3D | undefined {
+      if (!activePicker) return
+      const hit = stockHit()
+      const index = hit?.faceIndex ?? -1
+      const picker = activePicker()
+      if (selectionMode === 'face') return index >= 0 ? picker.face(index) : undefined
+      if (selectionMode === 'bore') return picker.boreAlongRay(ray.ray.origin.toArray(), ray.ray.direction.toArray(), hit?.distance ?? ray.far,
+        point => pointVisible3D(new Vector3(...point), planes)) ?? picker.bore(index)
+      if (hit) {
+        const snapped = snapEditNode3D(grid, hit.point, voidMask, planes)
+        if (snapped.valid) return { kind: 'point', center: snapped.point.toArray(), radiusMm }
+      }
+    }
+    function setHover(target?: BoundaryTarget3D) {
+      if (target === previous || (target?.kind === 'point' && previous?.kind === 'point'
+        && target.radiusMm === previous.radiusMm && target.center.every((v, i) => v === previous!.center[i]))) return
+      previous = target
+      setPointerTarget(target)
     }
     function clear() {
-      marker.visible = arrow.visible = false
-      render()
+      setHover()
+      if (marker.visible || arrow.visible) {
+        marker.visible = arrow.visible = false
+        render()
+      }
     }
     function hover(event: PointerEvent) {
-      if (event.buttons || event.shiftKey) { if (marker.visible) clear(); return }
-      const snapped = snap(event)
-      if (!snapped) { if (marker.visible) clear(); return }
+      if (tool === 'orbit' || event.buttons || event.shiftKey || !aim(event)) { clear(); return }
+      if (activePicker) { setHover(pick()); return }
+      if (getPicker) return
+      const hit = modelHit()
+      const snapped = hit && snapEditNode3D(grid, hit.point, voidMask, planes)
+      if (!snapped) { clear(); return }
       marker.position.copy(snapped.point)
       marker.material.color.set(snapped.valid ? '#e9feff' : '#81909d')
       marker.visible = true
-      const length = arrowLength(span, magnitude, max)
+      const magnitude = Math.hypot(fx, fy, fz)
+      const length = arrowLength(Math.max(grid.widthMm, grid.heightMm, grid.depthMm), magnitude, magnitude)
       arrow.visible = tool === 'load' && snapped.valid && length > 0
       if (arrow.visible) {
-        direction.set(editor.force.fx, editor.force.fy, editor.force.fz).normalize()
+        direction.set(fx, fy, fz).normalize()
         arrow.position.copy(marker.position).addScaledVector(direction, -length)
         arrow.setDirection(direction)
-        arrow.setLength(length, length * 0.24, length * 0.13)
+        arrow.setLength(length, length * .24, length * .13)
         arrow.setColor(new Color(caseColor3D(caseNumber(editor.caseId) - 1)))
       }
       render()
     }
     function place(event: MouseEvent) {
-      if (event.button !== 0 || event.shiftKey || event.ctrlKey || controls.claimedEditEvent(event)) return
-      const snapped = snap(event)
+      if (tool === 'orbit' || event.button !== 0 || event.shiftKey || event.ctrlKey || controls.claimedEditEvent(event) || !aim(event)) return
+      if (getPicker) {
+        const target = pick()
+        if (target || (tool === 'load' && gravity)) placeRegion(target)
+        return
+      }
+      const hit = modelHit()
+      const snapped = hit && snapEditNode3D(grid, hit.point, voidMask, planes)
       if (snapped?.valid) placeNode(snapped.node)
+    }
+    function recordClick(event: PointerEvent) {
+      if (event.button === 2) rightDown = [event.clientX, event.clientY]
     }
     function remove(event: MouseEvent) {
       event.preventDefault()
-      if (event.button !== 2 || controls.claimedEditEvent(event)) return
-      const overlay = tool === 'load' ? loads : supports
-      if (!overlay.visible) return
-      aim(event)
-      const occlusion = tool === 'support' ? (editScene.picker ? editScene.picker(ray) : firstVisibleMeshHit3D(ray, layer, planes))?.distance : undefined
-      const hit = firstVisibleMeshHit3D(ray, overlay, planes, occlusion)
-      if (hit?.instanceId === undefined) return
-      const force = forces[hit.instanceId]
-      if (tool === 'support') removeNode(problem.supports[hit.instanceId].node)
-      else if (force?.caseId === editor.caseId) removeNode(force.node)
+      if (event.button !== 2 || event.shiftKey || event.ctrlKey || !aim(event)
+        || (rightDown && Math.hypot(event.clientX - rightDown[0], event.clientY - rightDown[1]) > 4)) return
+      supports.updateMatrixWorld(true)
+      loads.updateMatrixWorld(true)
+      const depth = modelHit()?.distance
+      const loadHit = firstVisibleMeshHit3D(ray, loads, planes, depth)
+      const supportHit = firstVisibleMeshHit3D(ray, supports, planes, depth)
+      const hit = loadHit && (!supportHit || loadHit.distance <= supportHit.distance) ? loadHit : supportHit
+      if (!hit) return
+      const { boundaries, boundary } = hit.object.userData
+      const entry: BoundaryEntry3D | undefined = hit.instanceId === undefined ? boundary : boundaries?.[hit.instanceId]
+      if (entry) removeBoundary(entry)
     }
     element.addEventListener('pointermove', hover)
     element.addEventListener('pointerleave', clear)
+    element.addEventListener('pointerdown', recordClick)
     element.addEventListener('click', place)
     element.addEventListener('contextmenu', remove)
     return () => {
       element.removeEventListener('pointermove', hover)
       element.removeEventListener('pointerleave', clear)
+      element.removeEventListener('pointerdown', recordClick)
       element.removeEventListener('click', place)
       element.removeEventListener('contextmenu', remove)
-      marker.visible = arrow.visible = false
+      clear()
       fallback?.geometry.dispose()
       fallback?.material.dispose()
     }
-  }, [active, editor.caseId, editor.force, grid, implicitView, problem, sectioned, tool, voidMask])
+  }, [active, activePicker, editor.caseId, fx, fy, fz, getPicker, gravity, grid, implicitView, radiusMm, sectioned, selectionMode, tool, voidMask])
 
   function orient(value: QuickView3D) { scene.current?.controls.fit(value) }
+  const hudTarget = (activePicker && pointerTarget) || highlighted
+  const gravityLabels = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? []).flatMap(load =>
+    load.kind === 'gravity' && (loadCase.id === editor.caseId || load.id === hoveredLoad)
+      ? [`${t('boundaryGravity3d')} (${load.acceleration.map(v => significant(v)).join(', ')}) m/s²`] : []))
 
   return (
     <section className="panel viewport viewport-3d" aria-label={t('viewport')}>
+      {(editor.regions || !implicit || implicit.showEditor) && <div className="viewport-tools boundary-tools-3d">
+        <div className="segmented" role="group" aria-label={t('drawTools')}>
+          {editTools.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
+            <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
+              onClick={() => editor.setTool(value)}>{t(label)}</button>
+          </Tooltip>)}
+        </div>
+        {editor.regions && tool !== 'orbit' && <div className="segmented" role="group" aria-label={t('boundaryTarget3d')}>
+          {selectionModes3D.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
+            <button type="button" disabled={failed || (tool === 'load' && gravity)} aria-pressed={selectionMode === value}
+              onClick={() => editor.regions?.select(value)}>{t(label)}</button>
+          </Tooltip>)}
+        </div>}
+      </div>}
       <div className="viewport-tools">
         {!implicit && <div className="segmented" role="group" aria-label={t('resultView')}>
           {choices.filter(([value]) => value !== 'density' || femType === 'adaptiveTet4').map(([value, label, tip]) => <Tooltip key={value} message={tip}>
-            <button type="button" aria-pressed={mode === value} onClick={() => setMode(value)}>{t(label)}</button>
+            <button type="button" aria-pressed={mode === value} onClick={() => { editor.setTool('orbit'); setMode(value) }}>{t(label)}</button>
           </Tooltip>)}
         </div>}
         <div className="segmented" role="group" aria-label={t('camera3d')}>
@@ -695,14 +812,6 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
           <Tooltip message="hint3dCameraStandard"><button type="button" aria-pressed={cameraMode === 'standard'} onClick={() => setCameraMode('standard')}>{t('standard3d')}</button></Tooltip>
         </div>
       </div>
-      {(!implicit || implicit.showEditor) && <div className="viewport-tools">
-        <div className="segmented" role="group" aria-label={t('drawTools')}>
-          {editTools.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
-            <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
-              onClick={() => editor.setTool(value)}>{t(label)}</button>
-          </Tooltip>)}
-        </div>
-      </div>}
       <div className="viewport-field-3d">
         <canvas ref={canvas} data-tool={tool} tabIndex={0} aria-label={t('viewport')} aria-describedby={hintId} />
         <div className="view-presets-3d segmented" role="group" aria-label={t('quickViews3d')}>
@@ -710,13 +819,24 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
             <button type="button" disabled={failed} onClick={() => orient(value)}>{t(label)}{value === 'fit' && ' / F'}</button>
           </Tooltip>)}
         </div>
-        <p id={hintId} className="camera-hint-3d">{t(tool === 'load' ? 'hint3dPlaceLoad' : tool === 'support' ? 'hint3dPlaceSupport' : cameraMode === 'nx' ? 'nxHint3d' : 'standardHint3d')}</p>
+        <p id={hintId} className="camera-hint-3d">{t(tool !== 'orbit' && editor.regions ? 'boundaryGlyphHint3d'
+          : tool === 'load' ? 'hint3dPlaceLoad' : tool === 'support' ? 'hint3dPlaceSupport' : cameraMode === 'nx' ? 'nxHint3d' : 'standardHint3d')}</p>
+        <div className="boundary-hud-3d">
+          {showLoads && gravityLabels?.map((label, i) => <span key={i}>{label}</span>)}
+          {hudTarget && <span>
+            {t(hudTarget.kind === 'face' ? 'boundaryFace3d' : hudTarget.kind === 'bore' ? 'boundaryBore3d' : 'boundaryNode3d')}
+            {' · '}{t('boundaryCenter3d')} ({hudTarget.center.map(v => length(v)).join(', ')}) {lengthLabel}
+            {hudTarget.kind === 'face' && <> · {t('boundaryArea3d')} {significant(fromMillimeters(fromMillimeters(hudTarget.areaMm2, lengthUnit), lengthUnit))} {lengthLabel}²
+              <br />{t('boundaryFaceNormal3d')} ({hudTarget.normal.map(v => fixed(v, 3)).join(', ')})</>}
+            {hudTarget.kind === 'bore' && <><br />{t('boundaryBoreAxis3d')} ({hudTarget.axis.map(v => fixed(v, 3)).join(', ')})</>}
+          </span>}
+        </div>
         {failed && <p role="alert" className="viewport-notice-3d">{t('webglError3d')}</p>}
-        {implicitView && !failed && (implicit?.pending || (fallbackRequest && !fallback)) &&
+        {!activePicker && implicitView && !failed && (implicit?.pending || (fallbackRequest && !fallback)) &&
           <p role="status" className="viewport-notice-3d">{t('computingImplicitPreview3d')}</p>}
-        {implicitView && !failed && (implicit?.failed || (fallback?.request === fallbackRequest && fallback?.event.type === 'error')) &&
+        {!activePicker && implicitView && !failed && (implicit?.failed || (fallback?.request === fallbackRequest && fallback?.event.type === 'error')) &&
           <p role="alert" className="viewport-notice-3d">{t('implicitPreviewError3d')}</p>}
-        {!failed && !implicitView && (femView ? mode !== 'auto' && density && !density.some(value => value >= femThreshold)
+        {!activePicker && !failed && !implicitView && (femView ? mode !== 'auto' && density && !density.some(value => value >= femThreshold)
           : surface && !surface.triangles.length) &&
           <p className="viewport-notice-3d">{t('noMaterial')} {t('helpThreshold')}</p>}
         {refinementView && problem.mesh && <div className="mesh-legend-3d">
@@ -724,7 +844,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
             <i style={{ background: refinementPalette[i] }} />{t(key)}
           </span>)}
         </div>}
-        {(view === 'stress' || implicitColor === 'stress') && frame && <div className="scale stress-legend-3d">
+        {!activePicker && (view === 'stress' || implicitColor === 'stress') && frame && <div className="scale stress-legend-3d">
           <div>{t('stress')} · {t('MPa')}</div>
           <div className="scale-ramp stress-ramp" />
           <div className="scale-labels"><span>0</span><span>{significant(implicitField?.stressReference ?? (frame.p95VonMises || frame.maxVonMises))}</span></div>

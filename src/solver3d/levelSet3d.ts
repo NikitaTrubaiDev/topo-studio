@@ -125,7 +125,7 @@ class SolidConnectivity3D {
   private readonly supports: { support: SimpProblem3D['supports'][number]; cells: Int32Array }[]
 
   constructor(private readonly problem: SimpProblem3D, private readonly neighbors: Int32Array,
-    initial: Float64Array, forces: Float64Array[]) {
+    initial: Float64Array, forces: Float64Array[], supports: SimpProblem3D['supports']) {
     this.queue = new Int32Array(initial.length)
     this.labels = new Int32Array(initial.length)
     const stockCount = this.label(initial)
@@ -148,7 +148,7 @@ class SolidConnectivity3D {
     for (let d = 0; d < forces[0].length; d += 3) {
       if (forces.some(f => f[d] || f[d + 1] || f[d + 2])) this.attachments.push(cellsAt(d / 3))
     }
-    this.supports = problem.supports.map(support => ({ support, cells: cellsAt(support.node) }))
+    this.supports = supports.map(support => ({ support, cells: cellsAt(support.node) }))
   }
 
   /** Trace attachment paths through the previous solid phase. Prefer cells
@@ -299,7 +299,8 @@ export class LevelSet3D {
       throw new ProblemError3D('settings3dError')
     }
     this.setup = validateProblem3D(problem)
-    this.analysis = new Analysis3D(problem, this.setup.fixed, this.setup.forces, backend)
+    this.analysis = new Analysis3D(problem, this.setup.fixed, this.setup.forces, backend,
+      this.setup.directions, this.setup.gravity)
     this.phi = initialLevelSet3D(problem.grid, this.setup.brickMasks)
     this.density = this.phi.map(materialFraction)
     this.candidate = this.phi.slice()
@@ -315,7 +316,7 @@ export class LevelSet3D {
     this.orbitSizes = new Uint8Array(this.phi.length)
     for (const rep of this.setup.representatives) this.orbitSizes[rep]++
     this.diffusion = new ReactionDiffusion3D(problem.grid, surfaceTension)
-    this.connectivity = new SolidConnectivity3D(problem, this.diffusion.neighbors, this.phi, this.setup.forces)
+    this.connectivity = new SolidConnectivity3D(problem, this.diffusion.neighbors, this.phi, this.setup.forces, this.setup.supports)
   }
 
   get engine() { return this.analysis.engine }
@@ -326,8 +327,8 @@ export class LevelSet3D {
   initialDensity() { return this.initialPhi().map(materialFraction) }
 
   private solve(density: Float64Array) {
-    // With penal = 1, the shared WASM and JS gradient is exactly
-    // -(E0 - Emin) sum(u_e^T K0 u_e), with K0 evaluated at unit modulus.
+    // Use linear material interpolation in the reaction field. Analysis also
+    // includes the derivative of the force when self-weight is present.
     return this.analysis.solve(density, 1, 1e-8)
   }
 

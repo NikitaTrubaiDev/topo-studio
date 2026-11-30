@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+﻿import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import type { WorkbenchProps } from '../App'
 import { useTranslation } from '../i18n'
 import { lengthUnits, type ImportLengthUnit } from '../solver/lengthUnits'
@@ -7,22 +7,28 @@ import { proportionalGrid3D, type MaskMode3D, type ModelSize3D } from '../solver
 import { materials } from '../solver/presets'
 import type { MaterialId } from '../solver/project'
 import {
-  addCase3D, boundaryHistory3D, brickMasks3D, caseColor3D, caseNumber, changeBoundary3D, deleteCase3D, deleteForce3D, directionalForce3D,
-  directions3D, editCase3D, forceMagnitude3D, maxForceMagnitude3D, minForceMagnitude3D, remapBoundary3D, rigidRank3D, setForce3D, setSupport3D, validForceMagnitude3D,
-  type Boundary3D, type BoundaryHistory3D, type EditTool3D, type ForceVector3D, type SupportKind3D,
+  boundaryHistory3D, brickMasks3D, changeBoundary3D, maxForceMagnitude3D, minForceMagnitude3D, remapBoundary3D,
+  rigidRank3D, validForceMagnitude3D, type Boundary3D, type BoundaryHistory3D, type EditTool3D,
 } from '../solver3d/design3d'
 import { export3mf3D, exportObj3D, exportStl3D } from '../solver3d/export3d'
 import { implicitExportResolutions, type ImplicitExportResolution } from '../solver3d/implicitExport'
 import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
+import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
 import { defaultAdaptiveOptions3D, type AdaptiveMesh3D } from '../solver3d/adaptiveMesh3d'
 import { adaptivePresetGrid3D, adaptiveResolutions3D, boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D, type Preset3D } from '../solver3d/presets3d'
-import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodePosition, type ElementType3D, type Grid3D, type SimpProblem3D, type ProblemIssue3D, type SimpParams3D, type Symmetry3D } from '../solver3d/types3d'
+import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
+import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
+  type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
+  type SupportRegion3D, type Symmetry3D, type Vector3D } from '../solver3d/types3d'
+import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
 import type { ImplicitExportRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
 import { LengthInput } from './LengthInput'
+import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
+  type BoundaryDraft3D, type BoundaryEntry3D } from './LoadsConstraints3D'
 import { download } from './ExportDialog'
 import { Tooltip, type TooltipMessage } from './Tooltip'
 import { SectionPlanes3D, Viewport3D, type ViewMode3D } from './Viewport3D'
@@ -65,28 +71,6 @@ export function LabeledControl({ id, name, tip, children }: { id: string; name: 
     <Tooltip message={tip} info={name}><label htmlFor={id}>{name}</label></Tooltip>
     {children}
   </div>
-}
-
-const labelComponent = (axis: string) => `F${axis[1]}`
-const forceComponents = ['fx', 'fy', 'fz'] as const
-const supportKinds = {
-  fixed: 'fixedSupport3d', pin: 'pinSupport3d',
-  fixX: 'rollerSupportX3d', fixY: 'rollerSupportY3d', fixZ: 'rollerSupportZ3d',
-} as const
-
-function ForceInput3D({ label, value, setValue, magnitude = false }: {
-  label: string; value: number; setValue: (value: number) => boolean; magnitude?: boolean
-}) {
-  return <Tooltip message={magnitude ? 'hint3dMagnitude' : 'hint3dComponent'}>
-    <label className="force-input-3d">{label}
-      <input key={value} className="field-input" type="number" step="any" min={magnitude ? 0 : undefined} defaultValue={value}
-        onBlur={event => {
-          const next = event.currentTarget.valueAsNumber
-          if (!setValue(next)) event.currentTarget.value = String(value)
-        }}
-        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
-    </label>
-  </Tooltip>
 }
 
 type ExportDialogProps = {
@@ -223,10 +207,16 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [history, setHistory] = useState<BoundaryHistory3D>()
   const [selectedCase, selectCase] = useState('')
   const [tool, setTool] = useState<EditTool3D>('orbit')
-  const [supportKind, setSupportKind] = useState<SupportKind3D>('fixed')
-  const [force, setForce] = useState<ForceVector3D>({ fx: 0, fy: -100, fz: 0 })
-  const [forceInputError, setForceInputError] = useState(false)
+  const [boundaryMode, setBoundaryMode] = useState<'load' | 'support'>('load')
+  const [selection, setSelection] = useState<SelectionMode3D>('face')
+  const [draft, setDraft] = useState(defaultBoundaryDraft3D)
+  const [radiusMm, setRadiusMm] = useState(0)
+  const [placementIssue, setPlacementIssue] = useState<ProblemIssue3D>()
+  const [selectedTarget, setSelectedTarget] = useState<BoundaryTarget3D>()
+  const [hoveredTarget, setHoveredTarget] = useState<BoundaryTarget3D>()
+  const [hoveredLoad, setHoveredLoad] = useState<string>()
   const nextCase = useRef(2)
+  const nextFeature = useRef(1)
   const [size, setSize] = useState<ModelSize3D>(defaultSize3D)
   const [imported, setImported] = useState<ImportResult3D>()
   const [importUnit, setImportUnit] = useState<ImportLengthUnit>('mm')
@@ -255,7 +245,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
   const [implicitResult, setImplicitResult] = useState<{ request: ImplicitExportRequest3D; event: ImplicitWorkerEvent3D }>()
   const [sections, setSections] = useState([1, 1, 1])
-  const [editorOpen, setEditorOpen] = useState(false)
   const [settings, setSettings] = useState<SurfaceSettings>({ threshold: ImplicitSetup ? defaultImplicitThreshold : 0.5, smoothing: 4 })
   const worker = useRef<Worker | null>(null)
   const previewRequest = useRef(0)
@@ -276,26 +265,40 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const showImportedDomain = !!imported && (tool !== 'orbit' || (!frame && (!!ImplicitSetup || mode === 'auto')))
   const organic = !!ImplicitSetup && implicitSettings.style === 'organicBionic'
   const levelSet = useMemo(() => organic ? { surfaceTension } : undefined, [organic, surfaceTension])
-  const mountingFace = organic && !imported && preset === 'boltBracket3d'
-  const bores = useMemo(() => mountingFace ? boltBracketBores3D(grid) : undefined, [mountingFace, grid])
+  const mountingFace = !imported && preset === 'boltBracket3d'
+  const bores = useMemo(() => organic && mountingFace ? boltBracketBores3D(grid) : undefined, [organic, mountingFace, grid])
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
     grid, elementType, material: materials[material], params: { ...params, volFrac: params.volFrac * domainFraction, symmetry: 'none' },
     supports: [], loadCases: [{ id: 'case-1', forces: [] }], passive: { void: imported.passiveVoid },
   } : makePreset3D(preset, grid, params, materials[material], elementType),
   [preset, grid, params, material, elementType, imported, domainFraction])
   const design = history?.present ?? presetProblem
-  const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, loadCases: design.loadCases,
+  const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions, loadCases: design.loadCases,
     ...(organic && !imported && !history && preset !== 'lBracket3d' && { params: { ...params, symmetry: 'z' as const } }),
     ...(isAdaptive && { adaptive }) }), [presetProblem, design, organic, imported, history, preset, params, isAdaptive, adaptive])
   const activeCase = problem.loadCases.find(load => load.id === selectedCase) ?? problem.loadCases[0]
-  const stable = useMemo(() => rigidRank3D(grid, design.supports) === 6, [grid, design.supports])
-  const magnitude = forceMagnitude3D(force)
+  const stable = useMemo(() => !!design.supportRegions?.length || rigidRank3D(grid, design.supports) === 6,
+    [grid, design.supports, design.supportRegions])
   const currentPreview = previewResult?.problem === problem && previewResult.restart === restart ? previewResult : undefined
   const preview = currentPreview?.preview
   const pendingPreview = !currentPreview
   const waitingForEngine = !!ImplicitSetup && !engine && !error && !currentPreview?.failed
   const density = frame?.density ?? preview?.density ?? domainDensity
   const mesh = refinedMesh ?? preview?.mesh
+  const boundaryPassive = problem.passive
+  const boundarySymmetry = problem.params.symmetry
+  const domainProblem = useMemo(() => ({ grid, params: { ...defaultParams3D, symmetry: boundarySymmetry }, passive: boundaryPassive }),
+    [grid, boundarySymmetry, boundaryPassive])
+  const getPicker = useMemo(() => {
+    let workspace: SurfacePicking3D | undefined
+    return () => workspace ??= new SurfacePicking3D(imported && !imported.mask
+      ? translatedSurface3D(imported.source.mesh, imported.origin ?? [0, 0, 0])
+      : stockSurface3D(grid, brickMasks3D(domainProblem).voidMask), grid, !imported && preset === 'boltBracket3d')
+  }, [domainProblem, grid, imported, preset])
+  const resolveTarget = useMemo(() => {
+    let domain: ReturnType<typeof boundaryDomain3D> | undefined
+    return (target: BoundaryTarget3D) => (domain ??= boundaryDomain3D(domainProblem, mesh))(target)
+  }, [domainProblem, mesh])
   const meshStats = mesh?.stats
   const viewportProblem = useMemo(() => showImportedDomain ? { ...problem, elementType: 'hex8' as const }
     : mesh ? { ...problem, mesh } : problem, [problem, mesh, showImportedDomain])
@@ -452,14 +455,117 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   function resetBoundaryHistory() {
     setHistory(undefined)
     selectCase('')
+    setSelectedTarget(undefined)
+    highlightFeature()
+    setPlacementIssue(undefined)
     nextCase.current = 2
   }
 
   function changeBoundary(next: Boundary3D | 'undo' | 'redo') {
     clearRun()
-    setHistory(current => changeBoundary3D(current ?? boundaryHistory3D({
-      supports: presetProblem.supports, loadCases: presetProblem.loadCases,
-    }), next))
+    setSelectedTarget(undefined)
+    highlightFeature()
+    setPlacementIssue(undefined)
+    setHistory(current => changeBoundary3D(current ?? boundaryHistory3D(presetProblem), next))
+  }
+
+  function chooseTool(next: EditTool3D) {
+    setTool(next)
+    setPlacementIssue(undefined)
+    if (next === 'orbit') return
+    setBoundaryMode(next)
+    const required = requiredSelection3D(next, draft)
+    if (required) setSelection(required)
+  }
+
+  function changeDraft(next: BoundaryDraft3D, mode?: 'load' | 'support') {
+    setDraft(next)
+    setPlacementIssue(undefined)
+    if (!mode) return
+    const required = requiredSelection3D(mode, next)
+    if (required) setSelection(required)
+  }
+
+  function placeFeature(mode: 'load' | 'support', target?: BoundaryTarget3D) {
+    const id = `boundary-${nextFeature.current}`
+    if (mode === 'support') {
+      if (!target || (draft.support === 'pin' && target.kind !== 'bore')) throw new ProblemError3D('region3dError')
+      const support: SupportRegion3D = draft.support === 'roller' ? { id, kind: 'roller', target, axis: draft.rollerAxis }
+        : draft.support === 'pin' && target.kind === 'bore' ? { id, kind: 'pin', target, restraint: draft.pin }
+        : { id, kind: 'fixed', target }
+      compileSupportRegion3D(support, resolveTarget(target))
+      changeBoundary({ ...design, supportRegions: [...design.supportRegions ?? [], support] })
+    } else {
+      let load: LoadRegion3D
+      if (draft.load === 'gravity') {
+        if (!validForceMagnitude3D(norm3D(draft.gravity))) throw new ProblemError3D('forceMagnitude3dError')
+        load = { id, kind: 'gravity', acceleration: draft.gravity }
+      } else {
+        if (!target) throw new ProblemError3D('region3dError')
+        switch (draft.load) {
+          case 'force':
+            load = { id, kind: 'force', target, vector: draft.force }
+            break
+          case 'torque':
+            if (target.kind === 'point' && !target.radiusMm) target = { ...target, radiusMm: 1.5 * Math.max(...cellSize(grid)) }
+            load = { id, kind: 'torque', target, axis: draft.torqueAxis, momentNm: draft.moment }
+            break
+          case 'pressure':
+            if (target.kind !== 'face') throw new ProblemError3D('region3dError')
+            load = { id, kind: 'pressure', target, pressureMPa: draft.pressure }
+            break
+          case 'bearing': {
+            if (target.kind !== 'bore') throw new ProblemError3D('region3dError')
+            const radial = perpendicular3D(draft.bearing, unit3D(target.axis))
+            if (draft.projectBearing && norm3D(radial) < 1e-8 * norm3D(draft.bearing)) throw new ProblemError3D('direction3dError')
+            load = { id, kind: 'bearing', target, vector: draft.projectBearing ? scale3D(unit3D(radial), norm3D(draft.bearing)) : draft.bearing }
+            break
+          }
+        }
+        compileSurfaceLoad3D(load, resolveTarget(target))
+      }
+      changeBoundary({ ...design, loadCases: design.loadCases.map(loadCase => loadCase.id === activeCase.id
+        ? { ...loadCase, loads: [...loadCase.loads ?? [], load] } : loadCase) })
+    }
+    nextFeature.current++
+    setSelectedTarget(target)
+  }
+
+  function editPlacement(place: () => void) {
+    try { place() }
+    catch (error) { setPlacementIssue(error instanceof ProblemError3D ? error.code : 'region3dError') }
+  }
+
+  function applyAt(mode: 'load' | 'support', selection: SelectionMode3D, point: Vector3D, radius: number) {
+    editPlacement(() => {
+      if (mode === 'load' && draft.load === 'gravity') { placeFeature(mode); return }
+      const target = coordinatesMm3D(point, radius, 'mm', grid)
+      const resolved = selection === 'point' ? target : selection === 'face'
+        ? getPicker().faceNear(target.center, target.radiusMm) : getPicker().boreNear(target.center, target.radiusMm)
+      placeFeature(mode, resolved)
+    })
+  }
+
+  function removeFeature(entry: BoundaryEntry3D) {
+    changeBoundary(removeBoundaryEntry3D(design, entry))
+  }
+
+  function highlightFeature(target?: BoundaryTarget3D, loadId?: string) {
+    setHoveredTarget(target)
+    setHoveredLoad(loadId)
+  }
+
+  function remeshBoundary(nextGrid: Grid3D, voidMask: Uint8Array) {
+    setSelectedTarget(undefined)
+    highlightFeature()
+    setHistory(current => current && boundaryHistory3D(remapBoundary3D(current.present, grid, nextGrid, voidMask)))
+  }
+
+  function remeshPreset(nextSize: ModelSize3D, nextResolution: number, nextType: ElementType3D) {
+    if (!history) return
+    const nextGrid = resolveGrid(nextSize, nextResolution, nextType === 'adaptiveTet4').grid
+    const nextPreset = makePreset3D(preset, nextGrid, params, materials[material], nextType)
+    remeshBoundary(nextGrid, brickMasks3D(nextPreset).voidMask)
   }
 
   function selectPreset(next: Preset3D) {
@@ -498,11 +604,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           resetBoundaryHistory()
           setMode('auto')
           setSections([1, 1, 1])
-          setEditorOpen(!!ImplicitSetup)
-          setTool('support')
+          chooseTool('support')
+          setSelection('face')
           setParams(current => ({ ...current, symmetry: 'none' }))
         } else {
-          setHistory(current => current && boundaryHistory3D(remapBoundary3D(current.present, grid, result.grid, result.passiveVoid)))
+          remeshBoundary(result.grid, result.passiveVoid)
         }
         if (result.mask) setMaskMode(result.mask.mode)
         setImported(result)
@@ -522,16 +628,16 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function changeResolution(value: number) {
     if (imported) requestImport(imported.source, imported.mask, value, elementType)
-    else { clearRun(); resetBoundaryHistory(); setResolution(value) }
+    else { clearRun(); remeshPreset(size, value, elementType); setResolution(value) }
   }
 
   function changeSize(key: Dimension, value: number) {
     clearRun()
     const next = { ...size, [key]: value }
     const nextGrid = resolveGrid(next, resolution, isAdaptive).grid
-    if (history && (nextGrid.nelx !== grid.nelx || nextGrid.nely !== grid.nely || nextGrid.nelz !== grid.nelz)) {
-      const nextPreset = makePreset3D(preset, nextGrid, params, materials[material], elementType)
-      setHistory(boundaryHistory3D(remapBoundary3D(history.present, grid, nextGrid, brickMasks3D(nextPreset).voidMask)))
+    if (design.supportRegions?.length || design.loadCases.some(load => load.loads?.length)
+      || nextGrid.nelx !== grid.nelx || nextGrid.nely !== grid.nely || nextGrid.nelz !== grid.nelz) {
+      remeshPreset(next, resolution, elementType)
     }
     setSize(next)
   }
@@ -556,7 +662,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (!worker.current || (solverBlocked && type !== 'pause')) return
     if (error?.recoverable) setError(undefined)
     try {
-      if (type !== 'pause' && type !== 'refine' && showImportedDomain) setTool('orbit')
+      if (type === 'start' || type === 'step') setTool('orbit')
       setState(type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping')
       worker.current.postMessage({ type, ...(type === 'refine' && { threshold: settings.threshold }) } satisfies WorkerCommand3D)
     } catch {
@@ -579,12 +685,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const displayedIssue = issue ?? error?.issue
   const issueText = !imported && fitted.impossible ? t('cadGridBudget') : displayedIssue === 'forceMagnitude3dError' ? forceMagnitudeError
     : displayedIssue && t(displayedIssue).replace('{limit}', number(maxCellAspectRatio3D))
-  function acceptForce(magnitude: number, apply: () => void) {
-    const valid = magnitude === 0 || validForceMagnitude3D(magnitude)
-    setForceInputError(!valid)
-    if (valid) apply()
-    return valid
-  }
   const meshElements = isAdaptive ? meshStats?.elements : elementCount(grid, elementType)
   const meshNodes = isAdaptive ? meshStats?.nodes : nodeCount(grid)
   const filterRadiusMm = params.rmin * Math.min(...cellSize(grid))
@@ -655,100 +755,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     </>}
     {importStatus && <p className={importing ? 'hint' : 'error'} role={importing ? 'status' : 'alert'}>{t(importStatus)}</p>}
   </>
-  const boundaryEditor =
-    <section className="boundary-editor-3d">
-      <h3>{t('cases')}</h3>
-      <LabeledControl id={`case-${editorId}`} name={t('activeCase')} tip="hint3dCase">
-        <div className="case-select-3d">
-          <span aria-hidden="true" style={{ background: caseColor3D(caseNumber(activeCase.id) - 1) }} />
-          <select id={`case-${editorId}`} value={activeCase.id} onChange={event => selectCase(event.target.value)}>
-            {problem.loadCases.map(load => <option key={load.id} value={load.id}>
-              {t('case')} {number(caseNumber(load.id))}
-            </option>)}
-          </select>
-        </div>
-      </LabeledControl>
-      <div className="action-row boundary-actions-3d">
-        <Tooltip message="hint3dAddCase"><button className="tool-button" type="button" onClick={() => {
-          const id = `case-${nextCase.current++}`
-          changeBoundary(addCase3D(design, id))
-          selectCase(id)
-        }}>{t('addCase')}</button></Tooltip>
-        <Tooltip message="hint3dRemoveCase"><button className="tool-button" type="button" disabled={problem.loadCases.length < 2}
-          onClick={() => changeBoundary(deleteCase3D(design, activeCase.id))}>{t('remove')}</button></Tooltip>
-      </div>
-      <div className="segmented force-directions-3d" role="group" aria-label={t('forceDirections')}>
-        {directions3D.map(([label, key, axis, sign]) => <Tooltip key={key} message="hint3dDirection">
-          <button type="button" aria-label={t(key)} onClick={() => {
-            setForceInputError(false)
-            setForce(directionalForce3D(axis, sign, magnitude || 100))
-          }}>
-            {label}
-          </button>
-        </Tooltip>)}
-      </div>
-      <ForceInput3D magnitude label={`${t('forceMagnitude')} (${t('N')})`} value={magnitude} setValue={value =>
-        acceptForce(value, () => {
-          if (value === magnitude) return
-          setForce(magnitude ? { fx: force.fx / magnitude * value, fy: force.fy / magnitude * value, fz: force.fz / magnitude * value }
-            : directionalForce3D('fy', -1, value))
-        })} />
-      <div className="force-components-3d">
-        {forceComponents.map(axis => <ForceInput3D key={axis} label={`${labelComponent(axis)} (${t('N')})`}
-          value={force[axis]} setValue={value => {
-            const updated = { ...force, [axis]: value }
-            return acceptForce(forceMagnitude3D(updated), () => setForce(updated))
-          }} />)}
-      </div>
-      {forceInputError && <p className="error" role="alert">{forceMagnitudeError}</p>}
-      <h3>{t('nodalLoads')}</h3>
-      {!activeCase.forces.length && <p className="hint">{t('noLoads')}</p>}
-      <ul className="load-list-3d">
-        {activeCase.forces.map((load, index) => {
-          const xyz = nodePosition(grid, load.node).map(value => length(value)).join(', ')
-          const coordinates = `(${xyz}) ${lengthLabel}`
-          return <li key={`${activeCase.id}-${load.node}-${index}`}>
-            <div className="load-row-3d">
-              <span>{t('node')} {coordinates}</span>
-              <Tooltip message="hint3dDeleteForce"><button type="button" className="tool-button"
-                aria-label={t('deleteForce').replace('{node}', coordinates)}
-                onClick={() => changeBoundary(deleteForce3D(design, activeCase.id, index))}>×</button></Tooltip>
-            </div>
-            <div className="force-components-3d">{forceComponents.map(axis => <ForceInput3D key={axis}
-              label={`${labelComponent(axis)} (${t('N')})`} value={load[axis]} setValue={value => {
-                const updated = { ...load, [axis]: value }
-                return acceptForce(forceMagnitude3D(updated), () => {
-                  if (value !== load[axis]) changeBoundary(setForce3D(design, activeCase.id, load.node, updated))
-                })
-              }} />)}</div>
-          </li>
-        })}
-      </ul>
-      <Tooltip message="hint3dClearLoads"><button type="button" className="tool-button" disabled={!activeCase.forces.length}
-        onClick={() => changeBoundary(editCase3D(design, activeCase.id, () => []))}>{t('clearCaseLoads3d')}</button></Tooltip>
-      <h3>{t('supports')}</h3>
-      <LabeledControl id={`support-type-${editorId}`} name={t('support')} tip="hint3dSupportType">
-        <select id={`support-type-${editorId}`} value={supportKind} onChange={event => setSupportKind(event.target.value as SupportKind3D)}>
-          {(Object.keys(supportKinds) as SupportKind3D[]).map(kind =>
-            <option key={kind} value={kind}>{t(supportKinds[kind])}</option>)}
-        </select>
-      </LabeledControl>
-      <div className="action-row boundary-actions-3d">
-        <Tooltip message="hint3dClearSupports"><button type="button" className="tool-button" disabled={!problem.supports.length}
-          onClick={() => changeBoundary({ ...design, supports: [] })}>{t('clearSupports')}</button></Tooltip>
-        <Tooltip message="hint3dUndo"><button type="button" className="tool-button" disabled={!history?.past.length}
-          onClick={() => changeBoundary('undo')}>{t('undo')}</button></Tooltip>
-        <Tooltip message="hint3dRedo"><button type="button" className="tool-button" disabled={!history?.future.length}
-          onClick={() => changeBoundary('redo')}>{t('redo')}</button></Tooltip>
-        <Tooltip message="hint3dResetPreset"><button type="button" className="tool-button"
-          disabled={design.supports === presetProblem.supports && design.loadCases === presetProblem.loadCases}
-          onClick={() => {
-            selectCase('')
-            changeBoundary({ supports: presetProblem.supports, loadCases: presetProblem.loadCases })
-          }}>{t('resetPreset3d')}</button></Tooltip>
-      </div>
-    </section>
-
   const status = <span className={`status status-${state}`} role="status"><i />
     {pendingPreview ? t('computingPreview3d') : waitingForEngine ? t('loadingEngine3d') : t(state)}
     {ImplicitSetup && frame && <> · {t('iteration')} {number(frame.iteration)}</>}</span>
@@ -775,14 +781,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             <h3>{t('sections3d')}</h3>
             <SectionPlanes3D sections={sections} setSections={setSections} grid={grid} />
           </section>
-          <details className="settings-details implicit-boundaries-3d" open={editorOpen} onToggle={event => {
-            const open = event.currentTarget.open
-            setEditorOpen(open)
-            if (!open) setTool('orbit')
-          }}>
-            <summary><Tooltip message="hint3dImplicitBoundaries">{t('implicitBoundaries3d')}</Tooltip></summary>
-            {editorOpen && boundaryEditor}
-          </details>
         </> : <>
         <h2>{t('setup')}</h2>
         <section>
@@ -810,7 +808,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
               }
               clearRun()
               if (isAdaptive !== (next === 'adaptiveTet4')) {
-                resetBoundaryHistory()
+                remeshPreset(size, 0, next)
                 setResolution(0)
                 setMode('auto')
               }
@@ -893,7 +891,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           </LabeledControl>
           {preset === 'lBracket3d' && <p id="symmetry-note-3d" className="hint">{t('lBracketSymmetry3d')}</p>}
         </section>
-        {boundaryEditor}
         {geometry}
         </>}
       </aside>
@@ -909,20 +906,24 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           ` ${t('solveResidual3d').replace('{residual}', significant(error.relativeResidual))}`} {error && !error.recoverable && t('resetError')}</p>}
         {(view === 'cad' || view === 'stress') && exported?.type === 'error' && exported.reason === 'triangle-budget' &&
           <p className="error" role="alert">{t('cadBudget3dError')}</p>}
-        <Viewport3D active={active} problem={viewportProblem} density={showImportedDomain ? domainDensity : density} importedModel={!!imported} mode={mode} setMode={setMode}
+        <div className="boundary-layout-3d">
+        <Viewport3D active={active} problem={viewportProblem} density={showImportedDomain ? domainDensity : density} importedModel={!!imported}
+          showMountingFace={mountingFace} mode={mode} setMode={setMode}
           view={!ImplicitSetup && mode === 'auto' && !surface?.triangles.length ? 'voxels' : view}
           surface={surface} frame={view === 'stress' ? display?.frame : frame} renderData={renderData}
-          implicit={ImplicitSetup ? { field: implicit.field, settings: implicitSettings, color: implicitColor, sections, showEditor: editorOpen, mountingFace,
+          implicit={ImplicitSetup ? { field: implicit.field, settings: implicitSettings, color: implicitColor, sections,
             failed: implicit.failed, pending: pendingPreview || (!!implicitInput && !implicit.field && !implicit.failed) } : undefined}
-          editor={{ tool, setTool, force, caseId: activeCase.id,
-            place: node => {
-              if (tool === 'support') changeBoundary(setSupport3D(design, node, supportKind))
-              else if (validForceMagnitude3D(magnitude)) changeBoundary(setForce3D(design, activeCase.id, node, force))
-            },
-            remove: node => changeBoundary(tool === 'support' ? setSupport3D(design, node)
-              : setForce3D(design, activeCase.id, node)),
-          }}
+          editor={{ tool, setTool: chooseTool, force: { fx: draft.force[0], fy: draft.force[1], fz: draft.force[2] }, caseId: activeCase.id,
+            regions: { selection, select: setSelection, getPicker, radiusMm, highlighted: hoveredTarget ?? selectedTarget, hoveredLoad,
+              gravity: draft.load === 'gravity', place: target => {
+                if (tool !== 'orbit') editPlacement(() => placeFeature(tool, target))
+              }, remove: removeFeature } }}
           threshold={settings.threshold} setThreshold={setThreshold} />
+        <LoadsConstraints3D grid={grid} design={design} preset={presetProblem} activeCase={activeCase} selectCase={selectCase}
+          nextCase={() => `case-${nextCase.current++}`} mode={boundaryMode} setTool={chooseTool} draft={draft} changeDraft={changeDraft}
+          radiusMm={radiusMm} setRadiusMm={setRadiusMm} change={changeBoundary} undo={!!history?.past.length} redo={!!history?.future.length}
+          applyAt={applyAt} remove={removeFeature} highlight={highlightFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
+        </div>
         {exportOpen && (ImplicitSetup
           ? <ExportDialog3D source="implicit" organic={organic} result={implicitExported} resolution={implicitResolution} setResolution={setImplicitResolution}
               pending={pendingPreview || (!!implicitInput && !implicitExported)} close={() => setExportOpen(false)} />

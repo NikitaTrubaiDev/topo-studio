@@ -1,0 +1,388 @@
+import type { LengthUnit } from '../solver/lengthUnits'
+import { toMillimeters } from '../solver/lengthUnits'
+import type { AdaptiveMesh3D } from './adaptiveMesh3d'
+import { brickMasks3D, validForceMagnitude3D } from './design3d'
+import { tetVolumeFraction } from './elementT4'
+import { visitActiveCells3D } from './mesh3d'
+import {
+  cellSize, nodeCount, nodePosition, ProblemError3D, type Axis3D, type BoundaryTarget3D, type Force3D,
+  type Grid3D, type LoadRegion3D, type SimpProblem3D, type Support3D, type SupportRegion3D, type Vector3D,
+} from './types3d'
+import { add3D, basis3D, cross3D, dot3D, norm3D, perpendicular3D, scale3D, solveSymmetric3D, sub3D, unit3D, xyz3D } from './vectors3d'
+
+export const standardGravity3D = 9.80665
+
+export interface RegionNode3D {
+  node: number
+  position: Vector3D
+  weight: number
+}
+
+export function coordinatesMm3D(point: Vector3D, radius: number, unit: LengthUnit, grid: Grid3D) {
+  const center = xyz3D(point.map(value => toMillimeters(value, unit)))
+  const radiusMm = toMillimeters(radius, unit)
+  const limits = [grid.widthMm, grid.heightMm, grid.depthMm]
+  if (!center.every((value, i) => value >= 0 && value <= limits[i]) || !Number.isFinite(radiusMm)
+    || radiusMm < 0 || radiusMm > Math.hypot(...limits)) throw new ProblemError3D('coordinate3dError')
+  return { kind: 'point' as const, center, radiusMm }
+}
+
+export function targetAxis3D(target: BoundaryTarget3D, axis: Axis3D): Vector3D {
+  if (axis === 'x' || axis === 'y' || axis === 'z') return basis3D['xyz'.indexOf(axis)]
+  const direction = axis === 'normal' && target.kind === 'face' ? target.normal
+    : axis === 'bore' && target.kind === 'bore' ? target.axis : undefined
+  const magnitude = direction && norm3D(direction)
+  if (!direction || !magnitude || !Number.isFinite(magnitude) || magnitude < 1e-12) throw new ProblemError3D('direction3dError')
+  return unit3D(direction)
+}
+
+function checkedMagnitude(value: number) {
+  if (!validForceMagnitude3D(Math.abs(value))) throw new ProblemError3D('forceMagnitude3dError')
+}
+
+export function acceleration3D(loads: readonly LoadRegion3D[] = []) {
+  let total: Vector3D = [0, 0, 0]
+  for (const load of loads) if (load.kind === 'gravity') {
+    checkedMagnitude(norm3D(load.acceleration))
+    total = add3D(total, load.acceleration)
+  }
+  return total
+}
+
+function nodalForce(node: number, [fx, fy, fz]: Vector3D): Force3D {
+  return { node, fx, fy, fz }
+}
+
+function distributedForce(nodes: readonly RegionNode3D[], force: Vector3D) {
+  const positive = nodes.filter(({ weight }) => weight > 0)
+  const sum = positive.reduce((total, { weight }) => total + weight, 0)
+  if (!(sum > 0) || !force.every(Number.isFinite)) throw new ProblemError3D('region3dError')
+  let assigned = basisZero()
+  return positive.map(({ node, weight }, i) => {
+    const vector = i === positive.length - 1 ? sub3D(force, assigned) : scale3D(force, weight / sum)
+    assigned = add3D(assigned, vector)
+    return nodalForce(node, vector)
+  })
+}
+
+/** Weighted minimum-norm force couple. Centering cancels translation. The
+ * rotational inertia tensor maps the couple to its full three-axis moment. */
+function torqueForces(nodes: readonly RegionNode3D[], moment: Vector3D) {
+  const total = nodes.reduce((sum, { weight }) => sum + weight, 0)
+  const origin = nodes[0].position
+  const offset = nodes.reduce((sum, part) => add3D(sum, scale3D(sub3D(part.position, origin), part.weight / total)), basisZero())
+  const offsets = nodes.map(({ position }) => sub3D(sub3D(position, origin), offset))
+  const inertia = basis3D.map((_, i) => basis3D.map((__, j) => offsets.reduce((sum, r, k) =>
+    sum + nodes[k].weight / total * ((i === j ? dot3D(r, r) : 0) - r[i] * r[j]), 0)))
+  const spin = solveSymmetric3D(inertia, moment)
+  const result = offsets.map((r, i) => scale3D(cross3D(spin, r), nodes[i].weight / total))
+  const last = result.length - 1
+  result[last] = scale3D(result.slice(0, last).reduce(add3D, basisZero()), -1)
+  const actual = result.reduce((sum, force, i) => add3D(sum, cross3D(offsets[i], force)), basisZero())
+  if (norm3D(sub3D(actual, moment)) > 1e-8 * norm3D(moment) || !actual.every(Number.isFinite)) {
+    throw new ProblemError3D('direction3dError')
+  }
+  return result.map((force, i) => nodalForce(nodes[i].node, force))
+}
+
+function basisZero(): Vector3D { return [0, 0, 0] }
+
+export function compileSurfaceLoad3D(load: Exclude<LoadRegion3D, { kind: 'gravity' }>, nodes: readonly RegionNode3D[]) {
+  if (!nodes.length) throw new ProblemError3D('region3dError')
+  switch (load.kind) {
+    case 'force':
+      checkedMagnitude(norm3D(load.vector))
+      return distributedForce(nodes, load.vector)
+    case 'torque':
+      checkedMagnitude(load.momentNm)
+      return torqueForces(nodes, scale3D(targetAxis3D(load.target, load.axis), 1000 * load.momentNm))
+    case 'pressure':
+      if (load.target.kind !== 'face' || !(load.target.areaMm2 > 0) || !Number.isFinite(load.target.areaMm2)) {
+        throw new ProblemError3D('region3dError')
+      }
+      checkedMagnitude(load.pressureMPa)
+      return distributedForce(nodes, scale3D(targetAxis3D(load.target, 'normal'), -load.pressureMPa * load.target.areaMm2))
+    case 'bearing': {
+      checkedMagnitude(norm3D(load.vector))
+      const bore = targetAxis3D(load.target, 'bore'), direction = unit3D(load.vector)
+      if (Math.abs(dot3D(bore, direction)) > 1e-8) throw new ProblemError3D('direction3dError')
+      return distributedForce(nodes.map(part => {
+        const radial = unit3D(perpendicular3D(sub3D(part.position, load.target.center), bore))
+        const cosine = dot3D(radial, direction)
+        return { ...part, weight: cosine > 1e-12 ? part.weight * cosine : 0 }
+      }), load.vector)
+    }
+  }
+}
+
+export function compileSupportRegion3D(support: SupportRegion3D, nodes: readonly RegionNode3D[]): Support3D[] {
+  if (support.kind === 'pin' && support.target.kind !== 'bore') throw new ProblemError3D('region3dError')
+  const fixed = support.kind === 'fixed' || (support.kind === 'pin' && support.restraint === 'xyz')
+  const axis = support.kind === 'roller' ? targetAxis3D(support.target, support.axis)
+    : support.kind === 'pin' ? targetAxis3D(support.target, 'bore') : undefined
+  const result: Support3D[] = []
+  for (const { node, position } of nodes) {
+    if (fixed) {
+      result.push({ node, fixX: true, fixY: true, fixZ: true })
+      continue
+    }
+    const direction = support.kind === 'pin'
+      ? unit3D(perpendicular3D(sub3D(position, support.target.center), axis!)) : axis!
+    if (norm3D(direction) < 1e-12) continue
+    const aligned = direction.findIndex((value, i) => Math.abs(value) > 0.99
+      && direction.every((component, d) => d === i || Math.abs(component) < 1e-13))
+    result.push({ node, fixX: aligned === 0, fixY: aligned === 1, fixZ: aligned === 2,
+      ...(aligned < 0 && { directions: [direction] }) })
+  }
+  if (!result.length) throw new ProblemError3D('region3dError')
+  return result
+}
+
+export type DirectionalConstraints3D = ReadonlyMap<number, readonly Vector3D[]>
+
+/** Orthonormal constrained directions remaining after Cartesian clamping. */
+export function directionalConstraints3D(supports: readonly Support3D[], fixed: Uint8Array): DirectionalConstraints3D {
+  const result = new Map<number, Vector3D[]>()
+  for (const { node, directions } of supports) for (const normal of directions ?? []) {
+    const magnitude = norm3D(normal)
+    if (!Number.isFinite(magnitude) || magnitude < 1e-12) throw new ProblemError3D('direction3dError')
+    const vectors = result.get(node) ?? []
+    const offset = 3 * node
+    const candidate: Vector3D = [fixed[offset] ? 0 : normal[0] / magnitude, fixed[offset + 1] ? 0 : normal[1] / magnitude,
+      fixed[offset + 2] ? 0 : normal[2] / magnitude]
+    const orthogonal = vectors.reduce(perpendicular3D, candidate)
+    if (norm3D(orthogonal) > 1e-10) {
+      vectors.push(unit3D(orthogonal))
+      result.set(node, vectors)
+    }
+  }
+  return result
+}
+
+export function projectDirections3D(values: Float64Array, directions?: DirectionalConstraints3D) {
+  if (!directions) return
+  for (const [node, vectors] of directions) for (const [x, y, z] of vectors) {
+    const offset = 3 * node
+    const projection = values[offset] * x + values[offset + 1] * y + values[offset + 2] * z
+    values[offset] -= projection * x
+    values[offset + 1] -= projection * y
+    values[offset + 2] -= projection * z
+  }
+}
+
+function pickSpacing(grid: Grid3D) { return Math.min(...cellSize(grid)) }
+
+function surfaceSides(normal: ArrayLike<number>, excluded?: Vector3D) {
+  let sides = 0
+  for (let d = 0; d < 3; d++) {
+    if (Math.abs(normal[d]) > 0.18 && (!excluded || Math.abs(excluded[d]) < 0.89)) {
+      sides |= 1 << (2 * d + Number(normal[d] < 0))
+    }
+  }
+  return sides
+}
+
+export function boundaryDomain3D(problem: Pick<SimpProblem3D, 'grid' | 'params' | 'passive'>, mesh?: AdaptiveMesh3D) {
+  const { grid } = problem
+  const { voidMask } = brickMasks3D(problem)
+  const density = mesh ? Uint8Array.from(mesh.bricks, brick => 1 - voidMask[brick]) : Uint8Array.from(voidMask, bit => 1 - bit)
+  const count = mesh?.stats.nodes ?? nodeCount(grid)
+  const position = (node: number) => mesh ? xyz3D(mesh.positions, 3 * node) : nodePosition(grid, node)
+  const live = new Uint8Array(count), boundary = new Uint8Array(count)
+  visitActiveCells3D(grid, mesh ? 'adaptiveTet4' : 'hex8', density, 0.5, (nodes, faces, corners) => {
+    for (const c of corners) live[nodes[c]] = 1
+    for (const { corners, offset } of faces) {
+      const a = position(nodes[corners[0]])
+      const normal = offset.length ? offset : unit3D(cross3D(sub3D(position(nodes[corners[1]]), a),
+        sub3D(position(nodes[corners[2]]), a)))
+      const sides = surfaceSides(normal)
+      for (const c of corners) boundary[nodes[c]] |= sides
+    }
+  }, false, mesh)
+  const spacing = pickSpacing(grid)
+  const cell = Math.max(...cellSize(grid))
+  const bins = new Map<string, number[]>()
+  const binOf = (point: Vector3D) => point.map(value => Math.floor(value / cell))
+  for (let node = 0; node < count; node++) if (live[node]) {
+    const key = binOf(position(node)).join(',')
+    const bin = bins.get(key)
+    if (bin) bin.push(node)
+    else bins.set(key, [node])
+  }
+
+  function visit(center: Vector3D, radius: number, sides: number, match: (node: number, point: Vector3D, square: number) => void) {
+    const low = binOf(xyz3D(center.map(value => value - radius)))
+    const high = binOf(xyz3D(center.map(value => value + radius)))
+    const maxSquare = radius * radius * (1 + 1e-12)
+    const consider = (node: number) => {
+      if (sides && !(boundary[node] & sides)) return
+      const point = position(node)
+      const delta = sub3D(point, center)
+      const square = dot3D(delta, delta)
+      if (square <= maxSquare) match(node, point, square)
+    }
+    if (high.reduce((size, value, i) => size * (value - low[i] + 1), 1) > bins.size) {
+      for (const bin of bins.values()) for (const node of bin) consider(node)
+      return
+    }
+    for (let z = low[2]; z <= high[2]; z++) for (let y = low[1]; y <= high[1]; y++) {
+      for (let x = low[0]; x <= high[0]; x++) for (const node of bins.get([x, y, z].join(',')) ?? []) consider(node)
+    }
+  }
+
+  function nearest(point: Vector3D, radius: number, sides = 0) {
+    let best = -1, distance = Infinity
+    visit(point, radius, sides, (node, _, square) => {
+      if (square < distance || (square === distance && node < best)) {
+        best = node
+        distance = square
+      }
+    })
+    return best
+  }
+
+  return (target: BoundaryTarget3D): RegionNode3D[] => {
+    const weights = new Map<number, number>()
+    const gridDiagonal = Math.hypot(...cellSize(grid))
+    if (target.kind === 'point') {
+      const radius = target.radiusMm ?? 0
+      coordinatesMm3D(target.center, radius, 'mm', grid)
+      const anchor = nearest(target.center, gridDiagonal * (mesh ? 1.01 : 0.500001))
+      if (anchor < 0) throw new ProblemError3D('attachment3dError')
+      if (radius) visit(target.center, radius, 0, node => weights.set(node, 1))
+      if (!weights.size && (!radius || norm3D(sub3D(position(anchor), target.center)) <= radius)) weights.set(anchor, 1)
+    } else {
+      const { facets } = target
+      if (!facets.length || facets.length % 9 || !facets.every(Number.isFinite)) throw new ProblemError3D('region3dError')
+      const axis = targetAxis3D(target, target.kind === 'face' ? 'normal' : 'bore')
+      const planarSides = surfaceSides(axis)
+      let area = 0, mappedArea = 0
+      // Area-weighted triangular lattice quadrature. Each sample transfers to
+      // an exposed FEA node within one reference brick of the CAD surface.
+      for (let i = 0; i < facets.length; i += 9) {
+        const a = xyz3D(facets, i), b = xyz3D(facets, i + 3), c = xyz3D(facets, i + 6)
+        const ab = sub3D(b, a), ac = sub3D(c, a)
+        const facetArea = norm3D(cross3D(ab, ac)) / 2
+        if (!facetArea) continue
+        area += facetArea
+        const n = Math.max(1, Math.ceil(Math.max(norm3D(ab), norm3D(ac), norm3D(sub3D(c, b))) / spacing * (mesh ? 2 : 1)))
+        const share = facetArea / (3 * n * n)
+        for (let u = 0; u <= n; u++) for (let v = 0; v <= n - u; v++) {
+          const edges = Number(!u) + Number(!v) + Number(u + v === n)
+          const weight = share * (edges === 2 ? 1 : edges === 1 ? 3 : 6)
+          const point = add3D(a, add3D(scale3D(ab, u / n), scale3D(ac, v / n)))
+          // A CAD bore must attach to exposed, inward-facing walls in the
+          // analysis mesh. A hole lost during voxelization has no such nodes.
+          const sides = target.kind === 'face' ? planarSides
+            : surfaceSides(unit3D(perpendicular3D(sub3D(target.center, point), axis)), axis)
+          if (!sides) continue
+          const node = nearest(point, gridDiagonal * (mesh ? 1.01 : 0.75), sides)
+          if (node < 0) continue
+          weights.set(node, (weights.get(node) ?? 0) + weight)
+          mappedArea += weight
+        }
+      }
+      if (!(area > 0)) throw new ProblemError3D('region3dError')
+      if (mappedArea < 0.95 * area) throw new ProblemError3D('attachment3dError')
+    }
+    if (!weights.size) throw new ProblemError3D('region3dError')
+    return [...weights].sort(([a], [b]) => a - b).map(([node, weight]) => ({ node, position: position(node), weight }))
+  }
+}
+
+export function compileBoundaryRegions3D(problem: SimpProblem3D, mesh?: AdaptiveMesh3D) {
+  if (!problem.supportRegions?.length && !problem.loadCases.some(load => load.loads?.some(region => region.kind !== 'gravity'))) {
+    return { supports: [] as Support3D[], cases: problem.loadCases.map(() => [] as Force3D[]) }
+  }
+  const resolve = boundaryDomain3D(problem, mesh)
+  return {
+    supports: (problem.supportRegions ?? []).flatMap(support => compileSupportRegion3D(support, resolve(support.target))),
+    cases: problem.loadCases.map(load => (load.loads ?? []).flatMap(region =>
+      region.kind === 'gravity' ? [] : compileSurfaceLoad3D(region, resolve(region.target)))),
+  }
+}
+
+export function gravityIntegration3D(problem: SimpProblem3D, voidMask: Uint8Array, mesh?: AdaptiveMesh3D) {
+  const accelerations = problem.loadCases.map(({ loads }) => acceleration3D(loads))
+  if (!accelerations.some(vector => norm3D(vector))) return
+  const type = mesh ? 'adaptiveTet4' : problem.elementType ?? 'hex8'
+  const corners = type === 'hex8' ? 8 : 4
+  const masses = new Float64Array(voidMask.length)
+  const vertices = new Int32Array(masses.length * corners)
+  const cellMass = cellSize(problem.grid).reduce((volume, step) => volume * step, problem.material.densityKgM3 * 1e-9)
+  visitActiveCells3D(problem.grid, type, voidMask, 0.5, (nodes, _, indices, e) => {
+    const mass = mesh ? mesh.volumes[e] * problem.material.densityKgM3 * 1e-9
+      : cellMass * (type === 'tet4' ? tetVolumeFraction(e % 5) : 1)
+    masses[e] = mass / corners
+    indices.forEach((corner, j) => { vertices[e * corners + j] = 3 * nodes[corner] })
+  }, false, mesh, true)
+
+  function addForce(caseIndex: number, rhs: Float64Array, density?: Float64Array) {
+    const [ax, ay, az] = accelerations[caseIndex]
+    if (!(ax || ay || az)) return
+    for (let e = 0; e < masses.length; e++) {
+      const mass = masses[e] * (density?.[e] ?? 1)
+      if (!mass) continue
+      for (let j = 0; j < corners; j++) {
+        const d = vertices[e * corners + j]
+        rhs[d] += mass * ax
+        rhs[d + 1] += mass * ay
+        rhs[d + 2] += mass * az
+      }
+    }
+  }
+
+  function addGradient(caseIndex: number, gradient: Float64Array, displacement: Float64Array) {
+    const [ax, ay, az] = accelerations[caseIndex]
+    if (!(ax || ay || az)) return
+    for (let e = 0; e < masses.length; e++) {
+      if (!masses[e]) continue
+      let work = 0
+      for (let j = 0; j < corners; j++) {
+        const d = vertices[e * corners + j]
+        work += ax * displacement[d] + ay * displacement[d + 1] + az * displacement[d + 2]
+      }
+      gradient[e] += 2 * masses[e] * work
+    }
+  }
+
+  return { addForce, addGradient }
+}
+
+export type GravityIntegration3D = ReturnType<typeof gravityIntegration3D>
+
+export function assembleBoundaryRhs3D(problem: SimpProblem3D, fixed: Uint8Array, supports: readonly Support3D[],
+  cases: readonly (readonly Force3D[])[], gravity: GravityIntegration3D, attached: (node: number) => boolean) {
+  const directions = directionalConstraints3D(supports, fixed)
+  const loaded = new Uint8Array(fixed.length / 3)
+  const forces = cases.map(nodal => {
+    const rhs = new Float64Array(fixed.length)
+    for (const { node, fx, fy, fz } of nodal) {
+      if (!(fx || fy || fz)) continue
+      if (!attached(node)) throw new ProblemError3D('attachment3dError')
+      loaded[node] = 1
+      rhs[3 * node] += fx
+      rhs[3 * node + 1] += fy
+      rhs[3 * node + 2] += fz
+    }
+    return rhs
+  })
+  const project = (rhs: Float64Array) => {
+    let peak = 0
+    for (const value of rhs) peak = Math.max(peak, Math.abs(value))
+    for (let d = 0; d < fixed.length; d++) if (fixed[d]) rhs[d] = 0
+    projectDirections3D(rhs, directions)
+    if (rhs.some(value => !Number.isFinite(value))) throw new ProblemError3D('load3dError')
+    return rhs.some(value => Math.abs(value) > (directions.size ? peak * 1e-14 : 0))
+  }
+  const hasLoad = forces.map((rhs, index) => {
+    if (!gravity) return project(rhs)
+    const full = rhs.slice()
+    gravity.addForce(index, full)
+    for (let i = 0; i < full.length; i++) if (full[i]) loaded[Math.floor(i / 3)] = 1
+    project(rhs)
+    return project(full)
+  }).some(Boolean)
+  if (!hasLoad || !problem.loadCases.length) throw new ProblemError3D('load3dError')
+  return { directions, loaded, forces, gravity, supports }
+}
