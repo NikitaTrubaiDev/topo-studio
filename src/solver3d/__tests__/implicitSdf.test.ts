@@ -1,0 +1,213 @@
+﻿import { describe, expect, it } from 'vitest'
+import { dictionaries, languages } from '../../i18n/dictionaries'
+import { prepareImplicitExport } from '../implicitExport'
+import {
+  buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, estimateImplicitFill, evaluateImplicitSdf,
+  sampleImplicitField, sdBox, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
+} from '../implicitSdf'
+import { makePreset3D, presetGrid3D } from '../presets3d'
+import { Simp3D } from '../simp3d'
+import { elementIndex, type Grid3D } from '../types3d'
+
+const grid: Grid3D = { nelx: 8, nely: 8, nelz: 8, widthMm: 48, heightMm: 48, depthMm: 48 }
+const count = grid.nelx * grid.nely * grid.nelz
+const uniformDensity = new Float64Array(count).fill(0.6)
+const build = (density = uniformDensity, stress?: Float64Array) =>
+  buildImplicitField({ grid, elementType: 'hex8', density, stress, stressReference: 10, threshold: 0.5 })
+
+const formulas: Record<TpmsType, (x: number, y: number, z: number) => number> = {
+  gyroid: (x, y, z) => Math.sin(x) * Math.cos(y) + Math.sin(y) * Math.cos(z) + Math.sin(z) * Math.cos(x),
+  schwarzP: (x, y, z) => Math.cos(x) + Math.cos(y) + Math.cos(z),
+  diamond: (x, y, z) => Math.sin(x) * Math.sin(y) * Math.sin(z) + Math.sin(x) * Math.cos(y) * Math.cos(z)
+    + Math.cos(x) * Math.sin(y) * Math.cos(z) + Math.cos(x) * Math.cos(y) * Math.sin(z),
+  lidinoid: (x, y, z) => 0.5 * (Math.sin(2 * x) * Math.cos(y) * Math.sin(z) + Math.sin(2 * y) * Math.cos(z) * Math.sin(x)
+      + Math.sin(2 * z) * Math.cos(x) * Math.sin(y))
+    - 0.5 * (Math.cos(2 * x) * Math.cos(2 * y) + Math.cos(2 * y) * Math.cos(2 * z) + Math.cos(2 * z) * Math.cos(2 * x)) + 0.15,
+}
+
+describe('implicit SDF kernel', () => {
+  it('returns exact box distances in mm with the negative-inside convention', () => {
+    expect(sdBox(2, 2, 2, [10, 8, 6])).toBe(-2)
+    expect(sdBox(10, 2, 3, [10, 8, 6])).toBe(0)
+    expect(sdBox(13, -4, 3, [10, 8, 6])).toBe(5)
+  })
+
+  it('smoothly blends min and max within the polynomial support radius', () => {
+    expect(smin(1, 3, 2)).toBe(1)
+    expect(smin(1, 1, 2)).toBe(0.5)
+    expect(smax(1, 1, 2)).toBe(1.5)
+    expect(smin(-3, 2, 0)).toBe(-3)
+    const h = 1e-5
+    for (const a of [-1, 0, 0.4, 1, 1.6, 2, 4]) {
+      const v = smin(a, 1, 1)
+      expect(v).toBeLessThanOrEqual(Math.min(a, 1))
+      expect(v).toBeGreaterThanOrEqual(Math.min(a, 1) - 0.25)
+      expect((smin(a + h, 1, 1) - v) / h).toBeCloseTo((v - smin(a - h, 1, 1)) / h, 4)
+    }
+  })
+
+  it.each(tpmsTypes)('matches the %s formula and analytical gradient across phases', type => {
+    const found = new Float64Array(4)
+    for (const phase of [[0, 0, 0], [0.37, -0.82, 1.91], [4.1, 6.3, 2.7]] as Point3[]) {
+      tpmsValueGradient(type, ...phase, found)
+      expect(found[0]).toBeCloseTo(formulas[type](...phase), 12)
+      for (let axis = 0; axis < 3; axis++) {
+        const left = [...phase] as Point3, right = [...phase] as Point3
+        left[axis] -= 1e-5
+        right[axis] += 1e-5
+        expect(found[axis + 1]).toBeCloseTo((formulas[type](...right) - formulas[type](...left)) / 2e-5, 8)
+      }
+    }
+  })
+
+  it.each(tpmsTypes)('normalizes the %s sheet to physical wall thickness near its zero set', lattice => {
+    const wall = 0.4
+    const settings = { ...defaultImplicitSettings, lattice, minWallMm: wall, maxWallMm: wall }
+    const phase = lattice === 'schwarzP' ? Math.PI / 2 : 2 * Math.PI
+    const root: Point3 = [phase, phase, phase]
+    if (lattice === 'lidinoid') root[0] += Math.acos(-0.35) / 2
+    const raw = new Float64Array(4)
+    tpmsValueGradient(lattice, ...root, raw)
+    const norm = Math.hypot(raw[1], raw[2], raw[3])
+    const wave = 2 * Math.PI / settings.cellSizeMm
+    const evaluate = createImplicitEvaluator(build(), settings)
+    const alongNormal = (d: number) => root.map((v, i) => v / wave + d * raw[i + 1] / norm) as Point3
+    expect(evaluate(...alongNormal(0))).toBeCloseTo(-wall / 2, 10)
+    for (const sign of [-1, 1]) {
+      expect(evaluate(...alongNormal(sign * wall * 0.475))).toBeLessThan(0)
+      expect(evaluate(...alongNormal(sign * wall * 0.525))).toBeGreaterThan(0)
+    }
+  })
+
+  it('grades wall thickness by density and stress and samples continuously across voxel centers', () => {
+    const density = Float64Array.from(uniformDensity, (_, i) => i % grid.nelx < 4 ? 0 : 1)
+    const stress = Float64Array.from(density, value => value * 10)
+    const field = build(density, stress)
+    expect(Array.from(sampleImplicitField(field, 24, 24, 24)).slice(0, 2)).toEqual([0.5, 0.5])
+    const low = build(new Float64Array(count), new Float64Array(count))
+    const high = build(new Float64Array(count).fill(1), new Float64Array(count).fill(10))
+    for (const driver of ['density', 'stress', 'uniform'] as const) {
+      const settings = { ...defaultImplicitSettings, driver }
+      const x = 24.4, y = 24, z = 24
+      const delta = evaluateImplicitSdf(low, settings, x, y, z) - evaluateImplicitSdf(high, settings, x, y, z)
+      expect(delta).toBeCloseTo(driver === 'uniform' ? 0 : (settings.maxWallMm - settings.minWallMm) / 2, 10)
+    }
+    expect(estimateImplicitFill(high, defaultImplicitSettings)).toBeGreaterThan(estimateImplicitFill(low, defaultImplicitSettings))
+  })
+
+  it('keeps bosses solid and bolt holes open through shell and hybrid skin composition', () => {
+    const solid = new Uint8Array(count), cut = new Uint8Array(count)
+    for (let x = 0; x < 3; x++) {
+      solid[elementIndex(grid, x, 1, 1)] = 1
+      cut[elementIndex(grid, x, 1, 2)] = 1
+    }
+    const field = buildImplicitField({ grid, elementType: 'hex8', density: uniformDensity, threshold: 0.5, passive: { solid, void: cut } })
+    for (const composition of ['gradedLattice', 'hybridCore'] as const) {
+      const evaluate = createImplicitEvaluator(field, { ...defaultImplicitSettings, composition, shellThicknessMm: 3 })
+      expect(evaluate(1, 9, 9)).toBeLessThan(0)
+      expect(evaluate(1, 9, 15)).toBeGreaterThan(0)
+      expect(evaluate(0, 9, 15)).toBeGreaterThan(0)
+      expect(evaluate(0, 9, 9)).toBe(0)
+    }
+  })
+
+  it('uses the density envelope for hybrid cores and encloses graded cores only when requested', () => {
+    const density = Float64Array.from(uniformDensity, (_, i) => i % grid.nelx < 4 ? 0.2 : 0.8)
+    const field = build(density)
+    const hybrid = createImplicitEvaluator(field, { ...defaultImplicitSettings, composition: 'hybridCore' })
+    expect(hybrid(23, 24, 24)).toBeGreaterThan(0)
+    expect(hybrid(24, 24, 24)).toBeCloseTo(0, 2)
+    expect(hybrid(25, 24, 24)).toBeLessThan(0)
+    const open = createImplicitEvaluator(field, defaultImplicitSettings)
+    const enclosed = createImplicitEvaluator(field, { ...defaultImplicitSettings, shellThicknessMm: 2 })
+    expect(open(0.5, 5, 5)).toBeGreaterThan(0)
+    expect(enclosed(0.5, 5, 5)).toBeLessThan(0)
+  })
+
+  it.each(['hex8', 'tet4', 'adaptiveTet4'] as const)('packs an actual %s solve at its appropriate field resolution', elementType => {
+    const problem = makePreset3D('cantilever3d', presetGrid3D([6, 4, 4]), undefined, undefined, elementType)
+    const solver = new Simp3D(problem)
+    const frame = solver.step()
+    const field = buildImplicitField({ grid: problem.grid, elementType, mesh: solver.problem.mesh, density: frame.density,
+      stress: frame.vonMises, stressReference: frame.p95VonMises, threshold: 0.5, passive: solver.passiveMasks })
+    expect(field.dimensions).toEqual(solver.problem.mesh?.dimensions ?? [6, 4, 4])
+    expect(field.rgba.length).toBe(4 * field.dimensions.reduce((a, b) => a * b, 1))
+    expect(field.rgba.every(Number.isFinite)).toBe(true)
+    const densities = field.rgba.filter((_, i) => i % 4 === 0), stresses = field.rgba.filter((_, i) => i % 4 === 1)
+    expect(densities.every(value => value >= 0 && value <= 1)).toBe(true)
+    expect(stresses.every(value => value >= 0 && value <= 1)).toBe(true)
+    expect(stresses.some(value => value > 0)).toBe(true)
+    const cellVolume = field.size.reduce((a, b) => a * b, 1) / densities.length
+    const packedVolume = densities.reduce((sum, value) => sum + value * cellVolume, 0)
+    expect(packedVolume / field.size.reduce((a, b) => a * b, 1)).toBeCloseTo(frame.volFrac, 3)
+  })
+})
+
+function inspectTriangles(faces: Iterable<[string, string, string]>) {
+  const edges = new Map<string, number>(), unique = new Set<string>()
+  let total = 0
+  for (const face of faces) {
+    total++
+    unique.add([...face].sort().join('|'))
+    for (let i = 0; i < 3; i++) {
+      const edge = [face[i], face[(i + 1) % 3]].sort().join('|')
+      edges.set(edge, (edges.get(edge) ?? 0) + 1)
+    }
+  }
+  expect(unique.size).toBe(total)
+  expect(Array.from(edges.values()).every(count => count === 2)).toBe(true)
+}
+
+it('exports a graded gyroid bolt bracket as watertight binary STL and ASCII OBJ in mm', () => {
+  const problem = makePreset3D('boltBracket3d', presetGrid3D([24, 12, 8]))
+  const solver = new Simp3D(problem)
+  const frame = solver.step()
+  const field = buildImplicitField({ grid: problem.grid, elementType: 'hex8', density: frame.density, stress: frame.vonMises,
+    passive: solver.passiveMasks, threshold: 0.5 })
+  const settings: ImplicitSettings = { ...defaultImplicitSettings, minWallMm: 2.2, maxWallMm: 3.8 }
+  const result = prepareImplicitExport(field, settings, 64)
+  expect(result.valid).toEqual({ stl: true, obj: true })
+  const stl = new DataView(result.stl!)
+  expect(stl.byteLength).toBe(84 + 50 * result.triangles)
+  expect(stl.getUint32(80, true)).toBe(result.triangles)
+  const triangles: [string, string, string][] = []
+  let volume = 0
+  for (let i = 0; i < result.triangles; i++) {
+    const base = 84 + 50 * i + 12
+    function point(at: number): Point3 {
+      return [0, 4, 8].map(axis => stl.getFloat32(base + at * 12 + axis, true)) as Point3
+    }
+    const [a, b, c] = [point(0), point(1), point(2)]
+    triangles.push([a.join(','), b.join(','), c.join(',')])
+    volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2])
+      + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6
+  }
+  expect(volume).toBeGreaterThan(0)
+  expect(volume).toBeLessThan(field.size.reduce((a, b) => a * b, 1))
+  inspectTriangles(triangles)
+  const lines = new TextDecoder().decode(result.obj).trim().split('\n')
+  const vertices = lines.filter(line => line.startsWith('v ')).map(line => line.slice(2).split(' ').map(Number))
+  expect(vertices.length).toBe(result.vertices)
+  for (let axis = 0; axis < 3; axis++) {
+    expect(vertices.reduce((min, point) => Math.min(min, point[axis]), Infinity)).toBe(0)
+    expect(vertices.reduce((max, point) => Math.max(max, point[axis]), 0)).toBe(field.size[axis])
+  }
+  inspectTriangles(lines.filter(line => line.startsWith('f ')).map(line =>
+    line.slice(2).split(' ').map(token => token.split('//')[0]) as [string, string, string]))
+}, 30000)
+
+it('includes every Phase 9 control, status and engineering tooltip in EN, DE and RU', () => {
+  const labels = [
+    'implicitView3d', 'implicitControls3d', 'implicitType3d', 'gyroid3d', 'schwarzP3d', 'diamond3d', 'lidinoid3d',
+    'implicitComposition3d', 'gradedLattice3d', 'hybridCore3d', 'implicitDriver3d', 'implicitDensity3d', 'implicitStress3d', 'uniform3d',
+    'implicitCell3d', 'implicitMinWall3d', 'implicitMaxWall3d', 'implicitShell3d', 'implicitBlend3d', 'implicitColor3d',
+    'titanium3d', 'stressMap3d', 'implicitFill3d', 'exportSource3d', 'implicitExport3d', 'implicitExportResolution3d',
+    'computingImplicitExport3d', 'implicitBudget3dError', 'implicitMeshError3d', 'implicitPreviewError3d',
+    'hint3dImplicitView', 'hint3dImplicitType', 'hint3dImplicitComposition', 'hint3dImplicitDriver', 'hint3dImplicitCell',
+    'hint3dImplicitMinWall', 'hint3dImplicitMaxWall', 'hint3dImplicitShell', 'hint3dImplicitBlend', 'hint3dImplicitColor',
+    'hint3dImplicitFill', 'hint3dImplicitThreshold', 'hint3dExportSource', 'hint3dImplicitResolution',
+  ] as const
+  for (const language of languages) {
+    for (const label of labels) expect(dictionaries[language][label].trim(), `${language} ${label}`).not.toBe('')
+  }
+})

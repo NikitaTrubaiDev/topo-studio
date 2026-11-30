@@ -1,0 +1,56 @@
+﻿import { exportObj3D, exportStl3D } from './export3d'
+import { createImplicitEvaluator, type ImplicitField, type ImplicitSettings, type Point3 } from './implicitSdf'
+import { marchPaddedScalar3D } from './marchingCubes'
+import { validateSurface3D } from './surfaceValidation3d'
+
+export const implicitExportResolutions = [64, 96, 128] as const
+export type ImplicitExportResolution = typeof implicitExportResolutions[number]
+
+const triangleBudget = 600_000
+
+/** Extract the zero set on an approximately isotropic, air-padded grid in mm. */
+export function extractImplicitSurface(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution) {
+  if (!implicitExportResolutions.includes(resolution)) throw new RangeError('Unsupported implicit voxel resolution')
+  const evaluate = createImplicitEvaluator(field, settings)
+  const longest = Math.max(...field.size)
+  const cells = field.size.map(span => Math.max(3, Math.ceil(resolution * (span / longest))))
+  const pitch = field.size.map((span, axis) => span / cells[axis])
+  const [nx, ny, nz] = cells.map(n => n + 2)
+  const strides: Point3 = [1, nx, nx * ny]
+  const samples = new Float32Array(nx * ny * nz)
+  const coordinate = (axis: number, offset: number) =>
+    offset - 0.5 === cells[axis] ? field.size[axis] : (offset - 0.5) * pitch[axis]
+  const epsilon = longest * 1e-8
+  for (let z = 0, i = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
+    const phi = evaluate(coordinate(0, x), coordinate(1, y), coordinate(2, z))
+    if (!Number.isFinite(phi)) throw new RangeError('Non-finite implicit SDF')
+    samples[i] = phi < 0 ? Math.max(epsilon, -phi) : -Math.max(epsilon, phi)
+  }
+  return marchPaddedScalar3D(samples, nx, ny, nz, triangleBudget, coordinate, (lo, _hi, fraction, axis) => {
+    const start = Math.floor(lo / strides[axis]) % (cells[axis] + 2)
+    const low = start === 0
+    if (!low && start !== cells[axis]) return fraction
+    // Evaluate the exact domain plane. If it is already solid, the zero set
+    // is on that plane. Otherwise find the crossing on the in-domain half.
+    const point: Point3 = [coordinate(0, lo % nx), coordinate(1, Math.floor(lo / nx) % ny),
+      coordinate(2, Math.floor(lo / strides[2]))]
+    point[axis] = low ? 0 : field.size[axis]
+    if (evaluate(...point) <= 0) return 0.5
+    let inside = low ? 1 : 0, outside = 0.5
+    for (let step = 0; step < 10; step++) {
+      const mid = (inside + outside) / 2
+      point[axis] = coordinate(axis, start + mid)
+      if (evaluate(...point) < 0) inside = mid
+      else outside = mid
+    }
+    return (inside + outside) / 2
+  })
+}
+
+export function prepareImplicitExport(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution) {
+  const surface = extractImplicitSurface(field, settings, resolution)
+  const valid = validateSurface3D(surface)
+  const stl = valid.stl ? exportStl3D(surface, true) : undefined
+  const obj = valid.obj ? new TextEncoder().encode(exportObj3D(surface, true)).buffer : undefined
+  return { vertices: surface.vertices.length / 3, triangles: surface.triangles.length / 3, valid, stl, obj }
+}

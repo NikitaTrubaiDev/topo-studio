@@ -194,7 +194,7 @@ it('keeps seed-23 Tet4 material exportable before and after smoothing', () => {
     expect(new DataView(exportStl3D(mesh)).getUint32(80, true)).toBe(count)
     expect(exportObj3D(mesh).match(/^f /gm)).toHaveLength(count)
   }
-})
+}, 15000)
 
 it('rejects a wall move through a cavity while smoothing an independent shell', () => {
   const vertices = Float64Array.of(

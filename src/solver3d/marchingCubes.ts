@@ -42,8 +42,7 @@ function marchCubes(density: ArrayLike<number>, grid: Grid3D, threshold: number,
   const { nelx, nely, nelz } = grid
   const [hx, hy, hz] = cellSize(grid)
   const nx = nelx + 2, ny = nely + 2, nz = nelz + 2
-  const area = nx * ny
-  const field = new Float64Array(area * nz)
+  const field = new Float64Array(nx * ny * nz)
   const fixedCrossing = new Uint8Array(field.length)
   const prescribed = passive && new Uint8Array(field.length)
   for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
@@ -61,6 +60,22 @@ function marchCubes(density: ArrayLike<number>, grid: Grid3D, threshold: number,
     // Keep edge crossings separate even at a sample equal to the iso value.
     field[index] = (value < 0 ? -1 : 1) * Math.max(Math.abs(value), 1e-5)
   }
+  const size = [grid.widthMm, grid.heightMm, grid.depthMm]
+  const pitch = [hx, hy, hz]
+  const cells = [nelx, nely, nelz]
+  return marchPaddedScalar3D(field, nx, ny, nz, triangleBudget, (axis, offset) => {
+    const cell = offset - 0.5
+    // Force the exact plane coordinate even for floating-point products.
+    return cell === cells[axis] ? size[axis] : cell * pitch[axis]
+  }, (lo, hi, fraction) => fixedCrossing[lo] || fixedCrossing[hi] ? 0.5 : fraction, prescribed)
+}
+
+/** March a padded, positive-inside scalar grid. The perimeter must be negative. */
+export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: number, ny: number, nz: number,
+  triangleBudget: number, coordinate: (axis: number, offset: number) => number,
+  crossing?: (lo: number, hi: number, fraction: number, axis: number) => number,
+  prescribed?: Uint8Array): Surface3D {
+  const area = nx * ny
   const vertexCache = new Int32Array(field.length * 3).fill(-1)
   const vertices: number[] = [], triangles: number[] = []
   const pinned: number[] = []
@@ -73,20 +88,14 @@ function marchCubes(density: ArrayLike<number>, grid: Grid3D, threshold: number,
     const axis = hi - lo === 1 ? 0 : hi - lo === nx ? 1 : 2
     const key = lo * 3 + axis
     if (vertexCache[key] >= 0) return vertexCache[key]
-    const fraction = field[ids[a]] / (field[ids[a]] - field[ids[b]])
+    const fraction = field[lo] / (field[lo] - field[hi])
     // Keep crossings distinct after rounding to GPU/STL precision.
-    // Prescribed void interfaces use the midpoint between cell centers.
-    const t = fixedCrossing[lo] || fixedCrossing[hi] ? 0.5 : Math.max(1e-4, Math.min(1 - 1e-4, fraction))
-    const p = h8Corners[a], q = h8Corners[b]
+    const adjusted = crossing?.(lo, hi, fraction, axis) ?? fraction
+    const t = Math.max(1e-4, Math.min(1 - 1e-4, adjusted))
+    const p = h8Corners[ids[a] === lo ? a : b]
     const index = vertices.length / 3
-    const coordinate = (cell: number, max: number, side: number, d: number) => {
-      const offset = cell + p[d] + t * (q[d] - p[d]) - 0.5
-      // Force the exact plane coordinate even for floating-point products.
-      if (offset === 0) return 0
-      if (offset === max) return [grid.widthMm, grid.heightMm, grid.depthMm][d]
-      return offset * side
-    }
-    vertices.push(coordinate(x, nelx, hx, 0), coordinate(y, nely, hy, 1), coordinate(z, nelz, hz, 2))
+    vertices.push(coordinate(0, x + p[0] + (axis === 0 ? t : 0)),
+      coordinate(1, y + p[1] + (axis === 1 ? t : 0)), coordinate(2, z + p[2] + (axis === 2 ? t : 0)))
     if (prescribed) pinned[index] = prescribed[lo] || prescribed[hi]
     vertexCache[key] = index
     return index

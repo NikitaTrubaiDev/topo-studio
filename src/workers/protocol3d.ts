@@ -5,6 +5,8 @@ import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
 import type { SurfaceValidity3D } from '../solver3d/surfaceValidation3d'
 import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D } from '../solver3d/types3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
+import type { ImplicitField, ImplicitFieldInput, ImplicitSettings } from '../solver3d/implicitSdf'
+import type { ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
 
 export type TimedSnapshot3D = Snapshot3D & { iterMs: number }
 export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D }
@@ -56,3 +58,15 @@ export type FemRequest3D = Pick<SurfaceInput3D, 'grid' | 'density' | 'threshold'
 
 export type FemGeometry3D = ReturnType<typeof elementSurface3D>
 export type FemEvent3D = FemGeometry3D & { ghost?: FemGeometry3D }
+
+export type ImplicitFieldRequest3D = { type: 'implicit-field'; input: ImplicitFieldInput }
+export type ImplicitExportRequest3D = {
+  type: 'implicit-export' | 'implicit-mesh'
+  field: ImplicitField
+  settings: ImplicitSettings
+  resolution: ImplicitExportResolution
+}
+export type ImplicitWorkerEvent3D = { type: 'implicit-field'; field: ImplicitField }
+  | { type: 'implicit-export'; result: ReturnType<typeof prepareImplicitExport> }
+  | { type: 'implicit-mesh'; surface: Surface3D }
+  | { type: 'error'; reason?: 'triangle-budget' }

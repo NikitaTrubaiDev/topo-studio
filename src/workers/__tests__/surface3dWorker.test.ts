@@ -1,10 +1,38 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { exportObj3D, exportStl3D } from '../../solver3d/export3d'
-import type { SurfaceEvent3D, SurfaceRequest3D } from '../protocol3d'
+import { defaultImplicitSettings } from '../../solver3d/implicitSdf'
+import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, SurfaceRequest3D } from '../protocol3d'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.resetModules()
+})
+
+it('transfers the packed field and validated implicit download buffers', async () => {
+  const events: ImplicitWorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: ImplicitFieldRequest3D | ImplicitExportRequest3D }) => void) | undefined,
+    postMessage(event: ImplicitWorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+      expect(transfer.every(buffer => buffer.byteLength === 0)).toBe(true)
+    },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../surface3dWorker')
+  scope.onmessage!({ data: { type: 'implicit-field', input: {
+    grid: { nelx: 2, nely: 1, nelz: 1, widthMm: 12, heightMm: 3, depthMm: 4 },
+    elementType: 'hex8', density: Float64Array.of(1, 0.2), passive: { void: Uint8Array.of(0, 1) }, threshold: 0.5,
+  } } })
+  const [packed] = events
+  if (packed?.type !== 'implicit-field') throw new Error('Expected packed field')
+  expect(packed.field.rgba).toHaveLength(8)
+  expect(packed.field.voidSdf).toHaveLength(2)
+  scope.onmessage!({ data: { type: 'implicit-export', field: packed.field, settings: defaultImplicitSettings, resolution: 64 } })
+  const [, exported] = events
+  if (exported?.type !== 'implicit-export') throw new Error('Expected implicit export')
+  expect(exported.result.valid).toEqual({ stl: true, obj: true })
+  expect(new DataView(exported.result.stl!).getUint32(80, true)).toBe(exported.result.triangles)
+  expect(new TextDecoder().decode(exported.result.obj)).toContain('# TopoStudio 3D | millimetres')
 })
 
 it('transfers a tagged surface with cached STL and OBJ validation, and tags failures', async () => {

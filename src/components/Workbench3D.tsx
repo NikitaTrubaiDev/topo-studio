@@ -8,21 +8,26 @@ import {
   type Boundary3D, type BoundaryHistory3D, type EditTool3D, type ForceVector3D, type SupportKind3D,
 } from '../solver3d/design3d'
 import { exportObj3D, exportStl3D } from '../solver3d/export3d'
+import { implicitExportResolutions, type ImplicitExportResolution } from '../solver3d/implicitExport'
+import { defaultImplicitSettings, estimateImplicitFill, type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
 import { defaultAdaptiveOptions3D, type AdaptiveMesh3D } from '../solver3d/adaptiveMesh3d'
 import { adaptivePresetGrid3D, adaptiveResolutions3D, defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D, type Preset3D } from '../solver3d/presets3d'
 import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodePosition, type ElementType3D, type Grid3D, type SimpProblem3D, type ProblemIssue3D, type SimpParams3D, type Symmetry3D } from '../solver3d/types3d'
-import type { Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
+import type { ImplicitExportRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
 import { download } from './ExportDialog'
 import { Tooltip, type TooltipMessage } from './Tooltip'
 import { Viewport3D, type ViewMode3D } from './Viewport3D'
+import type { ImplicitColorMode } from './implicitShader'
+import { requestImplicit3D, useImplicitField3D } from './implicitWorker3D'
 
 const elementLabels = { hex8: 'hex8Elements3d', tet4: 'tet4Elements3d', adaptiveTet4: 'adaptiveTet4Elements3d' } as const
 
 type RunState = 'refining' | 'ready' | 'running' | 'pausing' | 'paused' | 'stepping' | 'complete' | 'error'
 type SurfaceSettings = { threshold: number; smoothing: number }
+type ExportSource3D = 'cad' | 'implicit'
 type Dimension = 'widthMm' | 'heightMm' | 'depthMm'
 const dimensions = [['widthMm', 'width'], ['heightMm', 'height'], ['depthMm', 'depth3d']] as const
 const symmetry = { none: 'none', y: 'mirrorY', z: 'mirrorZ3d', yz: 'mirrorYZ3d' } as const
@@ -68,8 +73,64 @@ function ForceInput3D({ label, value, setValue, magnitude = false }: {
   </Tooltip>
 }
 
-function ExportDialog3D({ result, pending, elementType, settings, change, close }: {
+function ImplicitControls3D({ settings, change, color, changeColor, span, fill }: {
+  settings: ImplicitSettings
+  change: (settings: ImplicitSettings) => void
+  color: ImplicitColorMode
+  changeColor: (color: ImplicitColorMode) => void
+  span: number
+  fill?: number
+}) {
+  const { t, fixed } = useTranslation()
+  const selects = [
+    ['lattice', 'implicitType3d', 'hint3dImplicitType', [['gyroid', 'gyroid3d'], ['schwarzP', 'schwarzP3d'], ['diamond', 'diamond3d'], ['lidinoid', 'lidinoid3d']]],
+    ['composition', 'implicitComposition3d', 'hint3dImplicitComposition', [['gradedLattice', 'gradedLattice3d'], ['hybridCore', 'hybridCore3d']]],
+    ['driver', 'implicitDriver3d', 'hint3dImplicitDriver', [['density', 'implicitDensity3d'], ['stress', 'implicitStress3d'], ['uniform', 'uniform3d']]],
+  ] as const
+  const limits = [
+    ['cellSizeMm', 'implicitCell3d', 'hint3dImplicitCell', Math.min(settings.cellSizeMm, span / 12), Math.max(settings.cellSizeMm, span / 2)],
+    ['minWallMm', 'implicitMinWall3d', 'hint3dImplicitMinWall', Math.min(settings.minWallMm, span / 320), settings.maxWallMm],
+    ['maxWallMm', 'implicitMaxWall3d', 'hint3dImplicitMaxWall', settings.minWallMm, Math.max(settings.maxWallMm, settings.cellSizeMm / 3)],
+    ['shellThicknessMm', 'implicitShell3d', 'hint3dImplicitShell', 0, Math.max(settings.shellThicknessMm, settings.cellSizeMm / 3)],
+    ['blendMm', 'implicitBlend3d', 'hint3dImplicitBlend', 0, Math.max(settings.blendMm, settings.cellSizeMm / 5)],
+  ] as const
+  return <section className="implicit-controls-3d" aria-labelledby="implicit-title-3d">
+    <h3 id="implicit-title-3d">{t('implicitControls3d')}</h3>
+    {selects.map(([key, label, hint, options]) => <LabeledControl key={key} id={`implicit-${key}-3d`} name={t(label)} tip={hint}>
+      <select id={`implicit-${key}-3d`} value={settings[key]} onChange={event => change({ ...settings, [key]: event.target.value })}>
+        {options.map(([value, message]) => <option key={value} value={value}>{t(message)}</option>)}
+      </select>
+    </LabeledControl>)}
+    {limits.map(([key, label, hint, min, max]) => <div key={key} className="field-3d">
+      <div className="parameter-label">
+        <Tooltip message={hint} info={t(label)}><label htmlFor={`implicit-${key}-3d`}>{t(label)}</label></Tooltip>
+        <output>{fixed(settings[key], 2)} {t('mm')}</output>
+      </div>
+      <input id={`implicit-${key}-3d`} type="range" min={min} max={max} step="any" value={settings[key]}
+        aria-valuetext={`${fixed(settings[key], 2)} ${t('mm')}`}
+        onChange={event => change({ ...settings, [key]: event.target.valueAsNumber })} />
+    </div>)}
+    <div className="field-3d">
+      <Tooltip message="hint3dImplicitColor" info={t('implicitColor3d')}><span id="implicit-color-3d">{t('implicitColor3d')}</span></Tooltip>
+      <div className="segmented" role="group" aria-labelledby="implicit-color-3d">
+        {([['titanium', 'titanium3d'], ['stress', 'stressMap3d']] as const).map(([value, label]) =>
+          <button key={value} type="button" aria-pressed={color === value} onClick={() => changeColor(value)}>{t(label)}</button>)}
+      </div>
+    </div>
+    <div className="parameter-label implicit-fill-3d">
+      <Tooltip message="hint3dImplicitFill" info={t('implicitFill3d')}><span>{t('implicitFill3d')}</span></Tooltip>
+      <output aria-live="polite">{fill === undefined ? fixed(undefined, 1) : `${fixed(fill * 100, 1)} %`}</output>
+    </div>
+  </section>
+}
+
+function ExportDialog3D({ result, implicitResult, source, setSource, resolution, setResolution, pending, elementType, settings, change, close }: {
   result: SurfaceEvent3D | undefined
+  implicitResult: ImplicitWorkerEvent3D | undefined
+  source: ExportSource3D
+  setSource: (source: ExportSource3D) => void
+  resolution: ImplicitExportResolution
+  setResolution: (resolution: ImplicitExportResolution) => void
   pending: boolean
   elementType: ElementType3D
   settings: SurfaceSettings
@@ -79,16 +140,27 @@ function ExportDialog3D({ result, pending, elementType, settings, change, close 
   const { t, number, fixed } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
   const [exportError, setExportError] = useState(false)
-  const surface = result?.type === 'surface' ? result.surface : undefined
-  const valid = result?.type === 'surface' ? result.valid : undefined
+  const implicit = source === 'implicit'
+  const surface = !implicit && result?.type === 'surface' ? result.surface : undefined
+  const assets = implicit && implicitResult?.type === 'implicit-export' ? implicitResult.result : undefined
+  const valid = assets?.valid ?? (!implicit && result?.type === 'surface' ? result.valid : undefined)
+  const issue = implicit ? implicitResult?.type === 'error' && implicitResult : result?.type === 'error' && result
   useLayoutEffect(() => { dialog.current?.showModal() }, [])
-  const triangles = (surface?.triangles.length ?? 0) / 3
+  const triangles = assets?.triangles ?? (surface?.triangles.length ?? 0) / 3
+  const vertices = assets?.vertices ?? (surface?.vertices.length ?? 0) / 3
   function save(format: 'stl' | 'obj') {
-    if (!surface || !valid?.[format]) return
+    if (!valid?.[format]) return
+    const mime = format === 'stl' ? 'model/stl' : 'model/obj'
     try {
+      const file = assets?.[format]
+      if (file) {
+        download(file, format, mime, 'topostudio-implicit')
+        return
+      }
+      if (!surface) return
       const data = format === 'stl' ? exportStl3D(surface, true)
         : elementType === 'adaptiveTet4' ? exportObj3D(surface, true, 50) : exportObj3D(surface, true)
-      download(data, format, format === 'stl' ? 'model/stl' : 'model/obj', 'topostudio-3d')
+      download(data, format, mime, 'topostudio-3d')
     } catch {
       setExportError(true)
     }
@@ -102,6 +174,23 @@ function ExportDialog3D({ result, pending, elementType, settings, change, close 
       <h2 id="export-title-3d">{t('exportTitle3d')} · {t(elementLabels[elementType])}</h2>
       <Tooltip message="hint3dClose"><button className="tool-button" autoFocus>{t('close')}</button></Tooltip>
     </form>
+    <LabeledControl id="export-source-3d" name={t('exportSource3d')} tip="hint3dExportSource">
+      <select id="export-source-3d" value={source} onChange={event => {
+        setExportError(false)
+        setSource(event.target.value as ExportSource3D)
+      }}>
+        <option value="cad">{t('smoothCad3d')}</option>
+        <option value="implicit">{t('implicitExport3d')}</option>
+      </select>
+    </LabeledControl>
+    {implicit ? <LabeledControl id="implicit-export-resolution-3d" name={t('implicitExportResolution3d')} tip="hint3dImplicitResolution">
+      <select id="implicit-export-resolution-3d" value={resolution} onChange={event => {
+        setExportError(false)
+        setResolution(Number(event.target.value) as ImplicitExportResolution)
+      }}>
+        {implicitExportResolutions.map(value => <option key={value} value={value}>{number(value)}</option>)}
+      </select>
+    </LabeledControl> : <>
     <div className="parameter-label">
       <Tooltip message="hint3dThreshold" info={t('threshold')}><label htmlFor="threshold-3d">{t('threshold')}</label></Tooltip>
       <output>{fixed(settings.threshold, 2)}</output>
@@ -114,11 +203,13 @@ function ExportDialog3D({ result, pending, elementType, settings, change, close 
     </div>
     <input id="taubin-3d" type="range" min={0} max={maxSmoothingPasses3D} value={settings.smoothing}
       onChange={event => adjust({ ...settings, smoothing: event.target.valueAsNumber })} />
-    <p className="contour-summary" aria-live="polite">{pending ? t('computingSurface3d') : surface && t('meshSummary3d')
-      .replace('{vertices}', number((surface?.vertices.length ?? 0) / 3)).replace('{triangles}', number(triangles))}</p>
-    {surface && !triangles && <p className="hint">{t('noMaterial')} {t('helpThreshold')}</p>}
-    {(exportError || result?.type === 'error' || (triangles > 0 && (!valid?.obj || !valid?.stl))) &&
-      <p className="error" role="alert">{t(result?.type === 'error' && result.reason === 'triangle-budget' ? 'cadBudget3dError' : 'meshError3d')}</p>}
+    </>}
+    <p className="contour-summary" aria-live="polite">{pending ? t(implicit ? 'computingImplicitExport3d' : 'computingSurface3d') :
+      (surface || assets) && t('meshSummary3d').replace('{vertices}', number(vertices)).replace('{triangles}', number(triangles))}</p>
+    {(surface || assets) && !triangles && <p className="hint">{t('noMaterial')} {!implicit && t('helpThreshold')}</p>}
+    {(exportError || issue || (triangles > 0 && (!valid?.obj || !valid?.stl))) &&
+      <p className="error" role="alert">{t(issue && issue.reason === 'triangle-budget' ?
+        implicit ? 'implicitBudget3dError' : 'cadBudget3dError' : implicit ? 'implicitMeshError3d' : 'meshError3d')}</p>}
     <div className="action-row export-actions">
       <Tooltip message="hint3dStl"><button type="button" className="tool-button" disabled={!valid?.stl} onClick={() => save('stl')}>{t('download').replace('{format}', '.STL')}</button></Tooltip>
       <Tooltip message="hint3dObj"><button type="button" className="tool-button" disabled={!valid?.obj} onClick={() => save('obj')}>{t('download').replace('{format}', '.OBJ')}</button></Tooltip>
@@ -152,6 +243,11 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
   const [error, setError] = useState<{ issue: ProblemIssue3D | 'workerError'; relativeResidual?: number; recoverable?: boolean }>()
   const [mode, setMode] = useState<ViewMode3D>('auto')
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportSource, setExportSource] = useState<ExportSource3D>('cad')
+  const [implicitSettings, setImplicitSettings] = useState(defaultImplicitSettings)
+  const [implicitColor, setImplicitColor] = useState<ImplicitColorMode>('titanium')
+  const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
+  const [implicitResult, setImplicitResult] = useState<{ request: ImplicitExportRequest3D; event: ImplicitWorkerEvent3D }>()
   const [settings, setSettings] = useState<SurfaceSettings>({ threshold: 0.5, smoothing: 4 })
   const worker = useRef<Worker | null>(null)
   const previewRequest = useRef(0)
@@ -178,8 +274,25 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
   const meshStats = mesh?.stats
   const viewportProblem = useMemo(() => mesh ? { ...problem, mesh } : problem, [problem, mesh])
   const view = mode === 'auto' ? frame && (state === 'paused' || state === 'complete') ? 'cad' : 'voxels' : mode
-  const buildSurface = active && (view === 'cad' || view === 'stress' || exportOpen)
+  const exportImplicit = exportOpen && exportSource === 'implicit'
+  const needsImplicit = active && (view === 'implicit' || exportImplicit)
+  const buildSurface = active && (view === 'cad' || view === 'stress' || (exportOpen && !exportImplicit))
   const passive = preview?.passive
+  const implicitPassive = passive ?? problem.passive
+  const implicitInput = useMemo<ImplicitFieldInput | undefined>(() =>
+    needsImplicit && density && (!isAdaptive || mesh) ? {
+      density, grid, elementType, mesh, passive: implicitPassive, threshold: settings.threshold,
+      stress: frame?.vonMises, stressReference: frame?.p95VonMises || frame?.maxVonMises,
+    } : undefined, [needsImplicit, density, grid, elementType, isAdaptive, mesh, implicitPassive, settings.threshold, frame])
+  const implicit = useImplicitField3D(implicitInput)
+  const implicitFill = useMemo(() => view === 'implicit' && implicit.field ? estimateImplicitFill(implicit.field, implicitSettings) : undefined,
+    [view, implicit.field, implicitSettings])
+  const implicitExportRequest = useMemo<ImplicitExportRequest3D | undefined>(() =>
+    active && exportImplicit && implicit.current && implicit.field ? {
+      type: 'implicit-export', field: implicit.field, settings: implicitSettings, resolution: implicitResolution,
+    } : undefined, [active, exportImplicit, implicit.current, implicit.field, implicitSettings, implicitResolution])
+  const implicitExported = implicit.failed ? { type: 'error' } as const
+    : implicitResult?.request === implicitExportRequest ? implicitResult?.event : undefined
   const surfaceInput = useMemo<SurfaceInput3D | undefined>(() => density &&
     { density, grid, ...settings, passive, elementType, mesh, cad: true }, [density, grid, settings, passive, elementType, mesh])
   const exported = surfaceResult && surfaceResult.input === surfaceInput ? surfaceResult.result : undefined
@@ -191,6 +304,14 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
   const display = exported || matchingSurface ? surfaceResult : undefined
   const renderData = display?.result.type === 'surface' ? display.result.render : undefined
   const surface = display?.result.type === 'surface' ? display.result.surface : undefined
+
+  useEffect(() => {
+    if (!implicitExportRequest) {
+      setImplicitResult(undefined)
+      return
+    }
+    return requestImplicit3D(implicitExportRequest, event => setImplicitResult({ request: implicitExportRequest, event }))
+  }, [implicitExportRequest])
 
   useEffect(() => {
     const requestId = ++previewRequest.current
@@ -365,6 +486,8 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
     <main className="workspace workspace-3d">
       <aside className="controls panel" aria-label={t('setup')}>
         <h2>{t('setup')}</h2>
+        {view === 'implicit' && <ImplicitControls3D settings={implicitSettings} change={setImplicitSettings}
+          color={implicitColor} changeColor={setImplicitColor} span={Math.max(grid.widthMm, grid.heightMm, grid.depthMm)} fill={implicitFill} />}
         <section>
           <LabeledControl id="solver-engine-3d" name={t('solverEngine3d')} tip="hint3dSolverEngine">
             <button type="button" id="solver-engine-3d" className="solver-engine-badge"
@@ -589,6 +712,7 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
             <span className={`status status-${state}`} role="status"><i />{pendingPreview ? t('computingPreview3d') : t(state)}</span>
             <Tooltip message="hint3dExport"><button type="button" className="tool-button export-trigger" onClick={() => {
               if (state === 'running') send('pause')
+              setExportSource(view === 'implicit' ? 'implicit' : 'cad')
               setExportOpen(true)
             }}>{t('export')}</button></Tooltip>
           </div>
@@ -599,6 +723,7 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
           <p className="error" role="alert">{t('cadBudget3dError')}</p>}
         <Viewport3D active={active} problem={viewportProblem} density={density} mode={mode} setMode={setMode}
           view={mode === 'auto' && !surface?.triangles.length ? 'voxels' : view} surface={surface} frame={view === 'stress' ? display?.frame : frame} renderData={renderData}
+          implicit={view === 'implicit' ? { field: implicit.field, settings: implicitSettings, color: implicitColor, failed: implicit.failed } : undefined}
           editor={{ tool, setTool, force, caseId: activeCase.id,
             place: node => {
               if (tool === 'support') changeBoundary(setSupport3D(design, node, supportKind))
@@ -608,8 +733,9 @@ export default function Workbench3D({ active, header }: { active: boolean; heade
               : setForce3D(design, activeCase.id, node)),
           }}
           threshold={settings.threshold} setThreshold={threshold => setSettings(current => ({ ...current, threshold }))} />
-        {exportOpen && <ExportDialog3D result={exported}
-          pending={pendingPreview || (!!density && !exported)} elementType={elementType}
+        {exportOpen && <ExportDialog3D result={exported} implicitResult={implicitExported}
+          source={exportSource} setSource={setExportSource} resolution={implicitResolution} setResolution={setImplicitResolution}
+          pending={pendingPreview || (exportImplicit ? !!implicitInput && !implicitExported : !!density && !exported)} elementType={elementType}
           settings={settings} change={setSettings} close={() => setExportOpen(false)} />}
         <section className="panel telemetry" aria-label={t('telemetry')}>
           <dl>{metrics.map(([label, tip, value, unit]) => (

@@ -3,18 +3,21 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { Preview3D, SurfaceEvent3D, SurfaceRequest3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
+import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceRequest3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import * as exports3D from '../../solver3d/export3d'
 import * as downloads from '../ExportDialog'
 import { nodePosition } from '../../solver3d/types3d'
 import Workbench3D from '../Workbench3D'
+import type { ViewMode3D } from '../Viewport3D'
 
-vi.mock('../Viewport3D', () => ({ Viewport3D: () => null }))
+vi.mock('../Viewport3D', () => ({ Viewport3D: ({ setMode }: { setMode: (mode: ViewMode3D) => void }) =>
+  <button type="button" onClick={() => setMode('implicit')}>Implicit SDF (TPMS)</button>,
+}))
 
 class ManualWorker {
   static instances: ManualWorker[] = []
-  onmessage?: (event: { data: WorkerEvent3D | SurfaceEvent3D }) => void
-  postMessage = vi.fn<(command: WorkerCommand3D | SurfaceRequest3D) => void>()
+  onmessage?: (event: { data: WorkerEvent3D | SurfaceEvent3D | ImplicitWorkerEvent3D }) => void
+  postMessage = vi.fn<(command: WorkerCommand3D | SurfaceRequest3D | ImplicitExportRequest3D | ImplicitFieldRequest3D) => void>()
   terminate = vi.fn()
   constructor() { ManualWorker.instances.push(this) }
 }
@@ -165,6 +168,37 @@ it('cancels superseded surface jobs and downloads both formats using the cached 
   expect(serializeObj).toHaveBeenCalledExactlyOnceWith(surface, true)
   expect(download).toHaveBeenCalledTimes(2)
   expect(latest.postMessage).toHaveBeenCalledTimes(1)
+})
+
+it('defaults to implicit export from the TPMS view and cancels superseded voxel resolutions', () => {
+  const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
+  preview(ManualWorker.instances[0])
+  act(() => button('Implicit SDF (TPMS)').click())
+  expect(mount.textContent).toContain('Implicit Lattice Controls')
+  select('#implicit-lattice-3d', 'diamond')
+  const packer = ManualWorker.instances.at(-1)!
+  expect(packer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-field' }))
+  const field = { size: [120, 60, 40], dimensions: [1, 1, 1], rgba: Float32Array.of(0.6, 0.5, 100, -100),
+    hasSolid: false, stressReference: 10 } as const
+  act(() => packer.onmessage?.({ data: { type: 'implicit-field', field: { ...field, size: [...field.size], dimensions: [...field.dimensions] } } }))
+  act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
+  expect(mount.querySelector<HTMLSelectElement>('#export-source-3d')?.value).toBe('implicit')
+  const first = ManualWorker.instances.at(-1)!
+  expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
+    settings: expect.objectContaining({ lattice: 'diamond' }) }))
+  select('#implicit-export-resolution-3d', '128')
+  const latest = ManualWorker.instances.at(-1)!
+  expect(first.terminate).toHaveBeenCalled()
+  expect(latest.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 128 }))
+  const stl = new ArrayBuffer(84), obj = new TextEncoder().encode('# OBJ').buffer
+  const data = { type: 'implicit-export', result: { triangles: 4, vertices: 4, valid: { stl: true, obj: true }, stl, obj } } as const
+  act(() => first.onmessage?.({ data }))
+  expect(button('.STL').disabled).toBe(true)
+  act(() => latest.onmessage?.({ data }))
+  act(() => { button('.STL').click(); button('.OBJ').click() })
+  expect(download.mock.calls).toEqual([
+    [stl, 'stl', 'model/stl', 'topostudio-implicit'], [obj, 'obj', 'model/obj', 'topostudio-implicit'],
+  ])
 })
 
 it('keeps edited adaptive loads at the same normalized position when height changes from 60 to 80 mm', () => {

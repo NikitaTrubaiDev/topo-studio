@@ -3,11 +3,33 @@
 import { creaseGeometry3D } from '../solver3d/surface3d'
 import { CadTriangleBudgetError, prepareCadSurface3D, prepareSurface3D } from '../solver3d/marchingCubes'
 import { elementSurface3D } from '../solver3d/mesh3d'
-import type { FemGeometry3D, FemRequest3D, SurfaceEvent3D, SurfaceRequest3D } from './protocol3d'
+import { buildImplicitField } from '../solver3d/implicitSdf'
+import { extractImplicitSurface, prepareImplicitExport } from '../solver3d/implicitExport'
+import type {
+  FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, SurfaceRequest3D,
+} from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
 
-scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D>) => {
+scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | ImplicitFieldRequest3D | ImplicitExportRequest3D>) => {
+  if ('type' in data && data.type !== 'fem') {
+    const send = (event: ImplicitWorkerEvent3D, transfer: Transferable[] = []) => scope.postMessage(event, transfer)
+    try {
+      if (data.type === 'implicit-field') {
+        const field = buildImplicitField(data.input)
+        send({ type: data.type, field }, [field.rgba.buffer, ...(field.voidSdf ? [field.voidSdf.buffer] : [])])
+      } else if (data.type === 'implicit-mesh') {
+        const surface = extractImplicitSurface(data.field, data.settings, data.resolution)
+        send({ type: data.type, surface }, [surface.vertices.buffer, surface.triangles.buffer])
+      } else {
+        const result = prepareImplicitExport(data.field, data.settings, data.resolution)
+        send({ type: data.type, result }, [result.stl, result.obj].filter(buffer => buffer !== undefined))
+      }
+    } catch (error) {
+      send({ type: 'error', ...(error instanceof CadTriangleBudgetError && { reason: 'triangle-budget' }) })
+    }
+    return
+  }
   if ('type' in data) {
     const { grid, density, threshold, elementType, wireframe, mesh, ghostThreshold } = data
     const fem = elementSurface3D(grid, elementType, density, threshold, wireframe, mesh)
