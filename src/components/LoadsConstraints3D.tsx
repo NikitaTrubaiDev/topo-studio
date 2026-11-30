@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react'
+import { cloneElement, useId, useState, type ReactElement, type ReactNode } from 'react'
 import { useTranslation } from '../i18n'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { addCase3D, caseColor3D, caseNumber, deleteCase3D, deleteForce3D, directions3D, forceMagnitude3D,
@@ -65,8 +65,11 @@ export const requiredSelection3D = (mode: 'load' | 'support', draft: BoundaryDra
   }
 }
 
-function Field({ label, tip, children }: { label: string; tip: TooltipMessage; children: ReactNode }) {
-  return <Tooltip message={tip}><label className="boundary-field-3d">{label}{children}</label></Tooltip>
+function Field({ label, tip, children }: { label: string; tip: TooltipMessage; children: ReactElement<{ id?: string }> }) {
+  const id = useId()
+  return <Tooltip message={tip}><div className="boundary-field-3d">
+    <label htmlFor={id}>{label}</label>{cloneElement(children, { id })}
+  </div></Tooltip>
 }
 
 function ForceInput({ label, value, apply, magnitude = false, tip }: {

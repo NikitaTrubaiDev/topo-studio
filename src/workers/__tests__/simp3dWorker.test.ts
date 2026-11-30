@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultParams3D, makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
+import { nodeIndex3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
 afterEach(() => {
@@ -37,6 +38,44 @@ it('posts preview while WASM is pending and ignores readiness from a superseded 
   await pending
   expect(events.filter(event => event.type === 'engine')).toEqual([{ type: 'engine', engine: 'js' }])
   expect(events.filter(event => event.type === 'preview')).toHaveLength(1)
+})
+
+it('routes a structured oblique preview to JS immediately and restores SIMD after removal', async () => {
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  const wasm = await import('../../solver3d/wasmBackend')
+  const backend = await wasm.loadWasmBackend3D()
+  expect(backend).toBeDefined()
+  const loadBackend = vi.spyOn(wasm, 'loadWasmBackend3D').mockResolvedValue(backend)
+  await import('../simp3dWorker')
+  const grid = presetGrid3D([6, 4, 4])
+  const cartesian = makePreset3D('cantilever3d', grid)
+  const node = nodeIndex3D(grid, 6, 2, 2)
+  const oblique = { ...cartesian, supports: [...cartesian.supports,
+    { node, fixX: false, fixY: false, fixZ: false, directions: [[0.6, 0.8, 0] as const] }] }
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', problem: oblique, requestId: 20, engine: 'wasm' })
+  expect(events.at(-1)).toEqual({ type: 'engine', engine: 'js' })
+  expect(loadBackend).not.toHaveBeenCalled()
+  send({ type: 'step' })
+  const frame = events.find(event => event.type === 'frame')
+  expect(frame?.snapshot.compliance).toBeGreaterThan(0)
+  const displacement = frame!.snapshot.displacements[0]
+  expect(0.6 * displacement[3 * node] + 0.8 * displacement[3 * node + 1]).toBeCloseTo(0, 13)
+
+  send({ type: 'preview', problem: cartesian, requestId: 21, engine: 'wasm' })
+  await Promise.resolve()
+  expect(events.at(-1)).toEqual({ type: 'engine', engine: 'wasm' })
+  expect(loadBackend).toHaveBeenCalledTimes(1)
+  send({ type: 'step' })
+  expect(events.filter(event => event.type === 'frame')).toHaveLength(2)
+  send({ type: 'reset' })
 })
 
 it.each(['hex8', 'tet4'] as const)('switches engines after a finished %s run without restarting it', async elementType => {

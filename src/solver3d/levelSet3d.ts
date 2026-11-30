@@ -340,18 +340,18 @@ export class LevelSet3D {
     let mean = 0, count = 0
     for (let e = 0; e < phi.length; e++) {
       if (fixed[e]) continue
-      const energy = Math.max(0, -this.analysis.gradient[e] / (E0 - Emin))
-      // Normalize the stiffness-weighted strain energy. This damps the
-      // artificial strain of ersatz voids while allowing material to regrow.
-      const value = Math.sqrt(energy * (Emin / E0 + (1 - Emin / E0) * density[e]))
+      const benefit = -this.analysis.gradient[e] / (E0 - Emin)
+      // Dampen the artificial strain of ersatz voids while allowing regrowth.
+      // A positive compliance derivative from self-weight favors removal.
+      const value = Math.sign(benefit) * Math.sqrt(Math.abs(benefit) * (Emin / E0 + (1 - Emin / E0) * density[e]))
       sensitivity[representatives[e]] += value
-      mean += value
+      mean += Math.abs(value)
       count++
     }
     mean /= Math.max(1, count)
     for (let e = 0; e < phi.length; e++) if (representatives[e] === e && !fixed[e]) {
       const value = sensitivity[e] / orbitSizes[e]
-      sensitivity[e] = value / Math.max(Number.MIN_VALUE, value + mean)
+      sensitivity[e] = value / Math.max(Number.MIN_VALUE, Math.abs(value) + mean)
     }
     for (let e = 0; e < phi.length; e++) sensitivity[e] = sensitivity[representatives[e]]
     return this.diffusion.evolve(phi, sensitivity, fixed)
@@ -419,11 +419,14 @@ export class LevelSet3D {
         const connectivity = this.connectivity.project(this.candidate, this.fixed, this.paths, this.setup.representatives, this.excluded)
         if (connectivity === 'reject') return
         if (connectivity === 'pruned') continue
-        // Evaluating the old displacement in the new stiffness gives a
-        // Cauchy–Schwarz lower bound on the new compliance.
-        let trialEnergy = previousCompliance
-        for (let e = 0; e < density.length; e++) trialEnergy -= (this.candidateDensity[e] - density[e]) * previousGradient[e]
-        if (trialEnergy < (1 - 1e-6) * previousCompliance * (previousCompliance / limit)) return
+        let changeInWork = 0
+        for (let e = 0; e < density.length; e++) changeInWork += (this.candidateDensity[e] - density[e]) * previousGradient[e]
+        // For linear K and f, evaluating 2 fᵀu − uᵀKu at the old displacement
+        // bounds the new compliance from below. Fixed loads also allow a
+        // tighter Cauchy–Schwarz bound using the new stiffness alone.
+        if (this.setup.gravity) {
+          if (previousCompliance + changeInWork > (1 + 1e-6) * limit) return
+        } else if (previousCompliance - changeInWork < (1 - 1e-6) * previousCompliance * (previousCompliance / limit)) return
         try {
           analyzed = true
           const next = this.solve(this.candidateDensity)

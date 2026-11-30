@@ -131,9 +131,21 @@ export function brickMasks3D({ grid, params, passive }: Pick<SimpProblem3D, 'gri
 export function nodeTouchesMaterial3D(grid: Grid3D, node: number, voidMask: Uint8Array) {
   const nx = grid.nelx + 1, ny = grid.nely + 1
   const x = node % nx, y = Math.floor(node / nx) % ny, z = Math.floor(node / (nx * ny))
-  for (let k = Math.max(0, z - 1); k < Math.min(z + 1, grid.nelz); k++) {
-    for (let j = Math.max(0, y - 1); j < Math.min(y + 1, grid.nely); j++) {
-      for (let i = Math.max(0, x - 1); i < Math.min(x + 1, grid.nelx); i++) {
+  return touchesMaterialAt3D(grid, x, y, z, voidMask)
+}
+
+export function pointTouchesMaterial3D(grid: Grid3D, point: Vector3D, voidMask: Uint8Array) {
+  const [hx, hy, hz] = cellSize(grid)
+  return touchesMaterialAt3D(grid, point[0] / hx, point[1] / hy, point[2] / hz, voidMask)
+}
+
+function touchesMaterialAt3D(grid: Grid3D, x: number, y: number, z: number, voidMask: Uint8Array) {
+  const tolerance = 1e-10
+  const below = (value: number) => Math.max(0, Math.ceil(value - tolerance) - 1)
+  const above = (value: number, count: number) => Math.min(count, Math.floor(value + tolerance) + 1)
+  for (let k = below(z), endZ = above(z, grid.nelz); k < endZ; k++) {
+    for (let j = below(y), endY = above(y, grid.nely); j < endY; j++) {
+      for (let i = below(x), endX = above(x, grid.nelx); i < endX; i++) {
         if (!voidMask[elementIndex(grid, i, j, k)]) return true
       }
     }

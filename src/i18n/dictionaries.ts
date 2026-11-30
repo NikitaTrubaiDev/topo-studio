@@ -1,4 +1,6 @@
 const messages = {
+  hint3dBoundaryPlaceLoad: ["Choose a load type, then click the highlighted target or apply it by coordinates. Add gravity directly to the load case.", "Wählen Sie einen Lasttyp und klicken Sie auf das markierte Ziel oder verwenden Sie Koordinaten. Schwerkraft wird direkt zum Lastfall hinzugefügt.", "Выберите тип нагрузки и щёлкните по подсвеченной области или задайте координаты. Ускорение добавляется непосредственно в случай нагружения."],
+  hint3dBoundaryPlaceSupport: ["Choose a support type, then click the highlighted target or apply it by coordinates.", "Wählen Sie einen Lagertyp und klicken Sie auf das markierte Ziel oder verwenden Sie Koordinaten.", "Выберите тип опоры и щёлкните по подсвеченной области или задайте координаты."],
   boundaryStudio3d: ["Loads & Constraints", "Lasten und Lagerungen", "Нагрузки и ограничения"],
   boundaryOrbit3d: ["Orbit", "Drehen", "Вращение"],
   boundaryAddLoad3d: ["+ Load", "+ Last", "+ Нагрузка"],

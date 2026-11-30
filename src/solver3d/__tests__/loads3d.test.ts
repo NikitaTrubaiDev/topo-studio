@@ -9,17 +9,19 @@ import { fromMillimeters, lengthUnits } from '../../solver/lengthUnits'
 import { materials } from '../../solver/presets'
 import { generateAdaptiveMesh3D } from '../adaptiveMesh3d'
 import { boundaryHistory3D, brickMasks3D, changeBoundary3D } from '../design3d'
+import { h8Stiffness } from '../elementH8'
 import { exportObj3D } from '../export3d'
 import { parseObj3D, parseStep3D, parseStl3D } from '../import3d'
 import { LevelSet3D } from '../levelSet3d'
 import { boundaryDomain3D, compileBoundaryRegions3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D,
   gravityIntegration3D, type RegionNode3D } from '../loads3d'
+import { Pcg3D } from '../pcg3d'
 import { boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D } from '../presets3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../surfacePicking3d'
 import { elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoreTarget3D, type Force3D,
   type Grid3D, type SimpProblem3D, type Vector3D } from '../types3d'
-import { add3D, cross3D, dot3D, norm3D, sub3D, unit3D, xyz3D } from '../vectors3d'
+import { add3D, cross3D, dot3D, norm3D, scale3D, sub3D, unit3D, xyz3D } from '../vectors3d'
 import { prepareMesh3D, voxelize3D } from '../voxelize3d'
 
 const grid: Grid3D = { nelx: 6, nely: 4, nelz: 4, widthMm: 60, heightMm: 40, depthMm: 40 }
@@ -56,6 +58,23 @@ describe('3D region load statics', () => {
     const force = compileSurfaceLoad3D({ id: 'torque', kind: 'torque', target: circular, axis: 'bore', momentNm: 25 }, ringNodes)
     expect(norm3D(resultant(force))).toBeLessThan(1e-9)
     expect(norm3D(sub3D(momentAt(force, ringNodes, circular.center), [25_000, 0, 0])) / 25_000).toBeLessThan(1e-6)
+  })
+
+  it('preserves a small bore moment and rejects a collapsed or incompatible couple', () => {
+    const target = { ...circular, radiusMm: 1e-6 }
+    const nodes = ringNodes.map(({ node, position, weight }) => ({
+      node, position: add3D(target.center, scale3D(sub3D(position, circular.center), target.radiusMm / circular.radiusMm)),
+      weight,
+    }))
+    const load = { id: 'torque', kind: 'torque', target, axis: 'bore', momentNm: -1 } as const
+    const forces = compileSurfaceLoad3D(load, nodes)
+    expect(resultant(forces)).toEqual(zero)
+    expect(norm3D(sub3D(momentAt(forces, nodes, target.center), [-1000, 0, 0]))).toBeLessThan(1e-6)
+    expect(() => compileSurfaceLoad3D(load, nodes.slice(0, 1))).toThrow('direction3dError')
+    const collinear = nodes.map(({ node, weight }) => ({ node, weight, position: [node, 20, 15] as Vector3D }))
+    expect(() => compileSurfaceLoad3D(load, collinear)).toThrow('direction3dError')
+    const transverse = compileSurfaceLoad3D({ ...load, axis: 'y' }, collinear)
+    expect(norm3D(sub3D(momentAt(transverse, collinear, target.center), [0, -1000, 0]))).toBeLessThan(1e-6)
   })
 
   it('creates a pure signed torque both normal and parallel to a rectangular face', () => {
@@ -133,7 +152,13 @@ describe('3D region load statics', () => {
     const frame = new Simp3D(problem).step()
     expect(frame.density.every(Number.isFinite)).toBe(true)
     expect(frame.volFrac).toBeCloseTo(problem.params.volFrac, 7)
-    expect(new LevelSet3D(problem).step().compliance).toBeGreaterThan(0)
+    const levelSet = new LevelSet3D(problem)
+    let levelSetFrame = levelSet.step()
+    const initialVolume = levelSetFrame.volFrac
+    for (let i = 0; i < 5; i++) levelSetFrame = levelSet.step()
+    expect(levelSetFrame.volFrac).toBeLessThan(initialVolume)
+    expect(levelSetFrame.compliance).toBeGreaterThan(0)
+    expect(levelSetFrame.density.every(Number.isFinite)).toBe(true)
   })
 })
 
@@ -167,6 +192,37 @@ describe('3D feature picking', () => {
     expect(picker.face(1)).toBe(face)
   })
 
+  it('transfers torque and bearing from a STEP flange bore to its voxelized walls', async () => {
+    const require = createRequire(import.meta.url)
+    const path = join(require.resolve('occt-import-js/package.json'), '..', 'test/testfiles/cax-if/io1-cm-214.stp')
+    const mesh = prepareMesh3D(await parseStep3D(Uint8Array.from(await readFile(path)).buffer))
+    const { grid, origin, passiveVoid } = voxelize3D(mesh, [24, 12, 8])
+    const picker = new SurfacePicking3D(translatedSurface3D(mesh, origin), grid)
+    const bore = picker.boreNear([15.5, 44, 44])!
+    expect(bore.axis).toEqual([1, 0, 0])
+    expect(bore.radiusMm).toBeCloseTo(18, 8)
+    expect(picker.boreAlongRay([-10, 44, 44], [1, 0, 0], 20, () => true)).toBe(bore)
+    expect(picker.faceNear([0, 44, 74])?.normal[0]).toBeCloseTo(-1, 8)
+
+    const nodes = boundaryDomain3D({ grid, params: defaultParams3D, passive: { void: passiveVoid } })(bore)
+    const torque = compileSurfaceLoad3D({ id: 'm', kind: 'torque', target: bore, axis: 'bore', momentNm: -7.5 }, nodes)
+    expect(resultant(torque)).toEqual(zero)
+    expect(norm3D(sub3D(momentAt(torque, nodes, bore.center), [-7500, 0, 0]))).toBeLessThan(1e-8)
+    const bearing = compileSurfaceLoad3D({ id: 'f', kind: 'bearing', target: bore, vector: [0, -30, 40] }, nodes)
+    expect(resultant(bearing)).toEqual([0, -30, 40])
+  })
+
+  it('distinguishes an open cylindrical STEP fillet from a bore', async () => {
+    const require = createRequire(import.meta.url)
+    const path = join(require.resolve('occt-import-js/package.json'), '..', 'test/testfiles/cax-if/s1_pe_214/tail_turbine_prt.stp')
+    const mesh = prepareMesh3D(await parseStep3D(Uint8Array.from(await readFile(path)).buffer))
+    const { grid, origin } = voxelize3D(mesh, [24, 12, 8])
+    const picker = new SurfacePicking3D(translatedSurface3D(mesh, origin), grid)
+    const bores = new Set(Array.from({ length: mesh.triangles.length / 3 }, (_, i) => picker.bore(i)).filter(bore => bore !== undefined))
+    expect([...bores].every(bore => bore.center.every((value, i) =>
+      value >= 0 && value <= [grid.widthMm, grid.heightMm, grid.depthMm][i]))).toBe(true)
+  })
+
   it('distinguishes all four preset bores and allows picking through their openings', () => {
     const grid = presetGrid3D([36, 18, 12]), problem = makePreset3D('boltBracket3d', grid)
     const picker = new SurfacePicking3D(stockSurface3D(grid, brickMasks3D(problem).voidMask), grid, true)
@@ -196,6 +252,10 @@ describe('3D feature picking', () => {
     expect(norm3D(sub3D(bore.center, [30, 20, 4]))).toBeLessThan(1e-5)
     expect(bore.radiusMm).toBeCloseTo(8, 4)
     expect(picker.boreAlongRay([30, 20, 100], [0, 0, -1], 100, () => true)).toBe(bore)
+    const wall = Array.from({ length: model.triangles.length / 3 }, (_, i) => i).find(i => picker.bore(i) === bore)!
+    expect(picker.face(wall)).toBeUndefined()
+    expect(picker.faceNear([30, 20, 8])).toBeUndefined()
+    expect(picker.faceNear([16, 20, 8])?.normal).toEqual([0, 0, 1])
     const problem = { ...coordinateProblem(), grid: stock.grid, passive: { void: stock.passiveVoid } }
     const nodes = boundaryDomain3D(problem)(bore)
     expect(nodes.length).toBeGreaterThan(20)
@@ -206,6 +266,17 @@ describe('3D feature picking', () => {
 })
 
 describe('3D coordinate features and restraints', () => {
+  it('returns a finite zero equilibrium when a force is entirely restrained', () => {
+    const normal = [0.6, 0.8, 0] as const
+    const pcg = new Pcg3D(grid, h8Stiffness(1, .3, 10, 10, 10), new Uint8Array(3 * nodeCount(grid)),
+      { directions: new Map([[0, [normal]]]) })
+    const force = new Float64Array(3 * nodeCount(grid))
+    force.set([3, 4, 0])
+    const displacement = force.slice()
+    expect(pcg.solve(force, displacement)).toEqual({ converged: true, iterations: 0, relativeResidual: 0 })
+    expect(displacement.every(value => value === 0)).toBe(true)
+  })
+
   it.each(lengthUnits)('keeps exact physical coordinates in %s and solves SIMP and Level-Set', unit => {
     const coords = xyz3D([60, 20, 20].map(v => fromMillimeters(v, unit)))
     const target = coordinatesMm3D(coords, fromMillimeters(7, unit), unit, grid)
@@ -221,6 +292,16 @@ describe('3D coordinate features and restraints', () => {
     expect(simp.compliance).toBeGreaterThan(0)
     expect(organic.compliance).toBeGreaterThan(0)
     expect(organic.displacements[0][3 * cases[0][0].node + 1]).toBeLessThan(0)
+  })
+
+  it('accepts a dimension endpoint after unit conversion and rejects a point beyond it', () => {
+    const decimalGrid = { ...grid, widthMm: 1.89, heightMm: 3.97 }
+    for (const unit of lengthUnits) {
+      const boxCorner: Vector3D = [decimalGrid.widthMm, decimalGrid.heightMm, decimalGrid.depthMm]
+      const displayCorner = xyz3D(boxCorner.map(value => fromMillimeters(value, unit)))
+      expect(coordinatesMm3D(displayCorner, 0, unit, decimalGrid).center).toEqual(boxCorner)
+    }
+    expect(() => coordinatesMm3D([.18901, 0, 0], 0, 'cm', decimalGrid)).toThrow('coordinate3dError')
   })
 
   it.each(['tet4', 'adaptiveTet4'] as const)('solves region supports and loads on the %s solver mesh', elementType => {
@@ -254,6 +335,7 @@ describe('3D coordinate features and restraints', () => {
   it('rejects empty or detached regions, invalid values and rigid-body mechanisms, and undoes region edits', () => {
     const base = coordinateProblem()
     expect(() => coordinatesMm3D([99, 20, 30], 0, 'mm', grid)).toThrow('coordinate3dError')
+    expect(() => coordinatesMm3D([NaN, 20, 30], 0, 'cm', grid)).toThrow('coordinate3dError')
     expect(() => compileSurfaceLoad3D({ id: 'bad', kind: 'bearing', target: circular, vector: [100, 0, 0] }, ringNodes))
       .toThrow('direction3dError')
     expect(() => compileSurfaceLoad3D({ id: 'bad', kind: 'force', target: rightFace, vector: [Infinity, 0, 0] }, [])).toThrow('region3dError')
@@ -270,6 +352,15 @@ describe('3D coordinate features and restraints', () => {
     const history = changeBoundary3D(boundaryHistory3D(before), base)
     expect(changeBoundary3D(history, 'undo').present).toBe(before)
     expect(changeBoundary3D(changeBoundary3D(history, 'undo'), 'redo').present).toBe(base)
+  })
+
+  it('rejects XYZ points inside a void brick even when its corner nodes touch solid', () => {
+    const mask = blank.slice()
+    mask[elementIndex(grid, 3, 2, 1)] = 1
+    const resolve = boundaryDomain3D({ ...coordinateProblem(), passive: { void: mask } })
+    expect(() => resolve(coordinatesMm3D([3.5, 2.5, 1.5], 0, 'cm', grid))).toThrow('attachment3dError')
+    expect(() => resolve(coordinatesMm3D([35, 25, 15], 20, 'mm', grid))).toThrow('attachment3dError')
+    expect(resolve(coordinatesMm3D([30, 20, 10], 0, 'mm', grid))[0].position).toEqual([30, 20, 10])
   })
 })
 

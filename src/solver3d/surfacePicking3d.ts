@@ -169,10 +169,13 @@ export class SurfacePicking3D {
     if (cached !== undefined) return cached ?? undefined
     const seed = this.facets[triangle]
     if (!seed?.area) return
+    // Tessellated bores can have individually coplanar strips (including on
+    // the voxelized bracket). The same rule applies to pointer and XYZ picks.
+    if (this.bore(triangle)) return
     const group = this.surface.brepFaces?.[triangle] ?? -1
     const coplanar = (id: number) => {
       const { points, normal } = this.facets[id]
-      return dot3D(seed.normal, normal) >= planarCosine
+      return !this.axisByFacet.has(id) && dot3D(seed.normal, normal) >= planarCosine
         && points.every(point => Math.abs(dot3D(seed.normal, sub3D(point, seed.points[0]))) <= this.tolerance)
     }
     const groupIds = this.groups.get(group)
@@ -194,10 +197,7 @@ export class SurfacePicking3D {
     })
     if (best < 0 || distance > this.faceSnap) return
     const face = this.face(best)
-    if (!face) return
-    // A flat triangle on a fitted cylinder is part of the bore wall.
-    if (this.bore(best)) return
-    return planarPatch3D(face, point, radius)
+    return face && planarPatch3D(face, point, radius)
   }
 
   private fitBore(ids: readonly number[]): BoreTarget3D | undefined {
@@ -282,6 +282,7 @@ export class SurfacePicking3D {
     candidates.forEach(({ target, ids }, i) => {
       if (taken.has(i)) return
       const related = ids.slice()
+      const seams: number[] = []
       for (let j = i + 1; j < candidates.length; j++) {
         if (taken.has(j)) continue
         const other = candidates[j].target
@@ -291,9 +292,25 @@ export class SurfacePicking3D {
           || norm3D(perpendicular3D(gap, target.axis)) > tolerance
           || Math.abs(dot3D(gap, target.axis)) > (target.lengthMm + other.lengthMm) / 2 + this.tolerance) continue
         for (const id of candidates[j].ids) related.push(id)
-        taken.add(j)
+        seams.push(j)
       }
-      accept(related.length > ids.length ? this.fitBore(related) ?? target : target, related)
+      const merged = seams.length ? this.fitBore(related) : undefined
+      const selected = merged ?? target
+      const walls = merged ? related : ids
+      // Check coverage after merging CAD seams. Concave cylindrical
+      // fillets can fit a circle well while leaving most of it open.
+      const [u, v] = inPlaneBasis(selected.axis)
+      const angles = walls.map(id => {
+        const { normal } = this.facets[id]
+        return Math.atan2(dot3D(normal, v), dot3D(normal, u))
+      }).sort((a, b) => a - b)
+      let previous = angles.at(-1)! - 2 * Math.PI
+      for (const angle of angles) {
+        if (angle - previous > Math.PI / 2 + 1e-8) return
+        previous = angle
+      }
+      if (merged) for (const seam of seams) taken.add(seam)
+      accept(selected, walls)
     })
     this.bores = bores
     return bores

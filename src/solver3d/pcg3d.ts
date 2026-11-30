@@ -107,6 +107,10 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
       return error
     }
     const normSquared = dot(rhs, rhs)
+    if (normSquared === 0) {
+      u.fill(0)
+      return { converged: true, iterations: 0, relativeResidual: 0 }
+    }
     const target = normSquared * tolerance ** 2
     let errorSquared = restart()
     if (!Number.isFinite(errorSquared)) {

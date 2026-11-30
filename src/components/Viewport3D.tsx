@@ -346,9 +346,9 @@ type Editor3D = {
 }
 
 const editTools = [
-  ['orbit', 'boundaryOrbit3d', 'hint3dOrbitInspect'],
-  ['load', 'boundaryAddLoad3d', 'hint3dPlaceLoad'],
-  ['support', 'boundaryAddSupport3d', 'hint3dPlaceSupport'],
+  ['orbit', 'boundaryOrbit3d', 'hint3dOrbitInspect', 'hint3dOrbitInspect'],
+  ['load', 'boundaryAddLoad3d', 'hint3dPlaceLoad', 'hint3dBoundaryPlaceLoad'],
+  ['support', 'boundaryAddSupport3d', 'hint3dPlaceSupport', 'hint3dBoundaryPlaceSupport'],
 ] as const
 
 export function SectionPlanes3D({ sections, setSections, grid }: {
@@ -789,7 +789,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     <section className="panel viewport viewport-3d" aria-label={t('viewport')}>
       {(editor.regions || !implicit || implicit.showEditor) && <div className="viewport-tools boundary-tools-3d">
         <div className="segmented" role="group" aria-label={t('drawTools')}>
-          {editTools.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
+          {editTools.map(([value, label, tip, regionTip]) => <Tooltip key={value} message={editor.regions ? regionTip : tip}>
             <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
               onClick={() => editor.setTool(value)}>{t(label)}</button>
           </Tooltip>)}

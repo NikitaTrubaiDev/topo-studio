@@ -16,6 +16,7 @@ let running = false
 let finished = false
 let engineRequest = 0
 let backend: WasmBackend3D | undefined
+let previewNeedsProjection = false
 let latest: Pick<TimedSnapshot3D, 'density' | 'vonMises' | 'iteration'> | undefined
 
 function send(event: WorkerEvent3D, transfer: Transferable[] = []) {
@@ -33,6 +34,7 @@ function reset() {
   engineRequest++
   const previous = solver
   backend = undefined
+  previewNeedsProjection = false
   solver = undefined
   problem = undefined
   finished = false
@@ -42,7 +44,7 @@ function reset() {
 
 async function selectEngine(engine: SolverEngine3D) {
   const request = ++engineRequest
-  const next = engine === 'wasm' ? backend ?? await loadWasmBackend3D() : undefined
+  const next = engine === 'wasm' && !previewNeedsProjection ? backend ?? await loadWasmBackend3D() : undefined
   if (request !== engineRequest) return
   backend = next
   solver?.setBackend(backend)
@@ -92,6 +94,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
     } else {
       // With zero prescribed solids, the exact initial field is constant on all allowed elements.
       const setup = validateProblem3D(next)
+      previewNeedsProjection = setup.directions.size > 0
       const value = params.volFrac * elementCount(grid) / setup.allowed
       event = { type: 'preview', requestId, density: Float64Array.from(setup.voidMask, mask => mask ? 0 : value), passive: setup.brickMasks }
     }

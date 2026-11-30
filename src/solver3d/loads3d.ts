@@ -1,7 +1,7 @@
 import type { LengthUnit } from '../solver/lengthUnits'
 import { toMillimeters } from '../solver/lengthUnits'
 import type { AdaptiveMesh3D } from './adaptiveMesh3d'
-import { brickMasks3D, validForceMagnitude3D } from './design3d'
+import { brickMasks3D, pointTouchesMaterial3D, validForceMagnitude3D } from './design3d'
 import { tetVolumeFraction } from './elementT4'
 import { visitActiveCells3D } from './mesh3d'
 import {
@@ -22,9 +22,14 @@ export function coordinatesMm3D(point: Vector3D, radius: number, unit: LengthUni
   const center = xyz3D(point.map(value => toMillimeters(value, unit)))
   const radiusMm = toMillimeters(radius, unit)
   const limits = [grid.widthMm, grid.heightMm, grid.depthMm]
-  if (!center.every((value, i) => value >= 0 && value <= limits[i]) || !Number.isFinite(radiusMm)
-    || radiusMm < 0 || radiusMm > Math.hypot(...limits)) throw new ProblemError3D('coordinate3dError')
-  return { kind: 'point' as const, center, radiusMm }
+  const maxRadius = Math.hypot(...limits)
+  // A coordinate at a bound can round up by an ulp on conversion from cm or m.
+  const inRange = (value: number, limit: number) => value >= 0 && value <= limit * (1 + 4 * Number.EPSILON)
+  if (!center.every((value, i) => inRange(value, limits[i])) || !inRange(radiusMm, maxRadius)) {
+    throw new ProblemError3D('coordinate3dError')
+  }
+  return { kind: 'point' as const, center: xyz3D(center.map((value, i) => Math.min(value, limits[i]))),
+    radiusMm: Math.min(radiusMm, maxRadius) }
 }
 
 export function targetAxis3D(target: BoundaryTarget3D, axis: Axis3D): Vector3D {
@@ -247,6 +252,7 @@ export function boundaryDomain3D(problem: Pick<SimpProblem3D, 'grid' | 'params' 
     if (target.kind === 'point') {
       const radius = target.radiusMm ?? 0
       coordinatesMm3D(target.center, radius, 'mm', grid)
+      if (!pointTouchesMaterial3D(grid, target.center, voidMask)) throw new ProblemError3D('attachment3dError')
       const anchor = nearest(target.center, gridDiagonal * (mesh ? 1.01 : 0.500001))
       if (anchor < 0) throw new ProblemError3D('attachment3dError')
       if (radius) visit(target.center, radius, 0, node => weights.set(node, 1))
