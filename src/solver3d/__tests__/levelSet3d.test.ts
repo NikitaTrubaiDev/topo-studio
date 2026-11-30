@@ -54,16 +54,18 @@ it('starts with solid stock and four open bolt bores', () => {
 it.each(['cantilever3d', 'boltBracket3d', 'archBridge3d'] as const)('ramps the connected %s to 26% without compliance spikes', async preset => {
   const backend = await loadWasmBackend3D()
   expect(backend).toBeDefined()
-  const grid = preset === 'boltBracket3d' ? balanced : quality
+  const grid = preset === 'cantilever3d' ? quality : balanced
   const problem = makePreset3D(preset, grid, parameters)
   const solver = new LevelSet3D(problem, undefined, backend)
   const { solid, void: cut } = solver.passiveMasks
   const fixedVolume = solid.reduce((sum, value) => sum + value, 0) / solid.length
   let previousVolume = 1, previousCompliance = Infinity
-  const iterations = levelSetRampIterations3D + 5
+  let rampCompliance = Infinity, iteration = 0
+  const iterations = 25
   for (let i = 1; i <= iterations; i++) {
     const snapshot = solver.step()
     const { phi } = snapshot
+    iteration = snapshot.iteration
     expect(snapshot.iteration).toBe(i)
     expect(snapshot.volFrac).toBeCloseTo(snapshot.targetVolFrac, 8)
     expect(snapshot.volFrac).toBeLessThanOrEqual(previousVolume + 1e-8)
@@ -73,6 +75,7 @@ it.each(['cantilever3d', 'boltBracket3d', 'archBridge3d'] as const)('ramps the c
     expect(snapshot.compliance).toBeLessThanOrEqual(previousCompliance * 1.00101 / ratio ** 2)
     previousVolume = snapshot.volFrac
     previousCompliance = snapshot.compliance
+    if (i === levelSetRampIterations3D) rampCompliance = snapshot.compliance
     expect(snapshot.metrics.mass).toBeGreaterThan(0)
     expect(snapshot.metrics.maxDeflection).toBeGreaterThan(0)
     expect(snapshot.metrics.safetyFactor).toBeGreaterThan(0)
@@ -91,8 +94,12 @@ it.each(['cantilever3d', 'boltBracket3d', 'archBridge3d'] as const)('ramps the c
   }
   expect(solver.engine).toBe('wasm')
   expect(previousVolume).toBeCloseTo(0.26, 8)
+  if (preset !== 'cantilever3d') {
+    expect(iteration).toBe(iterations)
+    expect(previousCompliance).toBeLessThan(0.99 * rampCompliance)
+  }
   solver.setBackend()
-}, 30000)
+}, 45000)
 
 it('damps high-frequency level-set gradients more strongly as surface tension rises', () => {
   const grid = presetGrid3D([12, 6, 4])

@@ -138,7 +138,7 @@ function createViewportBackend(canvas: HTMLCanvasElement) {
   return { renderer, software }
 }
 
-function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>, mountingFace?: boolean) {
+function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>) {
   const { widthMm: x, heightMm: y, depthMm: z } = grid
   const span = Math.hypot(x, y, z)
   const center = new Vector3(x / 2, y / 2, z / 2)
@@ -182,7 +182,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
       else if (software) software.render(scene, camera)
     })
   }
-  const controls = createCamera3D(canvas, camera, center, span, render, mountingFace ? new Vector3(-1, 0.55, 0.68) : undefined)
+  const controls = createCamera3D(canvas, camera, center, span, render)
   const planes: Plane[] = []
   const sectionPlanes = [new Plane(new Vector3(-1, 0, 0), x), new Plane(new Vector3(0, -1, 0), y),
     new Plane(new Vector3(0, 0, -1), z)]
@@ -200,7 +200,6 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
     if (canvas.clientWidth && canvas.clientHeight) controls.resize(canvas.clientWidth / canvas.clientHeight)
   }
   resize()
-  controls.fit('iso')
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
   return { model, implicitLayer, ghost, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
@@ -420,7 +419,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     let current: ReturnType<typeof setupScene>
     try {
       backend.current ??= createViewportBackend(canvas.current)
-      current = setupScene(canvas.current, grid, backend.current, mountingFace)
+      current = setupScene(canvas.current, grid, backend.current)
       scene.current = current
       setFailed(false)
     } catch {
@@ -436,7 +435,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       current.dispose()
       scene.current = null
     }
-  }, [active, grid, mountingFace])
+  }, [active, grid])
 
   useEffect(() => () => {
     backend.current?.renderer?.dispose()
@@ -444,6 +443,10 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   }, [])
 
   useEffect(() => { scene.current?.controls.setMode(cameraMode) }, [active, grid, cameraMode])
+
+  useEffect(() => {
+    scene.current?.controls.setIsoDirection(mountingFace ? new Vector3(-1, 0.55, 0.68) : new Vector3(1, 1, 1))
+  }, [active, grid, mountingFace])
 
   useEffect(() => {
     scene.current?.setImplicitView(implicitView)

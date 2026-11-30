@@ -19,9 +19,9 @@ export function cameraGesture(mode: CameraMode3D, button: number, shift: boolean
   }
 }
 
-export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void,
-  isoDirection = new Vector3(1, 1, 1)) {
+export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void) {
   const target = center.clone()
+  const isoDirection = new Vector3(1, 1, 1)
   const offset = new Vector3(), right = new Vector3(), up = new Vector3()
   const spherical = new Spherical()
   let mode: CameraMode3D = 'nx'
@@ -138,6 +138,7 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
 
   return {
     fit, resize,
+    setIsoDirection(direction: Vector3) { isoDirection.copy(direction); fit('iso') },
     // The browser can synthesize a click after pointerup and lostpointercapture.
     claimedEditEvent(event: MouseEvent) {
       return claimedPointer !== undefined && (!('pointerId' in event) || event.pointerId === claimedPointer)

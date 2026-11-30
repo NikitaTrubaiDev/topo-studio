@@ -64,13 +64,14 @@ class ReactionDiffusion3D {
     }
   }
 
-  evolve(phi: Float64Array, sensitivity: Float64Array, fixed: Int8Array) {
+  evolve(phi: Float64Array, sensitivity: Float64Array, fixed: Int8Array, diffusionScale = 1) {
     this.base.set(phi)
     this.response.fill(0)
     const { neighbors, weights, timeSteps } = this
     for (const dt of timeSteps) {
       const step = reaction * dt
-      const wx = dt * weights[0], wy = dt * weights[1], wz = dt * weights[2]
+      const diffusionStep = dt * diffusionScale
+      const wx = diffusionStep * weights[0], wy = diffusionStep * weights[1], wz = diffusionStep * weights[2]
       const center = 1 - 2 * (wx + wy + wz)
       const { base, response, nextBase, nextResponse } = this
       for (let e = 0, j = 0; e < phi.length; e++, j += 6) {
@@ -398,7 +399,7 @@ export class LevelSet3D {
   }
 
   private tryEquilibrium(field: ReturnType<ReactionDiffusion3D['evolve']>, target: number,
-    previousCompliance: number, allowance: number) {
+    previousCompliance: number, allowance: number, relaxDiffusion = false) {
     const { phi, density } = this
     const ratio = this.volume > this.solidCount
       ? Math.min(1, Math.max(0, (target - this.solidCount) / (this.volume - this.solidCount))) : 1
@@ -409,10 +410,10 @@ export class LevelSet3D {
     this.paths.fill(0)
     // Limit changes to the last accepted equilibrium and redistribute the
     // volume of discarded islands inside the same constrained solve.
-    const attempt = (damping: number, retention: number, preserveShape = false) => {
+    const attempt = (damping: number, retention: number, preserveShape = false, trialField = field) => {
       this.excluded.fill(0)
       for (let pass = 0; pass < 4; pass++) {
-        const trial = this.matchVolume(field, target, retention, damping, preserveShape)
+        const trial = this.matchVolume(trialField, target, retention, damping, preserveShape)
         if (!trial) return
         const connectivity = this.connectivity.project(this.candidate, this.fixed, this.paths, this.setup.representatives, this.excluded)
         if (connectivity === 'reject') return
@@ -442,7 +443,19 @@ export class LevelSet3D {
       this.paths.fill(0)
       update ??= attempt(0, ratio) ?? attempt(0, ratio, true) ?? attempt(0, 0.97 * ratio, true)
     } else if (!update) {
-      update = attempt(0.10, 0.94) ?? attempt(0.025, 0.98)
+      // A diffusion-dominated step can soften a load path even at constant
+      // volume. Reduce diffusion relative to the equilibrium reaction and
+      // retry with the same compliance, volume and connectivity checks.
+      let finalField = field
+      if (relaxDiffusion) {
+        for (const scale of [0.5, 0.25, 0]) {
+          const relaxed = this.diffusion.evolve(phi, this.sensitivity, this.fixed, scale)
+          update = attempt(0.55, 0.68, false, relaxed) ?? attempt(0.25, 0.88, false, relaxed)
+          if (update) break
+        }
+        if (!update) finalField = this.diffusion.evolve(phi, this.sensitivity, this.fixed)
+      }
+      update ??= attempt(0.10, 0.94, false, finalField) ?? attempt(0.025, 0.98, false, finalField)
     }
     if (!update && analyzed) this.solved = this.solve(density)
     return update
@@ -457,7 +470,7 @@ export class LevelSet3D {
     const scheduled = (initial + (params.volFrac - initial) * (progress * (2 - progress))) * phi.length
     const field = this.reactionField()
     let target = Math.min(this.volume, scheduled)
-    let update = this.tryEquilibrium(field, target, previous.compliance, 1.001)
+    let update = this.tryEquilibrium(field, target, previous.compliance, 1.001, true)
     // Very narrow load paths can require several smaller reductions. Keep
     // following the scheduled target from the volume actually accepted.
     const removing = target < this.volume - phi.length * 1e-8
