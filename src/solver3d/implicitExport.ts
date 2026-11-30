@@ -8,7 +8,9 @@ export type ImplicitExportResolution = typeof implicitExportResolutions[number]
 
 const triangleBudget = 600_000
 
-/** Extract the zero set on an approximately isotropic, air-padded grid in mm. */
+/** Extract the zero set on an approximately isotropic, air-padded grid in mm.
+ * The shared evaluator supplies the complete composition, so the exposed
+ * sheets of an open carved lattice have closed walls at the topology cut. */
 export function extractImplicitSurface(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution,
   sectionMax = field.size) {
   if (!implicitExportResolutions.includes(resolution)) throw new RangeError('Unsupported implicit voxel resolution')

@@ -9,7 +9,7 @@ export type Point3 = [number, number, number]
 
 export interface ImplicitSettings {
   lattice: TpmsType
-  composition: 'gradedLattice' | 'hybridCore'
+  composition: 'gradedLattice' | 'hybridCore' | 'carvedLattice'
   driver: 'density' | 'stress' | 'uniform'
   cellSizeMm: number
   minWallMm: number
@@ -45,6 +45,13 @@ export interface ImplicitFieldInput {
 export const defaultImplicitSettings: ImplicitSettings = {
   lattice: 'gyroid', composition: 'gradedLattice', driver: 'density',
   cellSizeMm: 24, minWallMm: 1.8, maxWallMm: 3.6, shellThicknessMm: 0, blendMm: 1,
+}
+
+// Below the starting free-material density of all four default presets.
+export const defaultImplicitThreshold = 0.35
+
+export function implicitSkinThickness({ composition, shellThicknessMm, minWallMm }: ImplicitSettings) {
+  return composition === 'hybridCore' && shellThicknessMm === 0 ? minWallMm : shellThicknessMm
 }
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value))
@@ -142,17 +149,14 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
     minWallMm <= 0 || maxWallMm < minWallMm || shellThicknessMm < 0 || blendMm < 0) {
     throw new RangeError('Invalid implicit lattice settings')
   }
-  const hybrid = composition === 'hybridCore'
+  const usesTopology = composition !== 'gradedLattice'
   const sample = new Float64Array(5), tpms = new Float64Array(4)
   const gradeChannel = minWallMm === maxWallMm || driver === 'uniform' ? undefined : driver === 'density' ? 0 : 1
-  const skin = shellThicknessMm > 0 ? shellThicknessMm : minWallMm
-  const useField = gradeChannel !== undefined || hybrid || field.hasSolid || !!field.voidSdf
+  const skin = implicitSkinThickness(settings)
+  const useField = gradeChannel !== undefined || usesTopology || field.hasSolid || !!field.voidSdf
   function compose(domain: number, phi: number) {
-    if (hybrid || shellThicknessMm > 0) {
-      const envelope = hybrid ? Math.max(sample[3], domain) : domain
-      phi = smin(phi, -envelope - skin, blendMm)
-      if (hybrid) phi = Math.max(phi, sample[3])
-    }
+    if (skin > 0) phi = smin(phi, -(usesTopology ? Math.max(sample[3], domain) : domain) - skin, blendMm)
+    if (usesTopology) phi = Math.max(phi, sample[3])
     if (field.hasSolid) phi = smin(phi, sample[2], blendMm)
     if (field.voidSdf) phi = smax(phi, -sample[4], blendMm)
     return phi
@@ -177,10 +181,10 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
       const slope = ([x, y, z]: Point3) => x * absX + y * absY + z * absZ
       const gradeSlope = gradeChannel === undefined ? 0 : 0.5 * (maxWallMm - minWallMm) * slope(field.slopes[gradeChannel])
       const solidSlope = field.hasSolid ? slope(field.slopes[2]) : 0
-      const topologySlope = hybrid ? slope(field.slopes[3]) : 0
+      const topologySlope = usesTopology ? slope(field.slopes[3]) : 0
       const voidSlope = field.voidSdf ? slope(field.slopes[4]) : 0
       const otherSlope = Math.max(solidSlope, topologySlope, voidSlope,
-        hybrid || shellThicknessMm > 0 ? Math.max(absX, absY, absZ) : 0)
+        skin > 0 ? Math.max(absX, absY, absZ) : 0)
       const curvature = tpmsCurvature[lattice] * wave
       return (x: number, y: number, z: number, state: { phi: number; step: number }) => {
         if (useField) sampleImplicitField(field, x, y, z, sample)
@@ -189,7 +193,7 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
         const norm = Math.max(Math.sqrt(gx * gx + gy * gy + gz * gz), tpmsGradientFloor)
         const distance = Math.abs(tpms[0]) / (wave * norm)
         const halfWall = 0.5 * mix(minWallMm, maxWallMm, gradeChannel === undefined ? 0.5 : sample[gradeChannel])
-        const domain = hybrid || shellThicknessMm > 0
+        const domain = skin > 0
           ? Math.max(-x, x - field.size[0], -y, y - field.size[1], -z, z - field.size[2]) : 0
         const phi = compose(domain, distance - halfWall)
         const margin = Math.abs(phi)
@@ -203,7 +207,13 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
         const sheetStep = c === 0 ? 0 : 2 * c / (b + Math.sqrt(b * b + 2 * twiceA * c))
         let step = Math.min(sheetStep, margin / Math.max(otherSlope, 1e-20))
         // These hard inequalities independently certify empty space.
-        if (hybrid && !field.hasSolid && sample[3] > 0) step = Math.max(step, sample[3] / Math.max(topologySlope, 1e-20))
+        if (usesTopology && phi > 0) {
+          // Outside the envelope, only a boss or its blend can add material.
+          const clearance = field.hasSolid ? blendMm / 4 : 0
+          const outside = (sample[3] - clearance) / Math.max(topologySlope, 1e-20)
+          const awayFromBoss = field.hasSolid ? (sample[2] - clearance) / Math.max(solidSlope, 1e-20) : Infinity
+          step = Math.max(step, Math.min(outside, awayFromBoss))
+        }
         if (field.voidSdf && sample[4] < 0) step = Math.max(step, -sample[4] / Math.max(voidSlope, 1e-20))
         if (field.hasSolid && phi < 0) {
           // A boss is solid independently of the sheet or skin. Smooth
@@ -236,7 +246,7 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
         const dx = a.step, dy = b.step, dz = c.step
         const fx = a.fraction, fy = b.fraction, fz = c.fraction
         if (gradeChannel !== undefined) sample[gradeChannel] = trilinear(field.rgba, 4 * lo + gradeChannel, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
-        if (hybrid) sample[3] = trilinear(field.rgba, 4 * lo + 3, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
+        if (usesTopology) sample[3] = trilinear(field.rgba, 4 * lo + 3, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
         if (field.hasSolid) sample[2] = trilinear(field.rgba, 4 * lo + 2, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
         if (field.voidSdf) sample[4] = trilinear(field.voidSdf, lo, dx, dy, dz, fx, fy, fz)
         tpmsFromTrig(lattice, a.sin, b.sin, c.sin, a.cos, b.cos, c.cos, tpms)

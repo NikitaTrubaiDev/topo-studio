@@ -3,7 +3,7 @@ import { dictionaries, languages } from '../../i18n/dictionaries'
 import { isWatertight } from '../export3d'
 import { extractImplicitSurface, prepareImplicitExport } from '../implicitExport'
 import {
-  buildImplicitField, createImplicitEvaluator, createImplicitFieldBuilder, defaultImplicitSettings, estimateImplicitFill, evaluateImplicitSdf,
+  buildImplicitField, createImplicitEvaluator, createImplicitFieldBuilder, defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, evaluateImplicitSdf,
   sampleImplicitField, sdBox, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
 } from '../implicitSdf'
 import { makePreset3D, presetGrid3D } from '../presets3d'
@@ -15,6 +15,7 @@ const count = grid.nelx * grid.nely * grid.nelz
 const uniformDensity = new Float64Array(count).fill(0.6)
 const build = (density = uniformDensity, stress?: Float64Array) =>
   buildImplicitField({ grid, elementType: 'hex8', density, stress, stressReference: 10, threshold: 0.5 })
+const carved: ImplicitSettings = { ...defaultImplicitSettings, composition: 'carvedLattice' }
 
 const formulas: Record<TpmsType, (x: number, y: number, z: number) => number> = {
   gyroid: (x, y, z) => Math.sin(x) * Math.cos(y) + Math.sin(y) * Math.cos(z) + Math.sin(z) * Math.cos(x),
@@ -103,12 +104,50 @@ describe('implicit SDF kernel', () => {
       cut[elementIndex(grid, x, 1, 2)] = 1
     }
     const field = buildImplicitField({ grid, elementType: 'hex8', density: uniformDensity, threshold: 0.5, passive: { solid, void: cut } })
-    for (const composition of ['gradedLattice', 'hybridCore'] as const) {
+    for (const composition of ['gradedLattice', 'hybridCore', 'carvedLattice'] as const) {
       const evaluate = createImplicitEvaluator(field, { ...defaultImplicitSettings, composition, shellThicknessMm: 3 })
       expect(evaluate(1, 9, 9)).toBeLessThan(0)
       expect(evaluate(1, 9, 15)).toBeGreaterThan(0)
       expect(evaluate(0, 9, 15)).toBeGreaterThan(0)
       expect(evaluate(0, 9, 9)).toBe(0)
+    }
+  })
+
+  it('carves the open sheets to the density isosurface and adds a rim only at positive thickness', () => {
+    const density = Float64Array.from(uniformDensity, (_, i) => i % grid.nelx < 4 ? 0.2 : 0.8)
+    const field = build(density)
+    const open = createImplicitEvaluator(field, carved)
+    expect(open(12, 12, 12)).toBeGreaterThan(0) // a gyroid sheet outside the envelope
+    expect(open(36, 12, 12)).toBeLessThan(0) // a gyroid sheet inside the envelope
+    expect(open(27, 3, 3)).toBeGreaterThan(0) // air inside the envelope
+    expect(open(24.5, 3, 3)).toBeGreaterThan(0) // air just inside the open silhouette
+    const rim = createImplicitEvaluator(field, { ...carved, shellThicknessMm: 2 })
+    expect(rim(24.5, 3, 3)).toBeLessThan(0)
+    expect(rim(23.5, 3, 3)).toBeGreaterThan(0)
+    const points = [Float64Array.of(12, 24.5, 36), Float64Array.of(5, 12), Float64Array.of(5, 12)]
+    const sampled = open.grid(points)
+    for (let x = 0; x < 3; x++) for (let y = 0; y < 2; y++) for (let z = 0; z < 2; z++) {
+      expect(sampled(x, y, z)).toBeCloseTo(open(points[0][x], points[1][y], points[2][z]), 12)
+    }
+  })
+
+  it('preserves passive solids and bores and grades open carved sheets by density and stress', () => {
+    const solid = new Uint8Array(count), cut = new Uint8Array(count)
+    solid[elementIndex(grid, 0, 0, 0)] = 1
+    cut[elementIndex(grid, 0, 0, 1)] = 1
+    const passiveField = buildImplicitField({ grid, elementType: 'hex8', density: new Float64Array(count).fill(0.2),
+      threshold: 0.8, passive: { solid, void: cut } })
+    const open = createImplicitEvaluator(passiveField, carved)
+    expect(sampleImplicitField(passiveField, 5, 3, 3)[3]).toBeGreaterThan(0)
+    expect(open(5, 3, 3)).toBeLessThan(0)
+    expect(open(3, 3, 9)).toBeGreaterThan(0)
+    const density = Float64Array.from(uniformDensity, (_, i) => i % grid.nelx < 4 ? 0.625 : 1)
+    const field = build(density, Float64Array.from(density, value => value === 1 ? 10 : 0))
+    for (const driver of ['density', 'stress', 'uniform'] as const) {
+      const evaluate = createImplicitEvaluator(field, { ...carved, driver })
+      const delta = evaluate(12.4, 24, 24) - evaluate(36.4, 24, 24)
+      const gradeDelta = driver === 'stress' ? 1 : driver === 'density' ? 0.375 : 0
+      expect(delta).toBeCloseTo(gradeDelta * (carved.maxWallMm - carved.minWallMm) / 2, 10)
     }
   })
 
@@ -251,6 +290,33 @@ it('exports the 128-sample graded Lidinoid bracket within the existing triangle 
   expect(exported.valid).toEqual({ stl: true, obj: true })
 }, 30000)
 
+it.each(['archBridge3d', 'boltBracket3d'] as const)('exports an open carved %s as closed STL and OBJ', preset => {
+  const problem = makePreset3D(preset, presetGrid3D([24, 12, 8]))
+  const solver = new Simp3D(problem)
+  const initial = solver.initialDensity()
+  let frame = solver.step()
+  for (let i = 0; i < 5; i++) frame = solver.step()
+  const input = { grid: problem.grid, elementType: 'hex8', passive: solver.passiveMasks, threshold: defaultImplicitThreshold } as const
+  const field = buildImplicitField({ ...input, density: frame.density })
+  expect(estimateImplicitFill(field, carved)).toBeLessThan(estimateImplicitFill(buildImplicitField({ ...input, density: initial }), carved))
+  const result = prepareImplicitExport(field, carved, 96)
+  expect(result.valid).toEqual({ stl: true, obj: true })
+  expect(result.triangles).toBeGreaterThan(0)
+  const stl = new DataView(result.stl!)
+  expect(stl.getUint32(80, true)).toBe(result.triangles)
+  function* stlFaces(): Iterable<[string, string, string]> {
+    for (let i = 0; i < result.triangles; i++) {
+      const base = 96 + 50 * i
+      const point = (vertex: number) => [0, 4, 8].map(axis => stl.getFloat32(base + 12 * vertex + axis, true)).join(',')
+      yield [point(0), point(1), point(2)]
+    }
+  }
+  inspectTriangles(stlFaces())
+  const obj = new TextDecoder().decode(result.obj)
+  inspectTriangles(obj.split('\n').filter(line => line.startsWith('f ')).map(line =>
+    line.slice(2).split(' ').map(token => token.split('//')[0]) as [string, string, string]))
+}, 30000)
+
 it('includes every Phase 9 control, status and engineering tooltip in EN, DE and RU', () => {
   const labels = [
     'implicitView3d', 'implicitControls3d', 'implicitType3d', 'gyroid3d', 'schwarzP3d', 'diamond3d', 'lidinoid3d',
@@ -265,4 +331,21 @@ it('includes every Phase 9 control, status and engineering tooltip in EN, DE and
   for (const language of languages) {
     for (const label of labels) expect(dictionaries[language][label].trim(), `${language} ${label}`).not.toBe('')
   }
+})
+
+it('includes Phase 10 tabs, compositions, controls and tooltips in EN, DE and RU', () => {
+  const labels = [
+    'appImplicit3d', 'workbenchMode', 'waitingForWorkbench', 'tab2d', 'tabFem3d', 'tabImplicit3d',
+    'hint3dMode2d', 'hint3dMode3d', 'hint3dModeImplicit',
+    'implicitShape3d', 'hint3dImplicitPreset', 'implicitQuality3d', 'hint3dImplicitQuality',
+    'implicitFast3d', 'implicitBalanced3d', 'implicitHigh3d', 'implicitTargetVolume3d',
+    'carvedLattice3d', 'gradedLattice3d', 'hybridCore3d', 'hint3dImplicitComposition',
+    'implicitThreshold3d', 'hint3dImplicitThreshold', 'implicitBoundaries3d', 'hint3dImplicitBoundaries',
+    'implicitEngineeringNote3d', 'hint3dImplicitMass', 'implicitExportButton3d', 'hint3dImplicitExport', 'hint3dImplicitPlay',
+  ] as const
+  for (const language of languages) {
+    for (const label of labels) expect(dictionaries[language][label].trim(), `${language} ${label}`).not.toBe('')
+  }
+  expect(languages.map(language => dictionaries[language].tabImplicit3d))
+    .toEqual(['3D Implicit (SDF)', '3D Implizit (SDF)', '3D Неявная (SDF)'])
 })

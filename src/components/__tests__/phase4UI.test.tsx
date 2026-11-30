@@ -12,6 +12,7 @@ import { ProblemError3D } from '../../solver3d/types3d'
 import type { Preview3D, WorkerCommand3D } from '../../workers/protocol3d'
 import { Tooltip } from '../Tooltip'
 import { surfaceMesh } from '../Viewport3D'
+import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D from '../Workbench3D'
 
 let mount: HTMLDivElement
@@ -144,6 +145,8 @@ it.each(languages)('shows the three element modes, the high resolution, and mesh
   const labels = Array.from(mount.querySelectorAll('label, button'), element => element.textContent)
   expect(labels).toContain(dictionary.meshWireframe3d)
   expect(labels).toContain(dictionary.femMesh3d)
+  expect(labels).toContain(dictionary.removedGhost3d)
+  expect(labels).not.toContain(dictionary.implicitView3d)
   for (const key of ['hint3dElementType', 'hint3dMeshWireframe', 'hint3dMeshThreshold', 'hint3dFemMesh', 'hint3dElementCount'] as const) {
     expect(dictionary[key].length).toBeGreaterThan(20)
     if (language !== 'en') expect(dictionary[key]).not.toBe(dictionaries.en[key])
@@ -152,4 +155,21 @@ it.each(languages)('shows the three element modes, the high resolution, and mesh
 
 it('names the English Hex8 option Bricks for rectangular cells', () => {
   expect(dictionaries.en.hex8Elements3d).toBe('Hex8 (Bricks)')
+})
+
+it('shows section planes and opens load placement without exposing FEM views in the implicit tab', () => {
+  act(() => root.render(<ImplicitWorkbench3D active={false} header={transport => transport} />))
+  function labels() { return Array.from(mount.querySelectorAll('label, button'), node => node.textContent) }
+  expect(labels()).not.toContain(dictionaries.en.meshWireframe3d)
+  expect(labels()).not.toContain(dictionaries.en.removedGhost3d)
+  expect(labels()).not.toContain(dictionaries.en.femMesh3d)
+  expect(labels()).not.toContain(dictionaries.en.placeLoad3d)
+  expect(mount.querySelectorAll('.section-planes-3d input')).toHaveLength(3)
+  const editor = mount.querySelector('details')!
+  act(() => {
+    editor.open = true
+    editor.dispatchEvent(new Event('toggle'))
+  })
+  expect(labels()).toContain(dictionaries.en.placeLoad3d)
+  expect(mount.querySelector('.load-list-3d li')).not.toBeNull()
 })

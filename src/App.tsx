@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { ConvergenceChart, type Sample } from './components/ConvergenceChart'
 import { Controls } from './components/Controls'
 import { Engineering } from './components/Engineering'
@@ -26,10 +27,33 @@ const initialSettings: Settings = {
 }
 const languageKey = 'topostudio-language'
 const Workbench3D = lazy(() => import('./components/Workbench3D'))
+const ImplicitWorkbench3D = lazy(() => import('./components/ImplicitWorkbench3D'))
+const workbenchTabs = [
+  ['planar', 'tab2d', 'app', 'hint3dMode2d'],
+  ['fem', 'tabFem3d', 'app3d', 'hint3dMode3d'],
+  ['implicit', 'tabImplicit3d', 'appImplicit3d', 'hint3dModeImplicit'],
+] as const
+type WorkbenchTab = typeof workbenchTabs[number][0]
+
+export type WorkbenchProps = {
+  active: boolean
+  header: (transport: ReactNode) => ReactNode
+  solverBlocked?: boolean
+  onSolverBusyChange?: (busy: boolean) => void
+}
 
 export default function App() {
-  const [is3D, setIs3D] = useState(false)
-  const [visited3D, setVisited3D] = useState(false)
+  const [tab, setTab] = useState<WorkbenchTab>('planar')
+  const [visited, setVisited] = useState<WorkbenchTab[]>(['planar'])
+  const [solverOwner, setSolverOwner] = useState<WorkbenchTab>()
+  const [transportSlot, setTransportSlot] = useState<HTMLDivElement | null>(null)
+  const busyHandlers = useMemo(() => {
+    const track = (mode: WorkbenchTab) => (busy: boolean) =>
+      setSolverOwner(owner => busy ? mode : owner === mode ? undefined : owner)
+    return { planar: track('planar'), fem: track('fem'), implicit: track('implicit') }
+  }, [])
+  const solverBlocked = solverOwner !== undefined && solverOwner !== tab
+  const description = workbenchTabs.find(([mode]) => mode === tab)![2]
   const [language, setLanguage] = useState<Language>(() => {
     try {
       const saved = localStorage.getItem(languageKey)
@@ -40,22 +64,37 @@ export default function App() {
   })
   useEffect(() => {
     document.documentElement.lang = language
-    document.title = `TopoStudio · ${dictionaries[language][is3D ? 'app3d' : 'app']}`
+    document.title = `TopoStudio · ${dictionaries[language][description]}`
     try { localStorage.setItem(languageKey, language) } catch { /* Storage may be disabled. */ }
-  }, [language, is3D])
-  const header = (transport?: ReactNode) => <WorkbenchHeader is3D={is3D} language={language} setLanguage={setLanguage}
-    transport={transport} setIs3D={value => { setIs3D(value); if (value) setVisited3D(true) }} />
+  }, [language, description])
+  useEffect(() => {
+    if (!solverBlocked && !visited.includes(tab)) setVisited(modes => [...modes, tab])
+  }, [solverBlocked, tab, visited])
+
+  const workbenches = { planar: Workbench, fem: Workbench3D, implicit: ImplicitWorkbench3D }
   return <LanguageContext.Provider value={language}>
-    <div hidden={is3D}><Workbench active={!is3D} header={header} /></div>
-    {visited3D && <div hidden={!is3D}><Suspense fallback={header()}>
-      <Workbench3D active={is3D} header={header} />
-    </Suspense></div>}
+    <WorkbenchHeader tab={tab} setTab={setTab} description={description} language={language} setLanguage={setLanguage}
+      transport={<div className="transport-slot" ref={setTransportSlot} />} />
+    {workbenchTabs.map(([mode]) => {
+      const Pane = workbenches[mode]
+      const selected = mode === tab
+      return <div key={mode} hidden={!selected} role="tabpanel" id={`panel-${mode}`} aria-labelledby={`tab-${mode}`}>
+        {selected && solverBlocked && <p className="workbench-switch-note" role="status">{dictionaries[language].waitingForWorkbench}</p>}
+        {visited.includes(mode) && <div inert={selected && solverBlocked}>
+          <Suspense>
+            <Pane active={selected && !solverBlocked} solverBlocked={!selected || solverBlocked} onSolverBusyChange={busyHandlers[mode]}
+              header={transport => selected && transportSlot ? createPortal(transport, transportSlot) : null} />
+          </Suspense>
+        </div>}
+      </div>
+    })}
   </LanguageContext.Provider>
 }
 
-function WorkbenchHeader({ is3D, setIs3D, language, setLanguage, transport }: {
-  is3D: boolean
-  setIs3D: (value: boolean) => void
+function WorkbenchHeader({ tab, setTab, description, language, setLanguage, transport }: {
+  tab: WorkbenchTab
+  setTab: (value: WorkbenchTab) => void
+  description: typeof workbenchTabs[number][2]
   language: Language
   setLanguage: (value: Language) => void
   transport?: ReactNode
@@ -64,11 +103,24 @@ function WorkbenchHeader({ is3D, setIs3D, language, setLanguage, transport }: {
   return <header className="app-header">
     <div className="brand">
       <span className="brand-mark" aria-hidden="true">T</span>
-      <div><h1>TopoStudio</h1><p>{t(is3D ? 'app3d' : 'app')}</p></div>
+      <div><h1>TopoStudio</h1><p>{t(description)}</p></div>
     </div>
-    <div className="segmented mode-switcher" role="group" aria-label={t('workbenchMode')}>
-      <Tooltip message="hint3dMode2d"><button type="button" aria-pressed={!is3D} onClick={() => setIs3D(false)}>2D</button></Tooltip>
-      <Tooltip message="hint3dMode3d"><button type="button" aria-pressed={is3D} onClick={() => setIs3D(true)}>3D</button></Tooltip>
+    <div className="segmented mode-switcher" role="tablist" aria-label={t('workbenchMode')} onKeyDown={event => {
+      const index = workbenchTabs.findIndex(([mode]) => mode === tab)
+      const last = workbenchTabs.length - 1
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+        : event.key === 'ArrowLeft' ? (index + last) % (last + 1)
+        : event.key === 'ArrowRight' ? (index + 1) % (last + 1) : undefined
+      if (next === undefined) return
+      event.preventDefault()
+      const mode = workbenchTabs[next][0]
+      setTab(mode)
+      event.currentTarget.querySelector<HTMLButtonElement>(`#tab-${mode}`)?.focus()
+    }}>
+      {workbenchTabs.map(([mode, label, , tip]) => <Tooltip key={mode} message={tip}>
+        <button id={`tab-${mode}`} type="button" role="tab" aria-controls={`panel-${mode}`} aria-selected={tab === mode}
+          tabIndex={tab === mode ? 0 : -1} onClick={() => setTab(mode)}>{t(label)}</button>
+      </Tooltip>)}
     </div>
     {transport}
     <div className="segmented language-switcher" role="group" aria-label={t('language')}>
@@ -78,7 +130,7 @@ function WorkbenchHeader({ is3D, setIs3D, language, setLanguage, transport }: {
   </header>
 }
 
-function Workbench({ active, header }: { active: boolean; header: (transport: ReactNode) => ReactNode }) {
+function Workbench({ active, header, solverBlocked, onSolverBusyChange }: WorkbenchProps) {
   const { t, diagnostic, number, significant, fixed } = useTranslation()
   const [projectError, setProjectError] = useState<Diagnostic>()
   const [projectRevision, setProjectRevision] = useState(0)
@@ -164,6 +216,9 @@ function Workbench({ active, header }: { active: boolean; header: (transport: Re
     }
   }, [active, runState])
 
+  const solverBusy = runState === 'running' || runState === 'pausing' || runState === 'stepping'
+  useEffect(() => onSolverBusyChange?.(solverBusy), [onSolverBusyChange, solverBusy])
+
   function reset() {
     workerRef.current?.terminate()
     workerRef.current = null
@@ -221,7 +276,7 @@ function Workbench({ active, header }: { active: boolean; header: (transport: Re
   }
 
   function send(type: 'start' | 'pause' | 'step') {
-    if (type !== 'pause' && constraint) return
+    if (type !== 'pause' && (constraint || solverBlocked)) return
     try {
       let worker = workerRef.current
       if (!worker) {
@@ -272,7 +327,7 @@ function Workbench({ active, header }: { active: boolean; header: (transport: Re
     }
   }
 
-  const canRun = !constraint && (runState === 'ready' || runState === 'paused')
+  const canRun = !solverBlocked && !constraint && (runState === 'ready' || runState === 'paused')
   const metrics = [
     { label: t('iteration'), tip: 'tipIteration', value: number(frame?.iteration), unit: '' },
     { label: t('compliance'), tip: 'tipCompliance', value: significant(frame?.compliance), unit: `${t('N')}·${t('mm')}` },
@@ -285,12 +340,12 @@ function Workbench({ active, header }: { active: boolean; header: (transport: Re
     ? [...metrics, { label: 'β', tip: 'tipHeaviside' as const, value: number(frame?.beta ?? 1), unit: '' }] : metrics
 
   return (
-    <div className="min-h-screen antialiased">
+    <div className="antialiased">
       {header(<div className="transport" role="group" aria-label={t('playback')}>
           <button type="button" onClick={() => send('start')} disabled={!canRun} className="play"><span aria-hidden="true">▶</span> {t('play')}</button>
           <button type="button" onClick={() => send('pause')} disabled={runState !== 'running'}><span aria-hidden="true">Ⅱ</span> {t('pause')}</button>
           <button type="button" onClick={() => send('step')} disabled={!canRun}><span aria-hidden="true">▸│</span> {t('step')}</button>
-          <button type="button" onClick={reset} disabled={runState === 'ready'}><span aria-hidden="true">↺</span> {t('reset')}</button>
+          <button type="button" onClick={reset} disabled={solverBlocked || runState === 'ready'}><span aria-hidden="true">↺</span> {t('reset')}</button>
       </div>)}
       <main className={`workspace${setupVisible ? '' : ' workspace-expanded'}`}>
         <Controls settings={settings} setSettings={changeSettings} hidden={!setupVisible}>

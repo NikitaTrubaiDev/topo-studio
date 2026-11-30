@@ -2,7 +2,7 @@
   BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, LinearFilter, Matrix4, Mesh,
   RedFormat, RGBAFormat, ShaderMaterial, Vector3, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
-import { createImplicitEvaluator, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { createImplicitEvaluator, implicitSkinThickness, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
 
 export type ImplicitColorMode = 'titanium' | 'stress'
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
@@ -40,12 +40,12 @@ uniform vec3 voidSlopes;
 uniform float cellSizeMm;
 uniform float minWall;
 uniform float maxWall;
-uniform float shellMm;
+uniform float skinMm;
 uniform float blendMm;
 uniform float epsilon;
 uniform int lattice;
 uniform int driver;
-uniform bool hybrid;
+uniform bool usesTopology;
 uniform bool hasSolid;
 uniform bool hasVoid;
 uniform bool colorByStress;
@@ -88,21 +88,17 @@ vec4 tpms(vec3 p) {
 // a texel when locating its filter taps, as the CPU interpolation does.
 float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps) {
   vec3 uvw = p / domainSize;
-  vec4 field = (driver != 2 || hybrid || hasSolid) ? textureLod(fieldTexture, uvw, 0.0) : vec4(0.0);
+  vec4 field = (driver != 2 || usesTopology || hasSolid) ? textureLod(fieldTexture, uvw, 0.0) : vec4(0.0);
   float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
   norm = max(length(raw.yzw), ${tpmsGradientFloor});
   distance = abs(raw.x) / (wave * norm);
   float phi = distance - 0.5 * mix(minWall, maxWall, grade);
-  if (hybrid || shellMm > 0.0) {
-    float envelope = hybrid ? max(field.a, domain) : domain;
-    float skin = shellMm > 0.0 ? shellMm : minWall;
-    phi = smin(phi, -envelope - skin, blendMm);
-    if (hybrid) phi = max(phi, field.a);
-  }
+  if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
+  if (usesTopology) phi = max(phi, field.a);
   if (hasSolid) phi = smin(phi, field.b, blendMm);
   float cutout = hasVoid ? -textureLod(voidTexture, uvw, 0.0).r : 0.0;
   if (hasVoid) phi = smax(phi, cutout, blendMm);
-  caps = vec3(hybrid && !hasSolid ? field.a : 0.0, cutout, hasSolid ? field.b : 0.0);
+  caps = vec3(field.a, cutout, field.b);
   return phi;
 }
 
@@ -177,7 +173,7 @@ void main() {
   float topologySlope = dot(topologySlopes, absRay);
   float voidSlope = dot(voidSlopes, absRay);
   float solidSlope = dot(solidSlopes, absRay);
-  float shellSlope = hybrid || shellMm > 0.0 ? max(absRay.x, max(absRay.y, absRay.z)) : 0.0;
+  float shellSlope = skinMm > 0.0 ? max(absRay.x, max(absRay.y, absRay.z)) : 0.0;
   float otherSlope = max(max(topologySlope, voidSlope), max(shellSlope, solidSlope));
   bool boundary = false;
   bool hit = false;
@@ -224,7 +220,13 @@ void main() {
     float c = margin * norm;
     float twiceA = curvature * (phi > 0.0 ? 1.0 + 2.0 * gradeSlope : 1.0);
     float clear = min(2.0 * c / (b + sqrt(b * b + 2.0 * twiceA * c)), margin / max(otherSlope, 1e-20));
-    clear = max(clear, max(caps.x / max(topologySlope, 1e-20), caps.y / max(voidSlope, 1e-20)));
+    if (usesTopology && phi > 0.0) {
+      float clearance = hasSolid ? 0.25 * blendMm : 0.0;
+      float outside = (caps.x - clearance) / max(topologySlope, 1e-20);
+      float awayFromBoss = hasSolid ? (caps.z - clearance) / max(solidSlope, 1e-20) : 1e30;
+      clear = max(clear, min(outside, awayFromBoss));
+    }
+    if (hasVoid) clear = max(clear, caps.y / max(voidSlope, 1e-20));
     if (hasSolid && phi < 0.0) {
       float margin = hasVoid ? 0.25 * blendMm : 0.0;
       float bossStep = (-caps.z - margin) / max(solidSlope, 1e-20);
@@ -349,8 +351,8 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     cameraNear: { value: 0 }, wave: { value: 0 }, cellSizeMm: { value: 0 }, minWall: { value: 0 }, maxWall: { value: 0 },
     curvature: { value: 0 }, gradeSlopes: { value: new Vector3() }, solidSlopes: { value: new Vector3() },
     topologySlopes: { value: new Vector3() }, voidSlopes: { value: new Vector3() },
-    shellMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
-    hybrid: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
+    skinMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
+    usesTopology: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
     colorByStress: { value: false }, stressPalette: { value: implicitStressPalette },
   }
   const material = new ShaderMaterial({ glslVersion: GLSL3, vertexShader, fragmentShader, uniforms, side: BackSide })
@@ -400,19 +402,19 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
       uniforms.cellSizeMm.value = settings.cellSizeMm
       uniforms.minWall.value = settings.minWallMm
       uniforms.maxWall.value = settings.maxWallMm
-      uniforms.shellMm.value = settings.shellThicknessMm
+      uniforms.skinMm.value = implicitSkinThickness(settings)
       uniforms.blendMm.value = settings.blendMm
       uniforms.epsilon.value = hitEpsilon(next, settings)
       uniforms.lattice.value = tpmsTypes.indexOf(settings.lattice)
-      const hybrid = settings.composition === 'hybridCore'
+      const usesTopology = settings.composition !== 'gradedLattice'
       const wallRange = 0.5 * (settings.maxWallMm - settings.minWallMm)
       const driver = wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
       uniforms.driver.value = driver
-      uniforms.hybrid.value = hybrid
+      uniforms.usesTopology.value = usesTopology
       uniforms.colorByStress.value = color === 'stress'
       uniforms.gradeSlopes.value.set(...(driver < 2 ? next.slopes[driver] : next.slopes[0])).multiplyScalar(driver < 2 ? wallRange : 0)
       uniforms.solidSlopes.value.set(...next.slopes[2]).multiplyScalar(Number(next.hasSolid))
-      uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(hybrid))
+      uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(usesTopology))
       uniforms.voidSlopes.value.set(...next.slopes[4])
     },
   }

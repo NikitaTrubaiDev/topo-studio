@@ -7,11 +7,13 @@ import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEve
 import * as exports3D from '../../solver3d/export3d'
 import * as downloads from '../ExportDialog'
 import { nodePosition } from '../../solver3d/types3d'
+import App from '../../App'
+import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D from '../Workbench3D'
-import type { ViewMode3D } from '../Viewport3D'
 
-vi.mock('../Viewport3D', () => ({ Viewport3D: ({ setMode }: { setMode: (mode: ViewMode3D) => void }) =>
-  <button type="button" onClick={() => setMode('implicit')}>Implicit SDF (TPMS)</button>,
+vi.mock('../Viewport3D', async importOriginal => ({
+  ...await importOriginal<typeof import('../Viewport3D')>(),
+  Viewport3D: () => null,
 }))
 
 class ManualWorker {
@@ -170,10 +172,10 @@ it('cancels superseded surface jobs and downloads both formats using the cached 
   expect(latest.postMessage).toHaveBeenCalledTimes(1)
 })
 
-it('defaults to implicit export from the TPMS view and cancels superseded voxel resolutions', () => {
+it('exports directly from the implicit workbench and cancels superseded voxel resolutions', () => {
   const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
-  preview(ManualWorker.instances[0])
-  act(() => button('Implicit SDF (TPMS)').click())
+  act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
+  preview(ManualWorker.instances.at(-1)!)
   expect(mount.textContent).toContain('Implicit Lattice Controls')
   select('#implicit-lattice-3d', 'diamond')
   const packer = ManualWorker.instances.at(-1)!
@@ -184,10 +186,10 @@ it('defaults to implicit export from the TPMS view and cancels superseded voxel 
     ...field, size: [...field.size], dimensions: [...field.dimensions], slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
   } } }))
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
-  expect(mount.querySelector<HTMLSelectElement>('#export-source-3d')?.value).toBe('implicit')
+  expect(mount.querySelector('dialog h2')?.textContent).toContain('Implicit SDF Lattice')
   const first = ManualWorker.instances.at(-1)!
   expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
-    settings: expect.objectContaining({ lattice: 'diamond' }) }))
+    settings: expect.objectContaining({ lattice: 'diamond', composition: 'carvedLattice', shellThicknessMm: 0 }) }))
   select('#implicit-export-resolution-3d', '128')
   const latest = ManualWorker.instances.at(-1)!
   expect(first.terminate).toHaveBeenCalled()
@@ -203,16 +205,59 @@ it('defaults to implicit export from the TPMS view and cancels superseded voxel 
   ])
 })
 
-it('preserves the implicit view and settings when changing across element families', () => {
-  act(() => button('Implicit SDF (TPMS)').click())
+it('keeps lattice settings when changing quality and hides FEM-only controls', () => {
+  act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
+  expect(mount.querySelector('aside select')?.id).toBe('implicit-preset-3d')
+  expect(mount.querySelector('#element-type-3d')).toBeNull()
+  expect(mount.querySelector('details')?.open).toBe(false)
+  expect(mount.querySelectorAll('.section-planes-3d input')).toHaveLength(3)
   select('#implicit-lattice-3d', 'lidinoid')
-  for (const elementType of ['tet4', 'adaptiveTet4', 'hex8']) {
-    select('#element-type-3d', elementType)
+  for (const [quality, nelx] of [['1', 36], ['2', 48], ['0', 24]] as const) {
+    select('#implicit-quality-3d', quality)
     expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'preview', problem: expect.objectContaining({ elementType }),
+      type: 'preview', problem: expect.objectContaining({ elementType: 'hex8', grid: expect.objectContaining({ nelx }) }),
     }))
     expect(mount.querySelector<HTMLSelectElement>('#implicit-lattice-3d')?.value).toBe('lidinoid')
   }
+})
+
+it('pauses the outgoing solver before preparing another 3D workbench and preserves each tab’s settings', async () => {
+  await act(async () => root.render(<App />))
+  const tabs = Array.from(mount.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+  expect(tabs.map(tab => tab.textContent)).toEqual(['2D', '3D (FEM)', '3D Implicit (SDF)'])
+  act(() => button('Play').click())
+  const planar = ManualWorker.instances.at(-1)!
+  expect(planar.postMessage).toHaveBeenLastCalledWith({ type: 'start' })
+  await act(async () => tabs[1].click())
+  expect(planar.postMessage).toHaveBeenLastCalledWith({ type: 'pause' })
+  expect(ManualWorker.instances.at(-1)).toBe(planar)
+  await act(async () => planar.onmessage?.({ data: { type: 'paused' } }))
+  await act(async () => { await vi.dynamicImportSettled() })
+  const fem = ManualWorker.instances.at(-1)!
+  preview(fem)
+  act(() => button('Play').click())
+  expect(fem.postMessage).toHaveBeenLastCalledWith({ type: 'start' })
+  const count = ManualWorker.instances.length
+  await act(async () => tabs[2].click())
+  expect(fem.postMessage).toHaveBeenLastCalledWith({ type: 'pause' })
+  expect(ManualWorker.instances).toHaveLength(count)
+  expect(tabs[2].getAttribute('aria-selected')).toBe('true')
+  await act(async () => fem.onmessage?.({ data: { type: 'paused' } }))
+  await act(async () => { await vi.dynamicImportSettled() })
+  const implicit = ManualWorker.instances.at(-1)!
+  expect(implicit).not.toBe(fem)
+  preview(implicit)
+  expect(button('Play').disabled).toBe(true)
+  act(() => implicit.onmessage?.({ data: { type: 'engine', engine: 'wasm' } }))
+  select('#implicit-lattice-3d', 'schwarzP')
+  act(() => button('Play').click())
+  act(() => tabs[1].click())
+  expect(implicit.postMessage).toHaveBeenLastCalledWith({ type: 'pause' })
+  expect(button('Play').disabled).toBe(true)
+  act(() => implicit.onmessage?.({ data: { type: 'paused' } }))
+  expect(button('Play').disabled).toBe(false)
+  act(() => tabs[2].click())
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-lattice-3d')?.value).toBe('schwarzP')
 })
 
 it('keeps edited adaptive loads at the same normalized position when height changes from 60 to 80 mm', () => {
