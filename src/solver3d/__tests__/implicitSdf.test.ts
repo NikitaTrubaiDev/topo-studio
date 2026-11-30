@@ -1,8 +1,9 @@
 ﻿import { describe, expect, it } from 'vitest'
 import { dictionaries, languages } from '../../i18n/dictionaries'
-import { prepareImplicitExport } from '../implicitExport'
+import { isWatertight } from '../export3d'
+import { extractImplicitSurface, prepareImplicitExport } from '../implicitExport'
 import {
-  buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, estimateImplicitFill, evaluateImplicitSdf,
+  buildImplicitField, createImplicitEvaluator, createImplicitFieldBuilder, defaultImplicitSettings, estimateImplicitFill, evaluateImplicitSdf,
   sampleImplicitField, sdBox, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
 } from '../implicitSdf'
 import { makePreset3D, presetGrid3D } from '../presets3d'
@@ -122,6 +123,35 @@ describe('implicit SDF kernel', () => {
     const enclosed = createImplicitEvaluator(field, { ...defaultImplicitSettings, shellThicknessMm: 2 })
     expect(open(0.5, 5, 5)).toBeGreaterThan(0)
     expect(enclosed(0.5, 5, 5)).toBeLessThan(0)
+    const fullHybrid = createImplicitEvaluator(build(), { ...defaultImplicitSettings, composition: 'hybridCore' })
+    expect(fullHybrid(0.5, 5, 5)).toBeLessThan(0)
+  })
+
+  it('samples texel centers exactly and bounds slopes between centers in millimetres', () => {
+    const density = Float64Array.from(uniformDensity, (_, i) => i % 8 / 8)
+    const field = build(density)
+    for (let x = 0; x < 8; x++) {
+      expect(sampleImplicitField(field, (x + 0.5) * 6, 3, 3)[0]).toBe(x / 8)
+    }
+    expect(sampleImplicitField(field, 6, 3, 3)[0]).toBe(1 / 16)
+    expect(sampleImplicitField(field, -1, 3, 3)[0]).toBe(0)
+    expect(sampleImplicitField(field, 49, 3, 3)[0]).toBe(7 / 8)
+    expect(field.slopes[0]).toEqual([1 / 48, 0, 0])
+  })
+
+  it('reuses passive transforms safely after transfer and invalidates changed masks', () => {
+    const pack = createImplicitFieldBuilder()
+    const base = { grid, elementType: 'hex8', density: uniformDensity, threshold: 0.5 } as const
+    const solid = new Uint8Array(count), cut = new Uint8Array(count)
+    solid[1] = cut[2] = 1
+    const initial = pack({ ...base, passive: { solid, void: cut } })
+    const transferred = structuredClone(initial, { transfer: [initial.rgba.buffer, initial.voidSdf!.buffer] })
+    expect(pack({ ...base, passive: { solid: solid.slice(), void: cut.slice() } })).toEqual(transferred)
+    const next = cut.slice()
+    next[1] = 1
+    const changed = { ...base, passive: { solid, void: next } }
+    expect(pack(changed)).toEqual(buildImplicitField(changed))
+    expect(pack(changed).hasSolid).toBe(false)
   })
 
   it.each(['hex8', 'tet4', 'adaptiveTet4'] as const)('packs an actual %s solve at its appropriate field resolution', elementType => {
@@ -196,13 +226,38 @@ it('exports a graded gyroid bolt bracket as watertight binary STL and ASCII OBJ 
     line.slice(2).split(' ').map(token => token.split('//')[0]) as [string, string, string]))
 }, 30000)
 
+it('extracts a closed software section at the selected plane without changing full export dimensions', () => {
+  const field = buildImplicitField({ grid, elementType: 'hex8', density: uniformDensity, threshold: 0.5,
+    passive: { solid: new Uint8Array(count).fill(1) } })
+  const section = extractImplicitSurface(field, defaultImplicitSettings, 64, [21.6, 17.55, 30.2])
+  const full = extractImplicitSurface(field, defaultImplicitSettings, 64)
+  const max = (vertices: Float64Array, axis: number) =>
+    vertices.reduce((prior, value, i) => i % 3 === axis ? Math.max(prior, value) : prior, 0)
+  expect([0, 1, 2].map(axis => max(section.vertices, axis))).toEqual([21.6, 17.55, 30.2])
+  expect(isWatertight(section, true)).toBe(true)
+  expect([0, 1, 2].map(axis => max(full.vertices, axis))).toEqual(field.size)
+  expect(extractImplicitSurface(field, defaultImplicitSettings, 64, [0, 30, 30]).triangles).toHaveLength(0)
+})
+
+it('exports the 128-sample graded Lidinoid bracket within the existing triangle budget', () => {
+  const problem = makePreset3D('boltBracket3d', presetGrid3D([24, 12, 8]))
+  const solver = new Simp3D(problem)
+  const frame = solver.step()
+  const field = buildImplicitField({ grid: problem.grid, elementType: 'hex8', density: frame.density,
+    passive: solver.passiveMasks, threshold: 0.5 })
+  const exported = prepareImplicitExport(field,
+    { ...defaultImplicitSettings, lattice: 'lidinoid', minWallMm: 2.2, maxWallMm: 3.8 }, 128)
+  expect(exported.triangles).toBeLessThan(600_000)
+  expect(exported.valid).toEqual({ stl: true, obj: true })
+}, 30000)
+
 it('includes every Phase 9 control, status and engineering tooltip in EN, DE and RU', () => {
   const labels = [
     'implicitView3d', 'implicitControls3d', 'implicitType3d', 'gyroid3d', 'schwarzP3d', 'diamond3d', 'lidinoid3d',
     'implicitComposition3d', 'gradedLattice3d', 'hybridCore3d', 'implicitDriver3d', 'implicitDensity3d', 'implicitStress3d', 'uniform3d',
     'implicitCell3d', 'implicitMinWall3d', 'implicitMaxWall3d', 'implicitShell3d', 'implicitBlend3d', 'implicitColor3d',
     'titanium3d', 'stressMap3d', 'implicitFill3d', 'exportSource3d', 'implicitExport3d', 'implicitExportResolution3d',
-    'computingImplicitExport3d', 'implicitBudget3dError', 'implicitMeshError3d', 'implicitPreviewError3d',
+    'computingImplicitPreview3d', 'computingImplicitExport3d', 'implicitBudget3dError', 'implicitMeshError3d', 'implicitPreviewError3d',
     'hint3dImplicitView', 'hint3dImplicitType', 'hint3dImplicitComposition', 'hint3dImplicitDriver', 'hint3dImplicitCell',
     'hint3dImplicitMinWall', 'hint3dImplicitMaxWall', 'hint3dImplicitShell', 'hint3dImplicitBlend', 'hint3dImplicitColor',
     'hint3dImplicitFill', 'hint3dImplicitThreshold', 'hint3dExportSource', 'hint3dImplicitResolution',

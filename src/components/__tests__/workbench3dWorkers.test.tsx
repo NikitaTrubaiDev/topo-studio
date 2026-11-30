@@ -180,7 +180,9 @@ it('defaults to implicit export from the TPMS view and cancels superseded voxel 
   expect(packer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-field' }))
   const field = { size: [120, 60, 40], dimensions: [1, 1, 1], rgba: Float32Array.of(0.6, 0.5, 100, -100),
     hasSolid: false, stressReference: 10 } as const
-  act(() => packer.onmessage?.({ data: { type: 'implicit-field', field: { ...field, size: [...field.size], dimensions: [...field.dimensions] } } }))
+  act(() => packer.onmessage?.({ data: { type: 'implicit-field', field: {
+    ...field, size: [...field.size], dimensions: [...field.dimensions], slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+  } } }))
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
   expect(mount.querySelector<HTMLSelectElement>('#export-source-3d')?.value).toBe('implicit')
   const first = ManualWorker.instances.at(-1)!
@@ -199,6 +201,18 @@ it('defaults to implicit export from the TPMS view and cancels superseded voxel 
   expect(download.mock.calls).toEqual([
     [stl, 'stl', 'model/stl', 'topostudio-implicit'], [obj, 'obj', 'model/obj', 'topostudio-implicit'],
   ])
+})
+
+it('preserves the implicit view and settings when changing across element families', () => {
+  act(() => button('Implicit SDF (TPMS)').click())
+  select('#implicit-lattice-3d', 'lidinoid')
+  for (const elementType of ['tet4', 'adaptiveTet4', 'hex8']) {
+    select('#element-type-3d', elementType)
+    expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'preview', problem: expect.objectContaining({ elementType }),
+    }))
+    expect(mount.querySelector<HTMLSelectElement>('#implicit-lattice-3d')?.value).toBe('lidinoid')
+  }
 })
 
 it('keeps edited adaptive loads at the same normalized position when height changes from 60 to 80 mm', () => {

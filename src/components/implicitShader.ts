@@ -2,11 +2,11 @@
   BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, LinearFilter, Matrix4, Mesh,
   RedFormat, RGBAFormat, ShaderMaterial, Vector3, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
-import { createImplicitEvaluator, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { createImplicitEvaluator, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
 
 export type ImplicitColorMode = 'titanium' | 'stress'
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
-const marchSteps = 384
+const marchSteps = 768
 const hitEpsilon = (field: ImplicitField, settings: ImplicitSettings) =>
   Math.min(settings.minWallMm * 0.025, Math.max(...field.size) * 0.000045)
 
@@ -32,6 +32,11 @@ uniform vec3 sectionMax;
 uniform mat4 worldToClip;
 uniform float cameraNear;
 uniform float wave;
+uniform float curvature;
+uniform vec3 gradeSlopes;
+uniform vec3 solidSlopes;
+uniform vec3 topologySlopes;
+uniform vec3 voidSlopes;
 uniform float cellSizeMm;
 uniform float minWall;
 uniform float maxWall;
@@ -79,22 +84,44 @@ vec4 tpms(vec3 p) {
     0.5 * (2.0 * c2 * c.yzx * s.zxy + s2.yzx * c.zxy * c - s2.zxy * s * s.yzx) + s2 * (c2.yzx + c2.zxy));
 }
 
-float sceneSdf(vec3 p) {
+// p is in millimetres. Normalized texture sampling already subtracts half
+// a texel when locating its filter taps, as the CPU interpolation does.
+float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps) {
   vec3 uvw = p / domainSize;
-  vec4 field = texture(fieldTexture, uvw);
-  vec4 raw = tpms(p * wave);
+  vec4 field = (driver != 2 || hybrid || hasSolid) ? textureLod(fieldTexture, uvw, 0.0) : vec4(0.0);
   float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
-  float phi = abs(raw.x) / (wave * max(length(raw.yzw), ${tpmsGradientFloor})) - 0.5 * mix(minWall, maxWall, grade);
-  float domain = sdBox(p);
+  norm = max(length(raw.yzw), ${tpmsGradientFloor});
+  distance = abs(raw.x) / (wave * norm);
+  float phi = distance - 0.5 * mix(minWall, maxWall, grade);
   if (hybrid || shellMm > 0.0) {
-    float envelope = hybrid ? field.a : domain;
+    float envelope = hybrid ? max(field.a, domain) : domain;
     float skin = shellMm > 0.0 ? shellMm : minWall;
     phi = smin(phi, -envelope - skin, blendMm);
-    if (hybrid) phi = max(phi, envelope);
+    if (hybrid) phi = max(phi, field.a);
   }
   if (hasSolid) phi = smin(phi, field.b, blendMm);
-  if (hasVoid) phi = smax(phi, -texture(voidTexture, uvw).r, blendMm);
-  return max(domain, phi);
+  float cutout = hasVoid ? -textureLod(voidTexture, uvw, 0.0).r : 0.0;
+  if (hasVoid) phi = smax(phi, cutout, blendMm);
+  caps = vec3(hybrid && !hasSolid ? field.a : 0.0, cutout, hasSolid ? field.b : 0.0);
+  return phi;
+}
+
+float sceneSdf(vec3 p) {
+  float domain = sdBox(p);
+  float distance, norm;
+  vec3 caps;
+  return max(domain, materialSdf(p, domain, tpms(p * wave), distance, norm, caps));
+}
+
+float boxInterior(vec3 p) {
+  vec3 box = max(-p, p - domainSize);
+  return max(box.x, max(box.y, box.z));
+}
+
+float refineMaterial(vec3 p) {
+  float distance, norm;
+  vec3 caps;
+  return materialSdf(p, boxInterior(p), tpms(p * wave), distance, norm, caps);
 }
 
 vec3 calcNormal(vec3 p) {
@@ -103,8 +130,8 @@ vec3 calcNormal(vec3 p) {
   const vec3 c = vec3(-1.0, 1.0, -1.0);
   const vec3 d = vec3(1.0, 1.0, 1.0);
   float e = 2.0 * epsilon;
-  return normalize(a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
-    + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d));
+  return a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
+    + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d);
 }
 
 float ambientOcclusion(vec3 p, vec3 normal) {
@@ -145,49 +172,81 @@ void main() {
   float t = max(enter, nearPlane);
   if (leave < t) discard;
 
-  float phi = sceneSdf(origin + ray * t);
-  bool boundary = enter >= nearPlane && phi <= epsilon;
+  vec3 absRay = abs(ray);
+  float gradeSlope = dot(gradeSlopes, absRay);
+  float topologySlope = dot(topologySlopes, absRay);
+  float voidSlope = dot(voidSlopes, absRay);
+  float solidSlope = dot(solidSlopes, absRay);
+  float shellSlope = hybrid || shellMm > 0.0 ? max(absRay.x, max(absRay.y, absRay.z)) : 0.0;
+  float otherSlope = max(max(topologySlope, voidSlope), max(shellSlope, solidSlope));
+  bool boundary = false;
+  bool hit = false;
+  bool priorInside = false;
+  float priorT = t;
   vec3 faceNormal = vec3(0.0);
-  if (boundary) {
-    int axis = enters.x == enter ? 0 : enters.y == enter ? 1 : 2;
-    faceNormal[axis] = -sign(ray[axis]);
-  } else {
-    float maxStep = min(cellSizeMm / 10.0, 1.25 * minWall);
-    bool hit = abs(phi) <= epsilon;
-    for (int i = 0; i < ${marchSteps}; ++i) {
-      if (hit || t >= leave) break;
-      float next = min(leave, t + clamp(0.55 * abs(phi), 0.5 * epsilon, maxStep));
-      float nextPhi = sceneSdf(origin + next * ray);
-      if ((phi < 0.0) != (nextPhi < 0.0)) {
-        float lo = t;
-        float hi = next;
-        for (int j = 0; j < 6; ++j) {
-          float mid = 0.5 * (lo + hi);
-          if ((sceneSdf(origin + mid * ray) < 0.0) == (phi < 0.0)) lo = mid;
-          else hi = mid;
-        }
-        t = 0.5 * (lo + hi);
-        hit = true;
-        break;
+  for (int i = 0; i < ${marchSteps}; ++i) {
+    vec3 at = origin + ray * t;
+    vec4 raw = tpms(at * wave);
+    float distance, norm;
+    vec3 caps;
+    float phi = materialSdf(at, boxInterior(at), raw, distance, norm, caps);
+    bool inside = phi < 0.0;
+    // Filtering and shader arithmetic have finite precision. Recover a
+    // bracket if quantization moves the sampled value across the zero set.
+    if (i > 0 && inside != priorInside) {
+      float lo = priorT, hi = t;
+      for (int j = 0; j < 6; ++j) {
+        float mid = 0.5 * (lo + hi);
+        if ((refineMaterial(origin + ray * mid) < 0.0) == priorInside) lo = mid;
+        else hi = mid;
       }
-      t = next;
-      phi = nextPhi;
-      hit = abs(phi) <= epsilon;
+      t = 0.5 * (lo + hi);
+      hit = true;
+      break;
     }
-    if (t >= leave && phi < 0.0) {
-      boundary = true;
+    if (i == 0 && enter >= nearPlane && phi <= 0.0) {
+      int axis = enters.x == enter ? 0 : enters.y == enter ? 1 : 2;
+      faceNormal[axis] = -sign(ray[axis]);
+      boundary = hit = true;
+      break;
+    }
+    if (t >= leave && phi <= 0.0) {
       int axis = leaves.x == leave ? 0 : leaves.y == leave ? 1 : 2;
       faceNormal[axis] = sign(ray[axis]);
-    } else if (!hit) discard;
+      boundary = hit = true;
+      break;
+    }
+    float margin = abs(phi);
+    if (margin <= epsilon) { hit = true; break; }
+    if (t >= leave) break;
+    // Same Taylor and Boolean bounds as the CPU picker.
+    float b = abs(dot(raw.yzw, ray)) + curvature * max(0.0, distance - phi) + gradeSlope * norm;
+    float c = margin * norm;
+    float twiceA = curvature * (phi > 0.0 ? 1.0 + 2.0 * gradeSlope : 1.0);
+    float clear = min(2.0 * c / (b + sqrt(b * b + 2.0 * twiceA * c)), margin / max(otherSlope, 1e-20));
+    clear = max(clear, max(caps.x / max(topologySlope, 1e-20), caps.y / max(voidSlope, 1e-20)));
+    if (hasSolid && phi < 0.0) {
+      float margin = hasVoid ? 0.25 * blendMm : 0.0;
+      float bossStep = (-caps.z - margin) / max(solidSlope, 1e-20);
+      float cutStep = hasVoid ? (-caps.y - margin) / max(voidSlope, 1e-20) : 1e30;
+      clear = max(clear, min(bossStep, cutStep));
+    }
+    float next = min(leave, t + 0.98 * clear);
+    if (next <= t) break;
+    priorInside = inside;
+    priorT = t;
+    t = next;
   }
+  if (!hit) discard;
 
   vec3 p = origin + t * ray;
   bool cut = boundary && dot(faceNormal, domainSize - sectionMax) > 0.0;
   vec3 n = boundary ? faceNormal : calcNormal(p);
+  n = dot(n, n) > 0.0 ? normalize(n) : -ray;
   if (dot(n, ray) > 0.0) n = -n;
   vec3 base = vec3(0.35, 0.43, 0.52);
   if (colorByStress) {
-    float stress = clamp(texture(fieldTexture, p / domainSize).g, 0.0, 1.0) * 4.0;
+    float stress = clamp(textureLod(fieldTexture, p / domainSize, 0.0).g, 0.0, 1.0) * 4.0;
     int band = min(3, int(floor(stress)));
     base = mix(stressPalette[band], stressPalette[band + 1], stress - float(band));
   }
@@ -199,27 +258,31 @@ void main() {
   lit += lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(0.75, 1.52, 1.8), 24.0);
   if (cut) lit = mix(lit, base * vec3(1.64, 1.44, 1.15), 0.76);
   vec4 clip = worldToClip * vec4(p, 1.0);
-  gl_FragDepth = 0.5 + 0.5 * clip.z / clip.w;
+  gl_FragDepth = 0.5 + 0.5 * (clip.z / clip.w);
   fragColor = vec4(lit * ao, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
 `
 
+const textureLimits = new WeakMap<WebGLRenderer, number>()
 export function canRaymarchImplicit(renderer: WebGLRenderer, field: ImplicitField) {
-  const gl = renderer.getContext()
-  if (!('texImage3D' in gl) || typeof gl.texImage3D !== 'function') return false
-  const limit = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) as number
+  let limit = textureLimits.get(renderer)
+  if (limit === undefined) {
+    const gl = renderer.getContext()
+    limit = 'texImage3D' in gl && typeof gl.texImage3D === 'function' ? gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) as number : 0
+    textureLimits.set(renderer, limit)
+  }
   return field.dimensions.every(count => count <= limit)
 }
 
 export function makeImplicitPicker(field: ImplicitField, settings: ImplicitSettings, planes: Plane[]) {
   const evaluate = createImplicitEvaluator(field, settings)
   const epsilon = hitEpsilon(field, settings)
-  const maxStep = Math.min(settings.cellSizeMm / 10, 1.25 * settings.minWallMm)
   const point = new Vector3()
+  const state = { phi: 0, step: 0 }
   return ({ ray, near, far }: Raycaster) => {
-    let enter = -Infinity, leave = far
+    let enter = -Infinity, leave = Infinity
     for (let axis = 0; axis < 3; axis++) {
       const end = planes.find(plane => plane.normal.getComponent(axis) < 0)?.constant ?? field.size[axis]
       const start = ray.origin.getComponent(axis), direction = ray.direction.getComponent(axis)
@@ -233,30 +296,34 @@ export function makeImplicitPicker(field: ImplicitField, settings: ImplicitSetti
       leave = Math.min(leave, Math.max(a, b))
     }
     let distance = Math.max(near, enter)
-    if (distance > leave) return
-    function sdf(at: number) {
-      ray.at(at, point)
-      return evaluate(point.x, point.y, point.z)
+    const end = Math.min(leave, far)
+    if (distance > end) return
+    const sample = evaluate.ray(ray.direction.x, ray.direction.y, ray.direction.z)
+    function at(distance: number) {
+      ray.at(distance, point)
+      sample(point.x, point.y, point.z, state)
+      return state.phi < 0
     }
-    let phi = sdf(distance)
-    if (enter >= near && phi <= epsilon) return { distance, point: point.clone() }
-    for (let i = 0; i <= marchSteps; i++) {
-      if (Math.abs(phi) <= epsilon || (distance === leave && leave < far && phi < 0)) return { distance, point: point.clone() }
-      if (distance >= leave) return
-      const next = Math.min(leave, distance + Math.min(maxStep, Math.max(0.5 * epsilon, 0.55 * Math.abs(phi))))
-      const following = sdf(next)
-      if ((phi < 0) !== (following < 0)) {
-        let lo = distance, hi = next
+    let priorInside = false, previous = distance
+    for (let i = 0; i < marchSteps; i++) {
+      const inside = at(distance)
+      if (i > 0 && inside !== priorInside) {
+        let lo = previous, hi = distance
         for (let j = 0; j < 6; j++) {
-          const mid = (lo + hi) / 2
-          if ((sdf(mid) < 0) === (phi < 0)) lo = mid
+          const mid = 0.5 * (lo + hi)
+          if (at(mid) === priorInside) lo = mid
           else hi = mid
         }
-        const hit = (lo + hi) / 2
+        const hit = 0.5 * (lo + hi)
         return { distance: hit, point: ray.at(hit, point).clone() }
       }
+      if (Math.abs(state.phi) <= epsilon ||
+        (state.phi <= 0 && ((i === 0 && enter >= near) || distance === leave))) return { distance, point: point.clone() }
+      const next = Math.min(end, distance + state.step)
+      if (next <= distance) return
+      priorInside = inside
+      previous = distance
       distance = next
-      phi = following
     }
   }
 }
@@ -272,13 +339,16 @@ function fieldTexture(data: Float32Array, dimensions: ImplicitField['dimensions'
 }
 
 export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
-  const size = new Vector3(...field.size)
-  const texture = fieldTexture(field.rgba, field.dimensions)
-  const cutouts = field.voidSdf && fieldTexture(field.voidSdf, field.dimensions, true)
+  const { dimensions, size: extent } = field
+  const size = new Vector3(...extent)
+  const texture = fieldTexture(field.rgba, dimensions)
+  let cutouts = field.voidSdf && fieldTexture(field.voidSdf, dimensions, true)
   const uniforms = {
     fieldTexture: { value: texture }, voidTexture: { value: cutouts ?? texture },
     domainSize: { value: size }, sectionMax: { value: size.clone() }, worldToClip: { value: new Matrix4() },
     cameraNear: { value: 0 }, wave: { value: 0 }, cellSizeMm: { value: 0 }, minWall: { value: 0 }, maxWall: { value: 0 },
+    curvature: { value: 0 }, gradeSlopes: { value: new Vector3() }, solidSlopes: { value: new Vector3() },
+    topologySlopes: { value: new Vector3() }, voidSlopes: { value: new Vector3() },
     shellMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
     hybrid: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
     colorByStress: { value: false }, stressPalette: { value: implicitStressPalette },
@@ -288,7 +358,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     texture.dispose()
     cutouts?.dispose()
   })
-  const geometry = new BoxGeometry(...field.size)
+  const geometry = new BoxGeometry(...extent)
   geometry.translate(size.x / 2, size.y / 2, size.z / 2)
   const mesh = new Mesh(geometry, material)
   // The proxy has no surface of its own. Picking uses the same CPU scalar field.
@@ -303,17 +373,47 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     uniforms.cameraNear.value = (camera as PerspectiveCamera).near
     material.uniformsNeedUpdate = true
   }
-  return { mesh, update(settings: ImplicitSettings, color: ImplicitColorMode) {
-    uniforms.wave.value = 2 * Math.PI / settings.cellSizeMm
-    uniforms.cellSizeMm.value = settings.cellSizeMm
-    uniforms.minWall.value = settings.minWallMm
-    uniforms.maxWall.value = settings.maxWallMm
-    uniforms.shellMm.value = settings.shellThicknessMm
-    uniforms.blendMm.value = settings.blendMm
-    uniforms.epsilon.value = hitEpsilon(field, settings)
-    uniforms.lattice.value = tpmsTypes.indexOf(settings.lattice)
-    uniforms.driver.value = settings.driver === 'density' ? 0 : settings.driver === 'stress' ? 1 : 2
-    uniforms.hybrid.value = settings.composition === 'hybridCore'
-    uniforms.colorByStress.value = color === 'stress'
-  } }
+  return {
+    mesh,
+    matches(next: ImplicitField) {
+      return extent.every((mm, axis) => mm === next.size[axis] && dimensions[axis] === next.dimensions[axis])
+    },
+    update(next: ImplicitField, settings: ImplicitSettings, color: ImplicitColorMode) {
+      if (next.rgba !== texture.image.data) {
+        texture.image.data = next.rgba
+        texture.needsUpdate = true
+      }
+      if (!next.voidSdf && cutouts) {
+        cutouts.dispose()
+        cutouts = undefined
+      } else if (next.voidSdf && !cutouts) {
+        cutouts = fieldTexture(next.voidSdf, next.dimensions, true)
+      } else if (next.voidSdf && cutouts && next.voidSdf !== cutouts.image.data) {
+        cutouts.image.data = next.voidSdf
+        cutouts.needsUpdate = true
+      }
+      uniforms.voidTexture.value = cutouts ?? texture
+      uniforms.hasSolid.value = next.hasSolid
+      uniforms.hasVoid.value = !!cutouts
+      uniforms.wave.value = 2 * Math.PI / settings.cellSizeMm
+      uniforms.curvature.value = tpmsCurvature[settings.lattice] * uniforms.wave.value
+      uniforms.cellSizeMm.value = settings.cellSizeMm
+      uniforms.minWall.value = settings.minWallMm
+      uniforms.maxWall.value = settings.maxWallMm
+      uniforms.shellMm.value = settings.shellThicknessMm
+      uniforms.blendMm.value = settings.blendMm
+      uniforms.epsilon.value = hitEpsilon(next, settings)
+      uniforms.lattice.value = tpmsTypes.indexOf(settings.lattice)
+      const hybrid = settings.composition === 'hybridCore'
+      const wallRange = 0.5 * (settings.maxWallMm - settings.minWallMm)
+      const driver = wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
+      uniforms.driver.value = driver
+      uniforms.hybrid.value = hybrid
+      uniforms.colorByStress.value = color === 'stress'
+      uniforms.gradeSlopes.value.set(...(driver < 2 ? next.slopes[driver] : next.slopes[0])).multiplyScalar(driver < 2 ? wallRange : 0)
+      uniforms.solidSlopes.value.set(...next.slopes[2]).multiplyScalar(Number(next.hasSolid))
+      uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(hybrid))
+      uniforms.voidSlopes.value.set(...next.slopes[4])
+    },
+  }
 }

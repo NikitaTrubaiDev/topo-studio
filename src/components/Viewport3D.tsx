@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   ACESFilmicToneMapping, ArrowHelper, BackSide, BoxGeometry, BufferAttribute, BufferGeometry, Color, ConeGeometry, CylinderGeometry,
   DirectionalLight, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
@@ -9,14 +9,14 @@ import { brickMasks3D, caseColor3D, caseNumber, forceMagnitude3D, validForceMagn
 import { nodalField3D } from '../solver3d/mesh3d'
 import { cellSize, nodeIndex3D, nodePosition, type Grid3D, type SimpProblem3D } from '../solver3d/types3d'
 import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
-import { sampleImplicitField, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { sampleImplicitField, type ImplicitField, type ImplicitSettings, type Point3 } from '../solver3d/implicitSdf'
 import { createCamera3D, isFitShortcut, type CameraMode3D, type QuickView3D } from './camera3d'
 import { canRaymarchImplicit, implicitStressPalette, makeImplicitPicker, makeImplicitRaymarch, type ImplicitColorMode } from './implicitShader'
-import { requestImplicit3D } from './implicitWorker3D'
+import { useImplicitPreview3D } from './implicitWorker3D'
 import { createSoftwareViewport3D } from './softwareViewport3D'
 import { designDomainMesh3D, firstVisibleMeshHit3D, snapEditNode3D } from './viewportPicking3d'
 import { Tooltip } from './Tooltip'
-import type { FemEvent3D, FemGeometry3D, FemRequest3D, TimedSnapshot3D } from '../workers/protocol3d'
+import type { FemEvent3D, FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, TimedSnapshot3D } from '../workers/protocol3d'
 
 const views = [
   ['iso', 'iso3d', 'hint3dIso'], ['front', 'front3d', 'hint3dFront'], ['top', 'top3d', 'hint3dTop'],
@@ -202,6 +202,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D) {
   observer.observe(canvas)
   return { model, implicitLayer, ghost, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
     raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
+    picker: undefined as ReturnType<typeof makeImplicitPicker> | undefined,
     setImplicitView(value: boolean) {
       if (implicitView === value) return
       implicitView = value
@@ -342,16 +343,14 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   threshold: number
   setThreshold: (value: number) => void
   renderData?: ReturnType<typeof creaseGeometry3D>
-  implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean }
+  implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean; pending: boolean }
   editor: Editor3D
 }) {
   const { t, significant, fixed } = useTranslation()
   const canvas = useRef<HTMLCanvasElement>(null)
   const scene = useRef<ReturnType<typeof setupScene> | null>(null)
   const [failed, setFailed] = useState(false)
-  const [fallback, setFallback] = useState<{
-    field: ImplicitField; settings: ImplicitSettings; surface?: Surface3D; failed?: boolean
-  }>()
+  const [fallbackNeeded, setFallbackNeeded] = useState(false)
   const [cameraMode, setCameraMode] = useState<CameraMode3D>('nx')
   const [showSupports, setShowSupports] = useState(true)
   const [wireframe, setWireframe] = useState(false)
@@ -376,6 +375,20 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const implicitField = implicit?.field
   const implicitSettings = implicit?.settings
   const implicitColor = implicit?.color
+  const sectionMax = useMemo<Point3 | undefined>(() => {
+    if (!sectioned) return
+    const [x, y, z] = sections
+    return [x === 1 ? grid.widthMm : grid.widthMm * (x - 1e-6),
+      y === 1 ? grid.heightMm : grid.heightMm * (y - 1e-6),
+      z === 1 ? grid.depthMm : grid.depthMm * (z - 1e-6)]
+  }, [grid, sections, sectioned])
+  const fallbackRequest = useMemo<ImplicitExportRequest3D | undefined>(() =>
+    active && fallbackNeeded && implicitField && implicitSettings ? {
+      type: 'implicit-mesh', field: implicitField, settings: implicitSettings, resolution: 64, sectionMax,
+    } : undefined, [active, fallbackNeeded, implicitField, implicitSettings, sectionMax])
+  const fallback = useImplicitPreview3D(fallbackRequest)
+  const placeNode = useEffectEvent((node: number) => editor.place(node))
+  const removeNode = useEffectEvent((node: number) => editor.remove(node))
 
   useEffect(() => {
     if (!active || !canvas.current) return
@@ -407,43 +420,47 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
 
   useEffect(() => {
     const current = scene.current
-    if (!current || !implicitField || !current.renderer || !canRaymarchImplicit(current.renderer, implicitField)) return
-    const raymarch = makeImplicitRaymarch(implicitField, current.planes)
-    current.raymarch = raymarch
-    current.implicitLayer.add(raymarch.mesh)
-    return () => {
-      if (scene.current !== current) return
+    if (!current) return
+    const supported = implicitField && current.renderer && canRaymarchImplicit(current.renderer, implicitField)
+    setFallbackNeeded(!!implicitField && !supported)
+    if (current.raymarch && (!implicitView || (implicitField && (!supported || !current.raymarch.matches(implicitField))))) {
+      const { mesh } = current.raymarch
+      mesh.removeFromParent()
+      mesh.geometry.dispose()
+      mesh.material.dispose()
       current.raymarch = undefined
-      disposeGroup(current.implicitLayer)
-      current.render()
     }
-  }, [active, grid, implicitField])
-
-  useEffect(() => {
-    const current = scene.current
-    if (!current?.raymarch || !implicitSettings || !implicitColor) return
-    current.raymarch.update(implicitSettings, implicitColor)
+    if (supported && implicitSettings && implicitColor) {
+      if (!current.raymarch) {
+        current.raymarch = makeImplicitRaymarch(implicitField, current.planes)
+        current.implicitLayer.add(current.raymarch.mesh)
+      }
+      current.raymarch.update(implicitField, implicitSettings, implicitColor)
+    }
+    if (current.raymarch) current.raymarch.mesh.visible = !!supported
     current.render()
-  }, [active, grid, implicitField, implicitSettings, implicitColor])
+  }, [active, grid, implicitView, implicitField, implicitSettings, implicitColor])
 
   useEffect(() => {
     const current = scene.current
-    if (!current || current.raymarch || !implicitField || !implicitSettings) return
-    return requestImplicit3D({ type: 'implicit-mesh', field: implicitField, settings: implicitSettings, resolution: 64 }, event =>
-      setFallback({ field: implicitField, settings: implicitSettings,
-        ...(event.type === 'implicit-mesh' ? { surface: event.surface } : { failed: true }) }))
+    if (!current) return
+    current.picker = current.raymarch?.mesh.visible && implicitField && implicitSettings
+      ? makeImplicitPicker(implicitField, implicitSettings, current.planes) : undefined
   }, [active, grid, implicitField, implicitSettings])
 
   useEffect(() => {
     const current = scene.current
-    if (!current || current.raymarch || !implicitField || !fallback?.surface || fallback.field !== implicitField) return
+    if (!current || current.raymarch || !fallbackNeeded || !fallback || fallback.event.type !== 'implicit-mesh') return
+    const { surface } = fallback.event, { field } = fallback.request
+    if (!implicitField || !field.size.every((mm, axis) => mm === implicitField.size[axis])) return
     const { implicitLayer, planes } = current
-    const skin = surfaceMesh(problem, fallback.surface, sectioned ? planes : [])
+    const matchingSection = fallback.request.type === 'implicit-mesh' && fallback.request.sectionMax === sectionMax
+    const skin = surfaceMesh(problem, surface, sectioned && !matchingSection ? planes : [])
     if (implicitColor === 'stress') {
-      const vertices = fallback.surface.vertices
+      const vertices = surface.vertices
       const colors = new Float32Array(vertices.length), sample = new Float64Array(5), color = new Color()
       for (let i = 0; i < vertices.length; i += 3) {
-        sampleImplicitField(implicitField, vertices[i], vertices[i + 1], vertices[i + 2], sample)
+        sampleImplicitField(field, vertices[i], vertices[i + 1], vertices[i + 2], sample)
         stressColor(color, sample[1]).toArray(colors, i)
       }
       skin.geometry.setAttribute('color', new BufferAttribute(colors, 3))
@@ -451,15 +468,15 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       skin.material.color.set(0xffffff)
     }
     implicitLayer.add(skin)
-    if (sectioned) implicitLayer.add(new Mesh(skin.geometry,
-      new MeshBasicMaterial({ color: '#40566b', side: BackSide, clippingPlanes: planes })))
     current.render()
     return () => {
       if (scene.current !== current) return
-      disposeGroup(implicitLayer)
+      implicitLayer.remove(skin)
+      skin.geometry.dispose()
+      skin.material.dispose()
       current.render()
     }
-  }, [active, grid, implicitField, fallback, implicitColor, problem, sectioned])
+  }, [active, grid, !!implicitField, fallbackNeeded, fallback, implicitColor, problem, sectioned, sectionMax])
 
   useEffect(() => {
     if (!scene.current) return
@@ -534,6 +551,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const current = scene.current
     const element = canvas.current
     if (!current || !element) return
+    const editScene = current
     const { camera, model, implicitLayer, planes, loads, supports, marker, arrow, controls, render } = current
     controls.setEditing(tool !== 'orbit')
     if (tool === 'orbit') { render(); return }
@@ -544,7 +562,6 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const forces = layoutForces(problem)
     const max = forces.reduce((peak, force) => Math.max(peak, force.magnitude), 0)
     let fallback: ReturnType<typeof designDomainMesh3D> | undefined
-    const pickImplicit = current.raymarch && implicitField && implicitSettings && makeImplicitPicker(implicitField, implicitSettings, planes)
     const layer = implicitView ? implicitLayer : model
     function aim(event: MouseEvent) {
       const rect = element!.getBoundingClientRect()
@@ -557,8 +574,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     }
     function snap(event: MouseEvent) {
       aim(event)
-      const hit = pickImplicit ? pickImplicit(ray) : firstVisibleMeshHit3D(ray,
-        layer.children.length ? layer : (fallback ??= designDomainMesh3D(grid, voidMask, sectioned)), planes)
+      const hit = editScene.picker ? editScene.picker(ray) : firstVisibleMeshHit3D(ray,
+        layer.children.some(child => child.visible) ? layer : (fallback ??= designDomainMesh3D(grid, voidMask, sectioned)), planes)
       return hit && snapEditNode3D(grid, hit.point, voidMask, planes)
     }
     function clear() {
@@ -586,7 +603,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     function place(event: MouseEvent) {
       if (event.button !== 0 || event.shiftKey || event.ctrlKey || controls.claimedEditEvent(event)) return
       const snapped = snap(event)
-      if (snapped?.valid) editor.place(snapped.node)
+      if (snapped?.valid) placeNode(snapped.node)
     }
     function remove(event: MouseEvent) {
       event.preventDefault()
@@ -594,12 +611,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       const overlay = tool === 'load' ? loads : supports
       if (!overlay.visible) return
       aim(event)
-      const occlusion = tool === 'support' ? (pickImplicit ? pickImplicit(ray) : firstVisibleMeshHit3D(ray, layer, planes))?.distance : undefined
+      const occlusion = tool === 'support' ? (editScene.picker ? editScene.picker(ray) : firstVisibleMeshHit3D(ray, layer, planes))?.distance : undefined
       const hit = firstVisibleMeshHit3D(ray, overlay, planes, occlusion)
       if (hit?.instanceId === undefined) return
       const force = forces[hit.instanceId]
-      if (tool === 'support') editor.remove(problem.supports[hit.instanceId].node)
-      else if (force?.caseId === editor.caseId) editor.remove(force.node)
+      if (tool === 'support') removeNode(problem.supports[hit.instanceId].node)
+      else if (force?.caseId === editor.caseId) removeNode(force.node)
     }
     element.addEventListener('pointermove', hover)
     element.addEventListener('pointerleave', clear)
@@ -614,7 +631,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       fallback?.geometry.dispose()
       fallback?.material.dispose()
     }
-  }, [active, editor, grid, implicitView, implicitField, implicitSettings, problem, sectioned, tool, voidMask])
+  }, [active, editor.caseId, editor.force, grid, implicitView, problem, sectioned, tool, voidMask])
 
   function orient(value: QuickView3D) { scene.current?.controls.fit(value) }
 
@@ -648,8 +665,9 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         </div>
         <p id="camera-hint-3d" className="camera-hint-3d">{t(tool === 'load' ? 'hint3dPlaceLoad' : tool === 'support' ? 'hint3dPlaceSupport' : cameraMode === 'nx' ? 'nxHint3d' : 'standardHint3d')}</p>
         {failed && <p role="alert" className="viewport-notice-3d">{t('webglError3d')}</p>}
-        {implicitView && !failed && (implicit?.failed || (fallback?.field === implicitField &&
-          fallback?.settings === implicitSettings && fallback?.failed)) &&
+        {implicitView && !failed && (implicit?.pending || (fallbackRequest && !fallback)) &&
+          <p role="status" className="viewport-notice-3d">{t('computingImplicitPreview3d')}</p>}
+        {implicitView && !failed && (implicit?.failed || (fallback?.request === fallbackRequest && fallback?.event.type === 'error')) &&
           <p role="alert" className="viewport-notice-3d">{t('implicitPreviewError3d')}</p>}
         {!failed && !implicitView && (femView ? mode !== 'auto' && density && !density.some(value => value >= femThreshold)
           : surface && !surface.triangles.length) &&
@@ -684,10 +702,10 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
             aria-valuetext={fixed(threshold, 2)} onChange={event => setThreshold(event.target.valueAsNumber)} />
         </div>}
         <div className="overlay-controls" role="group" aria-label={t('overlays')}>
-          <Tooltip message="hint3dMeshWireframe"><label><input type="checkbox" checked={wireframe} onChange={event => {
+          {!implicitView && <Tooltip message="hint3dMeshWireframe"><label><input type="checkbox" checked={wireframe} onChange={event => {
             setWireframe(event.target.checked)
             if (event.target.checked && !femView) setMode('voxels')
-          }} />{t('meshWireframe3d')}</label></Tooltip>
+          }} />{t('meshWireframe3d')}</label></Tooltip>}
           <Tooltip message="hint3dGhost"><label><input type="checkbox" checked={showGhost}
             onChange={event => setShowGhost(event.target.checked)} />{t('removedGhost3d')}</label></Tooltip>
           {showGhost && <Tooltip message="hint3dGhostOpacity"><label>{t('ghostOpacity3d')}

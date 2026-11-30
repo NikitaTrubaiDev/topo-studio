@@ -9,20 +9,27 @@ export type ImplicitExportResolution = typeof implicitExportResolutions[number]
 const triangleBudget = 600_000
 
 /** Extract the zero set on an approximately isotropic, air-padded grid in mm. */
-export function extractImplicitSurface(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution) {
+export function extractImplicitSurface(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution,
+  sectionMax = field.size) {
   if (!implicitExportResolutions.includes(resolution)) throw new RangeError('Unsupported implicit voxel resolution')
+  if (sectionMax.some(span => span <= 0)) return { vertices: new Float64Array(), triangles: new Uint32Array() }
   const evaluate = createImplicitEvaluator(field, settings)
   const longest = Math.max(...field.size)
-  const cells = field.size.map(span => Math.max(3, Math.ceil(resolution * (span / longest))))
-  const pitch = field.size.map((span, axis) => span / cells[axis])
+  const cells = sectionMax.map(span => Math.max(3, Math.ceil(resolution * (span / longest))))
+  const pitch = sectionMax.map((span, axis) => span / cells[axis])
   const [nx, ny, nz] = cells.map(n => n + 2)
   const strides: Point3 = [1, nx, nx * ny]
   const samples = new Float32Array(nx * ny * nz)
   const coordinate = (axis: number, offset: number) =>
-    offset - 0.5 === cells[axis] ? field.size[axis] : (offset - 0.5) * pitch[axis]
+    offset - 0.5 === cells[axis] ? sectionMax[axis] : (offset - 0.5) * pitch[axis]
+  const coordinates = [nx, ny, nz].map((length, axis) => Float64Array.from({ length }, (_, i) => coordinate(axis, i)))
+  const sample = evaluate.grid(coordinates)
+  const clipped = sectionMax !== field.size
   const epsilon = longest * 1e-8
   for (let z = 0, i = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
-    const phi = evaluate(coordinate(0, x), coordinate(1, y), coordinate(2, z))
+    let phi = sample(x, y, z)
+    if (clipped) phi = Math.max(phi, coordinates[0][x] - sectionMax[0],
+      coordinates[1][y] - sectionMax[1], coordinates[2][z] - sectionMax[2])
     if (!Number.isFinite(phi)) throw new RangeError('Non-finite implicit SDF')
     samples[i] = phi < 0 ? Math.max(epsilon, -phi) : -Math.max(epsilon, phi)
   }
@@ -34,7 +41,7 @@ export function extractImplicitSurface(field: ImplicitField, settings: ImplicitS
     // is on that plane. Otherwise find the crossing on the in-domain half.
     const point: Point3 = [coordinate(0, lo % nx), coordinate(1, Math.floor(lo / nx) % ny),
       coordinate(2, Math.floor(lo / strides[2]))]
-    point[axis] = low ? 0 : field.size[axis]
+    point[axis] = low ? 0 : sectionMax[axis]
     if (evaluate(...point) <= 0) return 0.5
     let inside = low ? 1 : 0, outside = 0.5
     for (let step = 0; step < 10; step++) {
@@ -44,7 +51,7 @@ export function extractImplicitSurface(field: ImplicitField, settings: ImplicitS
       else outside = mid
     }
     return (inside + outside) / 2
-  })
+  }, undefined, true)
 }
 
 export function prepareImplicitExport(field: ImplicitField, settings: ImplicitSettings, resolution: ImplicitExportResolution) {

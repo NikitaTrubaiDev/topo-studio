@@ -24,6 +24,10 @@ const faces = [
   [[0, 1, 5, 4], [0, 9, 4, 8]], [[2, 6, 7, 3], [11, 6, 10, 2]],
   [[0, 4, 6, 2], [8, 7, 11, 3]], [[1, 3, 7, 5], [1, 10, 5, 9]],
 ] as const
+const edgeFaces = new Uint8Array(edges.length)
+faces.forEach(([, faceEdges], face) => {
+  for (const edge of faceEdges) edgeFaces[edge] |= 1 << face
+})
 
 /**
  * March the cube edges, resolve ambiguous faces bilinearly, and triangulate each
@@ -74,13 +78,14 @@ function marchCubes(density: ArrayLike<number>, grid: Grid3D, threshold: number,
 export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: number, ny: number, nz: number,
   triangleBudget: number, coordinate: (axis: number, offset: number) => number,
   crossing?: (lo: number, hi: number, fraction: number, axis: number) => number,
-  prescribed?: Uint8Array): Surface3D {
+  prescribed?: Uint8Array, compactQuads = false): Surface3D {
   const area = nx * ny
   const vertexCache = new Int32Array(field.length * 3).fill(-1)
   const vertices: number[] = [], triangles: number[] = []
   const pinned: number[] = []
   const ids = new Int32Array(8), next = new Int8Array(12), cuts = new Int8Array(4)
   const loop: number[] = []
+  const loopEdges = new Uint8Array(edges.length)
 
   function vertex(edge: number, x: number, y: number, z: number) {
     const [a, b] = edges[edge]
@@ -105,9 +110,10 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
     const base = (z * ny + y) * nx + x
     ids[0] = base; ids[1] = base + 1; ids[2] = base + nx; ids[3] = base + nx + 1
     ids[4] = base + area; ids[5] = base + area + 1; ids[6] = base + area + nx; ids[7] = base + area + nx + 1
-    let inside = 0
-    for (const id of ids) if (field[id] > 0) inside++
-    if (inside === 0 || inside === 8) continue
+    const positive = field[base] > 0
+    if ((field[ids[1]] > 0) === positive && (field[ids[2]] > 0) === positive &&
+      (field[ids[3]] > 0) === positive && (field[ids[4]] > 0) === positive &&
+      (field[ids[5]] > 0) === positive && (field[ids[6]] > 0) === positive && (field[ids[7]] > 0) === positive) continue
     next.fill(-1)
 
     for (const [corners, faceEdges] of faces) {
@@ -134,21 +140,35 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
       }
     }
 
+    let crossings = 0
+    if (compactQuads) for (const link of next) if (link >= 0) crossings++
     for (let edge = 0; edge < next.length; edge++) {
       if (next[edge] < 0) continue
       loop.length = 0
       let current = edge
       do {
+        loopEdges[loop.length] = current
         loop.push(vertex(current, x, y, z))
         const following = next[current]
         next[current] = -1
         current = following
       } while (current !== edge)
-      if (triangles.length / 3 + (loop.length === 3 ? 1 : loop.length) > triangleBudget) {
+      // A single quad can use a diagonal when its endpoints do not share a
+      // cube face. Neighboring cubes then still share only contour edges.
+      let diagonal = -1
+      if (crossings === 4 && loop.length === 4) {
+        if (!(edgeFaces[loopEdges[0]] & edgeFaces[loopEdges[2]])) diagonal = 0
+        else if (!(edgeFaces[loopEdges[1]] & edgeFaces[loopEdges[3]])) diagonal = 1
+      }
+      const added = loop.length === 3 ? 1 : diagonal >= 0 ? 2 : loop.length
+      if (triangles.length / 3 + added > triangleBudget) {
         throw new CadTriangleBudgetError('CAD surface exceeds the triangle budget')
       }
       if (loop.length === 3) {
         triangles.push(loop[0], loop[1], loop[2])
+      } else if (diagonal >= 0) {
+        const a = loop[diagonal], b = loop[(diagonal + 1) % 4], c = loop[diagonal + 2], d = loop[(diagonal + 3) % 4]
+        triangles.push(a, b, c, a, c, d)
       } else {
         // An interior fan vertex keeps face diagonals local to their own cube.
         const center = vertices.length / 3

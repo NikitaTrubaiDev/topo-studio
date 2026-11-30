@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ImplicitFieldInput } from '../solver3d/implicitSdf'
 import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D } from '../workers/protocol3d'
 
@@ -25,16 +25,16 @@ export function requestImplicit3D(request: ImplicitExportRequest3D, receive: (ev
   }
 }
 
-/** Keep one field pack in flight and coalesce incoming solve frames into the latest request. */
-export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
-  const submit = useRef<(input: ImplicitFieldInput) => void>(undefined)
-  const [latest, setLatest] = useState<{ input: ImplicitFieldInput; event: ImplicitWorkerEvent3D }>()
-  const enabled = !!input
+/** Keep one job in flight and coalesce updates into the latest request. */
+export function useImplicitPreview3D<Request extends ImplicitFieldRequest3D | ImplicitExportRequest3D>(request: Request | undefined) {
+  const submit = useRef<(request: Request) => void>(undefined)
+  const [latest, setLatest] = useState<{ request: Request; event: ImplicitWorkerEvent3D }>()
+  const enabled = !!request
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) { setLatest(undefined); return }
     let worker: Worker | undefined
-    let pending: ImplicitFieldInput | undefined, inFlight: ImplicitFieldInput | undefined
+    let pending: Request | undefined, inFlight: Request | undefined
     let failed = false
     function next() {
       if (!pending || inFlight) return
@@ -42,7 +42,7 @@ export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
       pending = undefined
       if (!failed && worker) {
         try {
-          worker.postMessage({ type: 'implicit-field', input: inFlight } satisfies ImplicitFieldRequest3D)
+          worker.postMessage(inFlight)
           return
         } catch {
           failed = true
@@ -52,7 +52,7 @@ export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
     }
     function complete(event: ImplicitWorkerEvent3D) {
       if (!inFlight) return
-      setLatest({ input: inFlight, event })
+      setLatest({ request: inFlight, event })
       inFlight = undefined
       next()
     }
@@ -74,13 +74,16 @@ export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
     }
   }, [enabled])
 
-  useEffect(() => {
-    if (input) submit.current?.(input)
-  }, [input])
+  useEffect(() => { if (request) submit.current?.(request) }, [request])
+  return latest
+}
 
-  const source = latest?.input
+export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
+  const request = useMemo<ImplicitFieldRequest3D | undefined>(() => input && { type: 'implicit-field', input }, [input])
+  const latest = useImplicitPreview3D(request)
+  const source = latest?.request.input
   const compatible = input && source && input.grid === source.grid && input.elementType === source.elementType &&
-    input.mesh === source.mesh && input.passive === source.passive && input.threshold === source.threshold
+    input.mesh === source.mesh && input.passive === source.passive
   return {
     field: compatible && latest.event.type === 'implicit-field' ? latest.event.field : undefined,
     current: !!input && source === input,

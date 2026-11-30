@@ -3,13 +3,14 @@
 import { creaseGeometry3D } from '../solver3d/surface3d'
 import { CadTriangleBudgetError, prepareCadSurface3D, prepareSurface3D } from '../solver3d/marchingCubes'
 import { elementSurface3D } from '../solver3d/mesh3d'
-import { buildImplicitField } from '../solver3d/implicitSdf'
+import { createImplicitFieldBuilder } from '../solver3d/implicitSdf'
 import { extractImplicitSurface, prepareImplicitExport } from '../solver3d/implicitExport'
 import type {
   FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, SurfaceRequest3D,
 } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
+const buildImplicitField = createImplicitFieldBuilder()
 
 scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | ImplicitFieldRequest3D | ImplicitExportRequest3D>) => {
   if ('type' in data && data.type !== 'fem') {
@@ -19,7 +20,7 @@ scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | Impl
         const field = buildImplicitField(data.input)
         send({ type: data.type, field }, [field.rgba.buffer, ...(field.voidSdf ? [field.voidSdf.buffer] : [])])
       } else if (data.type === 'implicit-mesh') {
-        const surface = extractImplicitSurface(data.field, data.settings, data.resolution)
+        const surface = extractImplicitSurface(data.field, data.settings, data.resolution, data.sectionMax)
         send({ type: data.type, surface }, [surface.vertices.buffer, surface.triangles.buffer])
       } else {
         const result = prepareImplicitExport(data.field, data.settings, data.resolution)

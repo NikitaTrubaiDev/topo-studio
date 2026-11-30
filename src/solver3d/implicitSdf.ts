@@ -27,12 +27,14 @@ export interface ImplicitField {
   voidSdf?: Float32Array
   hasSolid: boolean
   stressReference: number
+  /** Per-axis slope bounds of the packed trilinear channels, in mm coordinates. */
+  slopes: [Point3, Point3, Point3, Point3, Point3]
 }
 
 export interface ImplicitFieldInput {
   grid: Grid3D
   elementType: ElementType3D
-  mesh?: AdaptiveMesh3D
+  mesh?: Pick<AdaptiveMesh3D, 'dimensions' | 'volumes' | 'leafOffsets' | 'owners'>
   density: ArrayLike<number>
   stress?: ArrayLike<number>
   stressReference?: number
@@ -65,6 +67,11 @@ export const smax = (a: number, b: number, k: number) => -smin(-a, -b, k)
 export function tpmsValueGradient(type: TpmsType, x: number, y: number, z: number, out: Float64Array) {
   const sx = Math.sin(x), sy = Math.sin(y), sz = Math.sin(z)
   const cx = Math.cos(x), cy = Math.cos(y), cz = Math.cos(z)
+  tpmsFromTrig(type, sx, sy, sz, cx, cy, cz, out)
+}
+
+function tpmsFromTrig(type: TpmsType, sx: number, sy: number, sz: number,
+  cx: number, cy: number, cz: number, out: Float64Array) {
   switch (type) {
     case 'gyroid':
       out[0] = sx * cy + sy * cz + sz * cx
@@ -98,6 +105,13 @@ export function tpmsValueGradient(type: TpmsType, x: number, y: number, z: numbe
 
 export const tpmsGradientFloor = 0.35
 
+// Uniform bounds on the phase Hessian's spectral norm, by maximum absolute row
+// sum. Diamond can be written sin(x) cos(y-z) + cos(x) sin(y+z), so each
+// second partial is bounded by sqrt(2).
+export const tpmsCurvature: Record<TpmsType, number> = {
+  gyroid: 4, schwarzP: 1, diamond: 4.25, lidinoid: 16,
+}
+
 /** Hardware matches the same cell-centered, clamp-to-edge interpolation. */
 export function sampleImplicitField(field: ImplicitField, x: number, y: number, z: number, out = new Float64Array(5)) {
   const [nx, ny, nz] = field.dimensions
@@ -124,26 +138,113 @@ function trilinear(a: Float32Array, i: number, dx: number, dy: number, dz: numbe
 export function createImplicitEvaluator(field: ImplicitField, settings: ImplicitSettings) {
   const wave = 2 * Math.PI / settings.cellSizeMm
   const { lattice, driver, minWallMm, maxWallMm, composition, shellThicknessMm, blendMm } = settings
+  if (!Number.isFinite(wave) || wave <= 0 || ![minWallMm, maxWallMm, shellThicknessMm, blendMm].every(Number.isFinite) ||
+    minWallMm <= 0 || maxWallMm < minWallMm || shellThicknessMm < 0 || blendMm < 0) {
+    throw new RangeError('Invalid implicit lattice settings')
+  }
   const hybrid = composition === 'hybridCore'
   const sample = new Float64Array(5), tpms = new Float64Array(4)
-  return (x: number, y: number, z: number) => {
-    sampleImplicitField(field, x, y, z, sample)
-    tpmsValueGradient(lattice, wave * x, wave * y, wave * z, tpms)
-    const gx = tpms[1], gy = tpms[2], gz = tpms[3]
-    const grade = driver === 'density' ? sample[0] : driver === 'stress' ? sample[1] : 0.5
-    const norm = Math.max(Math.sqrt(gx * gx + gy * gy + gz * gz), tpmsGradientFloor)
-    let phi = Math.abs(tpms[0]) / (wave * norm) - 0.5 * mix(minWallMm, maxWallMm, grade)
-    const domain = sdBox(x, y, z, field.size)
+  const gradeChannel = minWallMm === maxWallMm || driver === 'uniform' ? undefined : driver === 'density' ? 0 : 1
+  const skin = shellThicknessMm > 0 ? shellThicknessMm : minWallMm
+  const useField = gradeChannel !== undefined || hybrid || field.hasSolid || !!field.voidSdf
+  function compose(domain: number, phi: number) {
     if (hybrid || shellThicknessMm > 0) {
-      const envelope = hybrid ? sample[3] : domain
-      const skin = shellThicknessMm > 0 ? shellThicknessMm : minWallMm
+      const envelope = hybrid ? Math.max(sample[3], domain) : domain
       phi = smin(phi, -envelope - skin, blendMm)
-      if (hybrid) phi = Math.max(phi, envelope)
+      if (hybrid) phi = Math.max(phi, sample[3])
     }
     if (field.hasSolid) phi = smin(phi, sample[2], blendMm)
     if (field.voidSdf) phi = smax(phi, -sample[4], blendMm)
-    return Math.max(domain, phi)
+    return phi
   }
+  function sheet() {
+    const gx = tpms[1], gy = tpms[2], gz = tpms[3]
+    const norm = Math.max(Math.sqrt(gx * gx + gy * gy + gz * gz), tpmsGradientFloor)
+    const distance = Math.abs(tpms[0]) / (wave * norm)
+    const halfWall = 0.5 * mix(minWallMm, maxWallMm, gradeChannel === undefined ? 0.5 : sample[gradeChannel])
+    return distance - halfWall
+  }
+  function evaluate(x: number, y: number, z: number) {
+    if (useField) sampleImplicitField(field, x, y, z, sample)
+    tpmsValueGradient(lattice, wave * x, wave * y, wave * z, tpms)
+    const domain = sdBox(x, y, z, field.size)
+    return Math.max(domain, compose(domain, sheet()))
+  }
+  return Object.assign(evaluate, {
+    /** The march interval clips the box independently of the material. */
+    ray(dx: number, dy: number, dz: number) {
+      const absX = Math.abs(dx), absY = Math.abs(dy), absZ = Math.abs(dz)
+      const slope = ([x, y, z]: Point3) => x * absX + y * absY + z * absZ
+      const gradeSlope = gradeChannel === undefined ? 0 : 0.5 * (maxWallMm - minWallMm) * slope(field.slopes[gradeChannel])
+      const solidSlope = field.hasSolid ? slope(field.slopes[2]) : 0
+      const topologySlope = hybrid ? slope(field.slopes[3]) : 0
+      const voidSlope = field.voidSdf ? slope(field.slopes[4]) : 0
+      const otherSlope = Math.max(solidSlope, topologySlope, voidSlope,
+        hybrid || shellThicknessMm > 0 ? Math.max(absX, absY, absZ) : 0)
+      const curvature = tpmsCurvature[lattice] * wave
+      return (x: number, y: number, z: number, state: { phi: number; step: number }) => {
+        if (useField) sampleImplicitField(field, x, y, z, sample)
+        tpmsValueGradient(lattice, wave * x, wave * y, wave * z, tpms)
+        const gx = tpms[1], gy = tpms[2], gz = tpms[3]
+        const norm = Math.max(Math.sqrt(gx * gx + gy * gy + gz * gz), tpmsGradientFloor)
+        const distance = Math.abs(tpms[0]) / (wave * norm)
+        const halfWall = 0.5 * mix(minWallMm, maxWallMm, gradeChannel === undefined ? 0.5 : sample[gradeChannel])
+        const domain = hybrid || shellThicknessMm > 0
+          ? Math.max(-x, x - field.size[0], -y, y - field.size[1], -z, z - field.size[2]) : 0
+        const phi = compose(domain, distance - halfWall)
+        const margin = Math.abs(phi)
+        // Solve a*r² + b*r <= margin*norm. Taylor bounds the raw function
+        // change, and the Hessian bounds the change in its clamped gradient
+        // norm. Monotone smooth Booleans preserve the largest one-sided
+        // variation. In air only a decrease in the sheet can cause a hit.
+        const b = Math.abs(gx * dx + gy * dy + gz * dz) + curvature * Math.max(0, distance - phi) + gradeSlope * norm
+        const c = margin * norm
+        const twiceA = curvature * (phi > 0 ? 1 + 2 * gradeSlope : 1)
+        const sheetStep = c === 0 ? 0 : 2 * c / (b + Math.sqrt(b * b + 2 * twiceA * c))
+        let step = Math.min(sheetStep, margin / Math.max(otherSlope, 1e-20))
+        // These hard inequalities independently certify empty space.
+        if (hybrid && !field.hasSolid && sample[3] > 0) step = Math.max(step, sample[3] / Math.max(topologySlope, 1e-20))
+        if (field.voidSdf && sample[4] < 0) step = Math.max(step, -sample[4] / Math.max(voidSlope, 1e-20))
+        if (field.hasSolid && phi < 0) {
+          // A boss is solid independently of the sheet or skin. Smooth
+          // subtraction can add at most blend/4 to the larger input.
+          const clearance = field.voidSdf ? blendMm / 4 : 0
+          const bossStep = (-sample[2] - clearance) / Math.max(solidSlope, 1e-20)
+          const cutStep = field.voidSdf ? (sample[4] - clearance) / Math.max(voidSlope, 1e-20) : Infinity
+          step = Math.max(step, Math.min(bossStep, cutStep))
+        }
+        state.phi = phi
+        state.step = step * 0.98
+      }
+    },
+    grid(coordinates: readonly Float64Array[]) {
+      const [nx, ny] = field.dimensions
+      const strides = [1, nx, nx * ny]
+      const [tx, ty, tz] = coordinates.map((points, axis) => {
+        const n = field.dimensions[axis], stride = strides[axis], size = field.size[axis]
+        return Array.from(points, mm => {
+          const coord = Math.max(0, Math.min(n - 1, mm * n / size - 0.5))
+          const lo = Math.floor(coord)
+          return { sin: Math.sin(wave * mm), cos: Math.cos(wave * mm), lo: lo * stride,
+            step: lo < n - 1 ? stride : 0, fraction: coord - lo }
+        })
+      })
+      const [xs, ys, zs] = coordinates
+      return (x: number, y: number, z: number) => {
+        const px = xs[x], py = ys[y], pz = zs[z], a = tx[x], b = ty[y], c = tz[z]
+        const lo = a.lo + b.lo + c.lo
+        const dx = a.step, dy = b.step, dz = c.step
+        const fx = a.fraction, fy = b.fraction, fz = c.fraction
+        if (gradeChannel !== undefined) sample[gradeChannel] = trilinear(field.rgba, 4 * lo + gradeChannel, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
+        if (hybrid) sample[3] = trilinear(field.rgba, 4 * lo + 3, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
+        if (field.hasSolid) sample[2] = trilinear(field.rgba, 4 * lo + 2, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
+        if (field.voidSdf) sample[4] = trilinear(field.voidSdf, lo, dx, dy, dz, fx, fy, fz)
+        tpmsFromTrig(lattice, a.sin, b.sin, c.sin, a.cos, b.cos, c.cos, tpms)
+        const domain = sdBox(px, py, pz, field.size)
+        return Math.max(domain, compose(domain, sheet()))
+      }
+    }
+  })
 }
 
 export function evaluateImplicitSdf(field: ImplicitField, settings: ImplicitSettings, x: number, y: number, z: number) {
@@ -160,10 +261,10 @@ function halfFloat(value: number) {
 /** Nearest interface approximation in mm, with exact axial crossing fractions at adjoining centers. */
 function signedField(values: Float32Array, levels: Point3, pitch: Point3, iso: number, far: number) {
   const count = values.length
-  const inside = Uint8Array.from(values, value => Number(value >= iso))
-  const output = new Float32Array(count)
-  if (!inside.some(Boolean)) return output.fill(far)
-  if (inside.every(Boolean)) return output.fill(-far)
+  const inside = new Uint8Array(count), output = new Float32Array(count)
+  let occupied = 0
+  for (let i = 0; i < count; i++) occupied += inside[i] = Number(values[i] >= iso)
+  if (occupied === 0 || occupied === count) return output.fill(occupied ? -far : far)
 
   const distance = new Float64Array(count)
   const sites = new Int32Array(count)
@@ -226,7 +327,29 @@ function signedField(values: Float32Array, levels: Point3, pitch: Point3, iso: n
   return output
 }
 
-export function buildImplicitField({ grid, elementType, mesh, density, stress, stressReference, passive, threshold }: ImplicitFieldInput): ImplicitField {
+type CachedImplicitMasks = {
+  size: Point3; dimensions: Point3; bricks: Point3
+  passive?: PassiveMasks
+  bossSdf?: Float32Array
+  voidSdf?: Float32Array
+}
+
+/** Retain the stable passive distance transforms between frames in one worker. */
+export function createImplicitFieldBuilder() {
+  const cache: { masks?: CachedImplicitMasks } = {}
+  return (input: ImplicitFieldInput) => packImplicitField(input, cache)
+}
+
+function sameMask(a?: Uint8Array, b?: Uint8Array) {
+  return a === b || !!a && !!b && a.length === b.length && a.every((value, i) => value === b[i])
+}
+
+export function buildImplicitField(input: ImplicitFieldInput): ImplicitField {
+  return packImplicitField(input)
+}
+
+function packImplicitField({ grid, elementType, mesh, density, stress, stressReference, passive, threshold }: ImplicitFieldInput,
+  cache?: { masks?: CachedImplicitMasks }): ImplicitField {
   const size: Point3 = [grid.widthMm, grid.heightMm, grid.depthMm]
   const bricks: Point3 = [grid.nelx, grid.nely, grid.nelz]
   if (elementType === 'adaptiveTet4' && !mesh) throw new RangeError('Adaptive Tet4 field requires its mesh')
@@ -242,9 +365,18 @@ export function buildImplicitField({ grid, elementType, mesh, density, stress, s
   let peak = stressReference && Number.isFinite(stressReference) && stressReference > 0 ? stressReference : 0
   if (!peak && stress) for (let i = 0; i < stress.length; i++) if (Number.isFinite(stress[i])) peak = Math.max(peak, stress[i])
   const rho = new Float32Array(count), normalizedStress = new Float32Array(count)
-  const solid = new Float32Array(count), voidMask = new Float32Array(count)
+  const cached = cache?.masks
+  const sameGeometry = cached && size.every((mm, axis) => mm === cached.size[axis] &&
+    dimensions[axis] === cached.dimensions[axis] && bricks[axis] === cached.bricks[axis])
+  const reuseBoss = sameGeometry && sameMask(passive?.solid, cached?.passive?.solid) && sameMask(passive?.void, cached?.passive?.void)
+  const reuseVoid = sameGeometry && sameMask(passive?.void, cached?.passive?.void)
+  const solid = !reuseBoss && passive?.solid?.some(Boolean) ? new Float32Array(count) : undefined
+  const voidMask = !reuseVoid && passive?.void?.some(Boolean) ? new Float32Array(count) : undefined
   const stressAt = (i: number) => stress && peak && Number.isFinite(stress[i]) ? Math.max(0, stress[i]) / peak : 0
-  function restrict(start: number, end: number) {
+  const tets = elementType === 'tet4' ? 5 : 1
+  const restricted = adaptive ? new Float64Array(2 * (adaptive.leafOffsets.length - 1)) : undefined
+  function restrict(start: number, end: number, values: Float64Array | Float32Array, stressValues: Float64Array | Float32Array,
+    index: number, stressIndex: number) {
     let mass = 0, weightedStress = 0, total = 0
     for (let e = start; e < end; e++) {
       if (!Number.isFinite(density[e])) throw new RangeError('Non-finite implicit density')
@@ -253,35 +385,61 @@ export function buildImplicitField({ grid, elementType, mesh, density, stress, s
       weightedStress += weight * stressAt(e)
       total += weight
     }
-    return [clamp01(mass / total), clamp01(weightedStress / total)]
+    values[index] = clamp01(mass / total)
+    stressValues[stressIndex] = clamp01(weightedStress / total)
   }
   // Adaptive voxels use the volume average of their owning octree leaf,
   // preserving the refinement scale instead of averaging to the base bricks.
-  const leaves = adaptive?.leaves.map((_, i) => restrict(adaptive.leafOffsets[i], adaptive.leafOffsets[i + 1]))
-  const tets = elementType === 'tet4' ? 5 : 1
+  if (adaptive && restricted) for (let i = 0; i < adaptive.leafOffsets.length - 1; i++) {
+    restrict(adaptive.leafOffsets[i], adaptive.leafOffsets[i + 1], restricted, restricted, 2 * i, 2 * i + 1)
+  }
   for (let z = 0, i = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
-    const brick = (Math.floor(z * bricks[2] / nz) * bricks[1] + Math.floor(y * bricks[1] / ny)) * bricks[0]
-      + Math.floor(x * bricks[0] / nx)
-    const [value, stressValue] = adaptive && leaves ? leaves[adaptive.owners[i]] : restrict(i * tets, (i + 1) * tets)
+    const brick = adaptive ? (Math.floor(z * bricks[2] / nz) * bricks[1] + Math.floor(y * bricks[1] / ny)) * bricks[0]
+      + Math.floor(x * bricks[0] / nx) : i
+    if (adaptive && restricted) {
+      const leaf = adaptive.owners[i]
+      rho[i] = restricted[2 * leaf]
+      normalizedStress[i] = restricted[2 * leaf + 1]
+    } else {
+      restrict(i * tets, (i + 1) * tets, rho, normalizedStress, i, i)
+    }
     const cut = Boolean(passive?.void?.[brick]), boss = !cut && Boolean(passive?.solid?.[brick])
-    solid[i] = Number(boss)
-    voidMask[i] = Number(cut)
-    rho[i] = cut ? 0 : boss ? 1 : value
-    normalizedStress[i] = cut ? 0 : stressValue
+    if (solid) solid[i] = Number(boss)
+    if (voidMask) voidMask[i] = Number(cut)
+    if (cut || boss) rho[i] = Number(boss)
+    if (cut) normalizedStress[i] = 0
   }
   const far = halfFloat(Math.hypot(...size))
-  const hasSolid = solid.some(Boolean)
-  const bossSdf = signedField(solid, dimensions, pitch, 0.5, far)
-  const voidSdf = voidMask.some(Boolean) ? signedField(voidMask, dimensions, pitch, 0.5, far) : undefined
+  const bossSdf = reuseBoss ? cached?.bossSdf : solid?.some(Boolean) ? signedField(solid, dimensions, pitch, 0.5, far) : undefined
+  const voidSdf = reuseVoid ? cached?.voidSdf : voidMask ? signedField(voidMask, dimensions, pitch, 0.5, far) : undefined
+  if (cache && (!reuseBoss || !reuseVoid)) {
+    cache.masks = { size, dimensions, bricks, passive: { solid: passive?.solid?.slice(),
+      void: passive?.void?.slice() }, bossSdf, voidSdf }
+  }
   const topology = signedField(rho, dimensions, pitch, threshold, far)
   const rgba = new Float32Array(4 * count)
   for (let i = 0; i < count; i++) {
     rgba[4 * i] = halfFloat(rho[i])
     rgba[4 * i + 1] = halfFloat(normalizedStress[i])
-    rgba[4 * i + 2] = bossSdf[i]
+    rgba[4 * i + 2] = bossSdf?.[i] ?? far
     rgba[4 * i + 3] = topology[i]
   }
-  return { size, dimensions, rgba, voidSdf, hasSolid, stressReference: peak }
+  const slopes: ImplicitField['slopes'] = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+  const strides = [1, nx, nx * ny]
+  for (let axis = 0; axis < 3; axis++) {
+    const stride = strides[axis], length = dimensions[axis], block = stride * length
+    for (let start = 0; start < count; start += block) {
+      for (let i = start; i < start + block - stride; i++) {
+        const a = 4 * i, b = a + 4 * stride
+        for (let channel = 0; channel < 4; channel++) {
+          slopes[channel][axis] = Math.max(slopes[channel][axis], Math.abs(rgba[b + channel] - rgba[a + channel]))
+        }
+        if (voidSdf) slopes[4][axis] = Math.max(slopes[4][axis], Math.abs(voidSdf[i + stride] - voidSdf[i]))
+      }
+    }
+    for (const slope of slopes) slope[axis] /= pitch[axis]
+  }
+  return { size, dimensions, rgba, voidSdf: cache ? voidSdf?.slice() : voidSdf, hasSolid: !!bossSdf, stressReference: peak, slopes }
 }
 
 export function estimateImplicitFill(field: ImplicitField, settings: ImplicitSettings, samples = 8192) {
