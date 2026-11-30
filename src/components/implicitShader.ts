@@ -1,5 +1,5 @@
 ﻿import {
-  BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, LinearFilter, Matrix4, Mesh,
+  BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, Matrix4, Mesh,
   RedFormat, RGBAFormat, ShaderMaterial, Vector3, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
 import { createImplicitEvaluator, implicitSkinThickness, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
@@ -16,6 +16,9 @@ void main() {
   vec4 world = modelMatrix * vec4(position, 1.0);
   worldPoint = world.xyz;
   gl_Position = projectionMatrix * viewMatrix * world;
+  // The back face only launches rays. Keep it drawable when a material
+  // surface falls before the far plane but the back face falls beyond it.
+  gl_Position.z = min(gl_Position.z, gl_Position.w);
 }
 `
 
@@ -27,10 +30,12 @@ out vec4 fragColor;
 #define gl_FragColor fragColor
 uniform highp sampler3D fieldTexture;
 uniform highp sampler3D voidTexture;
+uniform vec3 fieldDimensions;
 uniform vec3 domainSize;
 uniform vec3 sectionMax;
 uniform mat4 worldToClip;
 uniform float cameraNear;
+uniform float cameraFar;
 uniform float wave;
 uniform float curvature;
 uniform vec3 gradeSlopes;
@@ -84,11 +89,34 @@ vec4 tpms(vec3 p) {
     0.5 * (2.0 * c2 * c.yzx * s.zxy + s2.yzx * c.zxy * c - s2.zxy * s * s.yzx) + s2 * (c2.yzx + c2.zxy));
 }
 
-// p is in millimetres. Normalized texture sampling already subtracts half
-// a texel when locating its filter taps, as the CPU interpolation does.
+struct FieldTaps {
+  ivec3 lo;
+  ivec3 hi;
+  vec3 fraction;
+};
+
+FieldTaps fieldTaps(vec3 p) {
+  vec3 last = fieldDimensions - 1.0;
+  vec3 at = clamp(p * fieldDimensions / domainSize - 0.5, vec3(0.0), last);
+  ivec3 lo = ivec3(at);
+  return FieldTaps(lo, min(lo + 1, ivec3(last)), at - vec3(lo));
+}
+
+// Some drivers quantize the hardware filter weights. Interpolate the same
+// half-float texels as the CPU so the samples obey the same slope bounds.
+vec4 sampleField(highp sampler3D textureData, FieldTaps taps) {
+  ivec3 lo = taps.lo, hi = taps.hi;
+  vec3 f = taps.fraction;
+  vec4 a = mix(texelFetch(textureData, lo, 0), texelFetch(textureData, ivec3(hi.x, lo.yz), 0), f.x);
+  vec4 b = mix(texelFetch(textureData, ivec3(lo.x, hi.y, lo.z), 0), texelFetch(textureData, ivec3(hi.xy, lo.z), 0), f.x);
+  vec4 c = mix(texelFetch(textureData, ivec3(lo.xy, hi.z), 0), texelFetch(textureData, ivec3(hi.x, lo.y, hi.z), 0), f.x);
+  vec4 d = mix(texelFetch(textureData, ivec3(lo.x, hi.yz), 0), texelFetch(textureData, hi, 0), f.x);
+  return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
+}
+
 float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps) {
-  vec3 uvw = p / domainSize;
-  vec4 field = (driver != 2 || usesTopology || hasSolid) ? textureLod(fieldTexture, uvw, 0.0) : vec4(0.0);
+  FieldTaps taps = fieldTaps(p);
+  vec4 field = (driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
   float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
   norm = max(length(raw.yzw), ${tpmsGradientFloor});
   distance = abs(raw.x) / (wave * norm);
@@ -96,7 +124,7 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
   if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
   if (usesTopology) phi = max(phi, field.a);
   if (hasSolid) phi = smin(phi, field.b, blendMm);
-  float cutout = hasVoid ? -textureLod(voidTexture, uvw, 0.0).r : 0.0;
+  float cutout = hasVoid ? -sampleField(voidTexture, taps).r : 0.0;
   if (hasVoid) phi = smax(phi, cutout, blendMm);
   caps = vec3(field.a, cutout, field.b);
   return phi;
@@ -164,9 +192,11 @@ void main() {
   vec3 leaves = mix(max(t0, t1), vec3(1e15), grazing);
   float enter = max(enters.x, max(enters.y, enters.z));
   float leave = min(leaves.x, min(leaves.y, leaves.z));
-  float nearPlane = cameraNear / max(1e-8, -(viewMatrix * vec4(ray, 0.0)).z);
+  float viewForward = max(1e-8, -(viewMatrix * vec4(ray, 0.0)).z);
+  float nearPlane = cameraNear / viewForward;
   float t = max(enter, nearPlane);
-  if (leave < t) discard;
+  float end = min(leave, cameraFar / viewForward);
+  if (end < t) discard;
 
   vec3 absRay = abs(ray);
   float gradeSlope = dot(gradeSlopes, absRay);
@@ -214,7 +244,7 @@ void main() {
     }
     float margin = abs(phi);
     if (margin <= epsilon) { hit = true; break; }
-    if (t >= leave) break;
+    if (t >= end) break;
     // Same Taylor and Boolean bounds as the CPU picker.
     float b = abs(dot(raw.yzw, ray)) + curvature * max(0.0, distance - phi) + gradeSlope * norm;
     float c = margin * norm;
@@ -233,7 +263,7 @@ void main() {
       float cutStep = hasVoid ? (-caps.y - margin) / max(voidSlope, 1e-20) : 1e30;
       clear = max(clear, min(bossStep, cutStep));
     }
-    float next = min(leave, t + 0.98 * clear);
+    float next = min(end, t + 0.98 * clear);
     if (next <= t) break;
     priorInside = inside;
     priorT = t;
@@ -248,7 +278,7 @@ void main() {
   if (dot(n, ray) > 0.0) n = -n;
   vec3 base = vec3(0.35, 0.43, 0.52);
   if (colorByStress) {
-    float stress = clamp(textureLod(fieldTexture, p / domainSize, 0.0).g, 0.0, 1.0) * 4.0;
+    float stress = clamp(sampleField(fieldTexture, fieldTaps(p)).g, 0.0, 1.0) * 4.0;
     int band = min(3, int(floor(stress)));
     base = mix(stressPalette[band], stressPalette[band + 1], stress - float(band));
   }
@@ -335,7 +365,6 @@ function fieldTexture(data: Float32Array, dimensions: ImplicitField['dimensions'
   texture.format = red ? RedFormat : RGBAFormat
   texture.type = FloatType
   texture.internalFormat = red ? 'R16F' : 'RGBA16F'
-  texture.minFilter = texture.magFilter = LinearFilter
   texture.needsUpdate = true
   return texture
 }
@@ -347,8 +376,10 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
   let cutouts = field.voidSdf && fieldTexture(field.voidSdf, dimensions, true)
   const uniforms = {
     fieldTexture: { value: texture }, voidTexture: { value: cutouts ?? texture },
-    domainSize: { value: size }, sectionMax: { value: size.clone() }, worldToClip: { value: new Matrix4() },
-    cameraNear: { value: 0 }, wave: { value: 0 }, cellSizeMm: { value: 0 }, minWall: { value: 0 }, maxWall: { value: 0 },
+    domainSize: { value: size }, fieldDimensions: { value: new Vector3(...dimensions) },
+    sectionMax: { value: size.clone() }, worldToClip: { value: new Matrix4() },
+    cameraNear: { value: 0 }, cameraFar: { value: 0 }, wave: { value: 0 }, cellSizeMm: { value: 0 },
+    minWall: { value: 0 }, maxWall: { value: 0 },
     curvature: { value: 0 }, gradeSlopes: { value: new Vector3() }, solidSlopes: { value: new Vector3() },
     topologySlopes: { value: new Vector3() }, voidSlopes: { value: new Vector3() },
     skinMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
@@ -373,6 +404,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     }
     uniforms.worldToClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     uniforms.cameraNear.value = (camera as PerspectiveCamera).near
+    uniforms.cameraFar.value = (camera as PerspectiveCamera).far
     material.uniformsNeedUpdate = true
   }
   return {

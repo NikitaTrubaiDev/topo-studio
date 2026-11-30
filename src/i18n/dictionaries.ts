@@ -34,7 +34,7 @@ const messages = {
   workbenchMode: ["Workbench","Arbeitsumgebung","Рабочая среда"],
   waitingForWorkbench: ["Waiting for the previous workbench…","Warten auf die vorherige Arbeitsumgebung…","Ожидание предыдущей рабочей среды…"],
   tab2d: ["2D","2D","2D"],
-  tabFem3d: ["3D (FEM)","3D (FEM)","3D (FEM)"],
+  tabFem3d: ["3D (FEM)","3D (FEM)","3D (МКЭ)"],
   tabImplicit3d: ["3D Implicit (SDF)","3D Implizit (SDF)","3D Неявная (SDF)"],
   hint3dMode2d: ["Open the planar topology optimization workbench.","Öffnet die Arbeitsumgebung für ebene Topologieoptimierung.","Открывает среду плоской топологической оптимизации."],
   hint3dMode3d: ["Optimize solid parts with finite elements and inspect stress, mesh and smooth CAD surfaces.","Optimiert Volumenkörper mit finiten Elementen und zeigt Spannungen, Netze und glatte CAD-Flächen.","Оптимизация объёмных деталей методом конечных элементов с просмотром напряжений, сетки и гладкой САПР-поверхности."],

@@ -126,12 +126,7 @@ export function arrowLength(span: number, magnitude: number, max: number) {
   return span * (0.045 + 0.13 * Math.sqrt(magnitude / scale))
 }
 
-function setupScene(canvas: HTMLCanvasElement, grid: Grid3D) {
-  const { widthMm: x, heightMm: y, depthMm: z } = grid
-  const span = Math.hypot(x, y, z)
-  const center = new Vector3(x / 2, y / 2, z / 2)
-  const scene = new Scene()
-  scene.background = new Color('#141d27')
+function createViewportBackend(canvas: HTMLCanvasElement) {
   const context = canvas.getContext('webgl2', { antialias: true })
   const renderer = context ? new WebGLRenderer({ canvas, context, antialias: true }) : undefined
   const software = !renderer && createSoftwareViewport3D(canvas)
@@ -140,6 +135,15 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D) {
     renderer.toneMapping = ACESFilmicToneMapping
     renderer.localClippingEnabled = true
   }
+  return { renderer, software }
+}
+
+function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>) {
+  const { widthMm: x, heightMm: y, depthMm: z } = grid
+  const span = Math.hypot(x, y, z)
+  const center = new Vector3(x / 2, y / 2, z / 2)
+  const scene = new Scene()
+  scene.background = new Color('#141d27')
   scene.add(new HemisphereLight('#d2e6ff', '#586c74', 2.15))
   const key = new DirectionalLight('#e7efff', 4.1)
   key.position.set(x * 0.75, y * 2, z * 3)
@@ -213,7 +217,6 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D) {
       observer.disconnect()
       controls.dispose()
       disposeGroup(scene)
-      renderer?.dispose()
   } }
 }
 
@@ -368,6 +371,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const { t, significant, fixed } = useTranslation()
   const hintId = useId()
   const canvas = useRef<HTMLCanvasElement>(null)
+  const backend = useRef<ReturnType<typeof createViewportBackend> | undefined>(undefined)
   const scene = useRef<ReturnType<typeof setupScene> | null>(null)
   const [failed, setFailed] = useState(false)
   const [fallbackNeeded, setFallbackNeeded] = useState(false)
@@ -414,7 +418,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     if (!active || !canvas.current) return
     let current: ReturnType<typeof setupScene>
     try {
-      current = setupScene(canvas.current, grid)
+      backend.current ??= createViewportBackend(canvas.current)
+      current = setupScene(canvas.current, grid, backend.current)
       scene.current = current
       setFailed(false)
     } catch {
@@ -431,6 +436,11 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       scene.current = null
     }
   }, [active, grid])
+
+  useEffect(() => () => {
+    backend.current?.renderer?.dispose()
+    backend.current = undefined
+  }, [])
 
   useEffect(() => { scene.current?.controls.setMode(cameraMode) }, [active, grid, cameraMode])
 

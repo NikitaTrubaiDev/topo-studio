@@ -119,7 +119,7 @@ export const tpmsCurvature: Record<TpmsType, number> = {
   gyroid: 4, schwarzP: 1, diamond: 4.25, lidinoid: 16,
 }
 
-/** Hardware matches the same cell-centered, clamp-to-edge interpolation. */
+/** Cell-centered, clamp-to-edge interpolation shared with the WebGL shader. */
 export function sampleImplicitField(field: ImplicitField, x: number, y: number, z: number, out = new Float64Array(5)) {
   const [nx, ny, nz] = field.dimensions
   const cx = Math.max(0, Math.min(nx - 1, x * nx / field.size[0] - 0.5))
@@ -261,7 +261,7 @@ export function evaluateImplicitSdf(field: ImplicitField, settings: ImplicitSett
   return createImplicitEvaluator(field, settings)(x, y, z)
 }
 
-/** Keep CPU samples exactly representable in the linearly filterable GPU half-float textures. */
+/** Keep CPU samples exactly representable in the GPU half-float textures. */
 function halfFloat(value: number) {
   if (value === 0) return 0
   const quantum = 2 ** Math.max(-24, Math.floor(Math.log2(Math.abs(value))) - 10)

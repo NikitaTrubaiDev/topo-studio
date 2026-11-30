@@ -18,9 +18,12 @@ const field = buildImplicitField({ grid, elementType: 'hex8', density, threshold
   passive: { solid, void: voidMask } })
 const carved = { ...defaultImplicitSettings, composition: 'carvedLattice' as const }
 
-it.each(tpmsTypes)('bounds carved %s ray steps with and without a rim', lattice => {
-  for (const shellThicknessMm of [0, 2]) for (const driver of ['density', 'stress'] as const) {
-    const evaluate = createImplicitEvaluator(field, { ...carved, lattice, driver, shellThicknessMm })
+const styles = [0, 2].flatMap(shellThicknessMm => [0, 1].flatMap(blendMm =>
+  (['density', 'stress'] as const).map(driver => ({ shellThicknessMm, blendMm, driver }))))
+
+it.each(tpmsTypes)('bounds carved %s ray steps with hard and smooth unions and rims', lattice => {
+  for (const style of styles) {
+    const evaluate = createImplicitEvaluator(field, { ...carved, lattice, ...style })
     const direction = new Vector3(1, 0.13, -0.17).normalize()
     const march = evaluate.ray(direction.x, direction.y, direction.z)
     const state = { phi: 0, step: 0 }
@@ -44,6 +47,7 @@ type ShaderRay = {
   origin: Point3
   target: Point3
   section: Point3
+  viewForward: Point3
   floats: [string, number][]
   ints: [string, number][]
   vectors: [string, Point3][]
@@ -73,27 +77,28 @@ function renderRays(fragment: string, rays: ShaderRay[], dimensions: Point3, rgb
     gl.useProgram(program)
     gl.disable(gl.DITHER)
     const uniform = (name: string) => gl.getUniformLocation(program, name)
-    gl.uniformMatrix4fv(uniform('viewMatrix'), false, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
     for (const [unit, name, internal, format, data] of [
       [0, 'fieldTexture', gl.RGBA16F, gl.RGBA, rgba], [1, 'voidTexture', gl.R16F, gl.RED, cutouts],
     ] as const) {
       gl.activeTexture(gl.TEXTURE0 + unit)
       gl.bindTexture(gl.TEXTURE_3D, gl.createTexture())
       gl.texImage3D(gl.TEXTURE_3D, 0, internal, ...dimensions, 0, format, gl.FLOAT, new Float32Array(data))
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
       for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R])
         gl.texParameteri(gl.TEXTURE_3D, wrap, gl.CLAMP_TO_EDGE)
       gl.uniform1i(uniform(name), unit)
     }
     const bytes = new Uint8Array(4)
-    const hits = rays.map(({ origin, target, section, floats, ints, vectors }) => {
+    const hits = rays.map(({ origin, target, section, viewForward: [x, y, z], floats, ints, vectors }) => {
       for (const [name, value] of floats) gl.uniform1f(uniform(name), value)
       for (const [name, value] of ints) gl.uniform1i(uniform(name), value)
       for (const [name, value] of vectors) gl.uniform3fv(uniform(name), value)
       gl.uniform3fv(uniform('cameraPosition'), origin)
       gl.uniform3fv(uniform('rayTarget'), target)
       gl.uniform3fv(uniform('sectionMax'), section)
+      // Only the view-depth row is used by the march interval.
+      gl.uniformMatrix4fv(uniform('viewMatrix'), false, [1, 0, -x, 0, 0, 1, -y, 0, 0, 0, -z, 0, 0, 0, 0, 1])
       gl.clear(gl.COLOR_BUFFER_BIT)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
@@ -111,7 +116,10 @@ const browser = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/ch
   process.env['ProgramFiles(x86)'] && join(process.env['ProgramFiles(x86)'], 'Microsoft/Edge/Application/msedge.exe'),
 ].find(path => path && existsSync(path))
 
-it.skipIf(!browser)('matches the first carved ray hit in the CPU picker and the production WebGL2 shader', () => {
+const backends: [string, string[]][] = [['SwiftShader', ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']]]
+if (process.platform === 'win32') backends.push(['Direct3D 11', ['--enable-gpu', '--use-angle=d3d11', '--ignore-gpu-blocklist']])
+
+it.skipIf(!browser).each(backends)('matches CPU and WebGL2 carved ray hits on %s', (_backend, flags) => {
   const preview = makeImplicitRaymarch(field, [])
   const { material, geometry } = preview.mesh
   const { fragmentShader, uniforms } = material
@@ -119,7 +127,7 @@ it.skipIf(!browser)('matches the first carved ray hit in the CPU picker and the 
   const fragment = '#version 300 es\nprecision highp float; precision highp int;\n' +
     'uniform vec3 cameraPosition; uniform mat4 viewMatrix;\n' + fragmentShader.split('  vec3 p = origin + t * ray;')[0] +
     'uint bits = floatBitsToUint(t); fragColor = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0; }'
-  const rays: { origin: Point3; delta: Point3; cut?: number }[] = [
+  const rays: { origin: Point3; delta: Point3; cut?: number; near?: number; far?: number }[] = [
     { origin: [-12, 18, 18], delta: [1, 0, 0] }, // boss
     { origin: [-12, 18, 30], delta: [1, 0, 0] }, // uninterrupted bore
     { origin: [-12, 9.4, 7.2], delta: [1, 0.07, -0.04] },
@@ -127,20 +135,28 @@ it.skipIf(!browser)('matches the first carved ray hit in the CPU picker and the 
     { origin: [62, 18.4, 24.6], delta: [-1, 0, 0], cut: 31.5 },
     { origin: [16.9, -9, 10.2], delta: [0.29, 1, 0.08] },
     { origin: [34, 21, 11], delta: [-1, 0.1, 0.2] },
+    { origin: [6, 18, 18], delta: [1, 0, 0], near: 0.15 }, // inside a boss
+    { origin: [6, 18, 18], delta: [1, 0, 0], near: 0.15, far: 0.5 }, // far plane cuts through the boss
+    { origin: [12, 18, 30], delta: [1, 0, 0], near: 0.25 }, // camera inside a bore
+    { origin: [-0.1, 18, 18], delta: [1, 0.05, 0.02], near: 0.3 }, // near plane clips the entry face
   ]
-  const cases = tpmsTypes.flatMap(lattice => [0, 2].flatMap(shellThicknessMm => {
-    const settings = { ...carved, lattice, shellThicknessMm, driver: shellThicknessMm ? 'stress' as const : 'density' as const }
+  const cases = tpmsTypes.flatMap(lattice => styles.flatMap(style => {
+    const settings = { ...carved, lattice, ...style }
     preview.update(field, settings, 'titanium')
-    const floats = ['cameraNear', 'wave', 'curvature', 'minWall', 'maxWall', 'skinMm', 'blendMm', 'epsilon']
+    const floats = ['wave', 'curvature', 'minWall', 'maxWall', 'skinMm', 'blendMm', 'epsilon']
     const ints = ['lattice', 'driver', 'usesTopology', 'hasSolid', 'hasVoid']
-    const vectors = ['domainSize', 'gradeSlopes', 'solidSlopes', 'topologySlopes', 'voidSlopes']
-    return rays.map(({ origin, delta, cut }): ShaderRay & { expected: number | null } => ({
-      origin, target: new Vector3(...origin).add(new Vector3(...delta)).toArray(), section: [cut ?? 48, 48, 48],
-      floats: floats.map(name => [name, uniforms[name].value]), ints: ints.map(name => [name, +uniforms[name].value]),
-      vectors: vectors.map(name => [name, uniforms[name].value.toArray()]),
-      expected: makeImplicitPicker(field, settings, cut ? [new Plane(new Vector3(-1, 0, 0), cut)] : [])(
-        new Raycaster(new Vector3(...origin), new Vector3(...delta).normalize()))?.distance ?? null,
-    }))
+    const vectors = ['domainSize', 'fieldDimensions', 'gradeSlopes', 'solidSlopes', 'topologySlopes', 'voidSlopes']
+    return rays.map(({ origin, delta, cut, near = 0, far = 160 }): ShaderRay & { expected: number | null } => {
+      const direction = new Vector3(...delta).normalize()
+      const viewForward = direction.clone().add(new Vector3(0.3, -0.4, 0.07)).normalize()
+      const forward = viewForward.dot(direction)
+      const pick = makeImplicitPicker(field, settings, cut ? [new Plane(new Vector3(-1, 0, 0), cut)] : [])
+      return { origin, target: new Vector3(...origin).add(new Vector3(...delta)).toArray(), section: [cut ?? 48, 48, 48],
+        viewForward: viewForward.toArray(),
+        floats: [['cameraNear', near], ['cameraFar', far], ...floats.map((name): [string, number] => [name, uniforms[name].value])],
+        ints: ints.map(name => [name, +uniforms[name].value]), vectors: vectors.map(name => [name, uniforms[name].value.toArray()]),
+        expected: pick(new Raycaster(new Vector3(...origin), direction, near / forward, far / forward))?.distance ?? null }
+    })
   }))
   geometry.dispose()
   material.dispose()
@@ -152,13 +168,13 @@ it.skipIf(!browser)('matches the first carved ray hit in the CPU picker and the 
     const args = [fragment, cases, field.dimensions, [...field.rgba], [...field.voidSdf!]].map(value => JSON.stringify(value))
     writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>(' + renderRays.toString() + ')(' + args.join(',') + ')</script>')
     const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
-      '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--user-data-dir=' + join(directory, 'profile'),
+      ...flags, '--user-data-dir=' + join(directory, 'profile'),
       '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 25000, windowsHide: true })
     const result = output.match(/<pre id="result">([^<]*)<\/pre>/)?.[1]
     expect(result).toMatch(/^\{"hits":/)
     const { hits } = JSON.parse(result!) as { hits: (number | null)[] }
     expect(hits).toHaveLength(cases.length)
-    expect(hits.filter(hit => hit !== null).length).toBeGreaterThan(20)
+    expect(hits.filter(hit => hit !== null).length).toBeGreaterThan(cases.length / 2)
     cases.forEach(({ expected }, i) => {
       if (expected === null) expect(hits[i], 'ray ' + i).toBeNull()
       else {

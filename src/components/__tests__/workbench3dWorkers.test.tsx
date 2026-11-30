@@ -225,6 +225,9 @@ it('pauses the outgoing solver before preparing another 3D workbench and preserv
   await act(async () => root.render(<App />))
   const tabs = Array.from(mount.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
   expect(tabs.map(tab => tab.textContent)).toEqual(['2D', '3D (FEM)', '3D Implicit (SDF)'])
+  act(() => button('RU').click())
+  expect(tabs.map(tab => tab.textContent)).toEqual(['2D', '3D (МКЭ)', '3D Неявная (SDF)'])
+  act(() => button('EN').click())
   act(() => button('Play').click())
   const planar = ManualWorker.instances.at(-1)!
   expect(planar.postMessage).toHaveBeenLastCalledWith({ type: 'start' })
