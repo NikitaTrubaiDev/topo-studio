@@ -8,6 +8,7 @@ export type TpmsType = typeof tpmsTypes[number]
 export type Point3 = [number, number, number]
 
 export interface ImplicitSettings {
+  style?: 'organicBionic' | 'tpmsLattice'
   lattice: TpmsType
   composition: 'gradedLattice' | 'hybridCore' | 'carvedLattice'
   driver: 'density' | 'stress' | 'uniform'
@@ -36,6 +37,8 @@ export interface ImplicitFieldInput {
   elementType: ElementType3D
   mesh?: Pick<AdaptiveMesh3D, 'dimensions' | 'volumes' | 'leafOffsets' | 'owners'>
   density: ArrayLike<number>
+  phi?: ArrayLike<number>
+  bores?: readonly { y: number; z: number; ry: number; rz: number; depth: number }[]
   stress?: ArrayLike<number>
   stressReference?: number
   passive?: PassiveMasks
@@ -143,6 +146,7 @@ function trilinear(a: Float32Array, i: number, dx: number, dy: number, dz: numbe
 
 /** Compile the field and controls into an allocation-free loop for meshing and picking. */
 export function createImplicitEvaluator(field: ImplicitField, settings: ImplicitSettings) {
+  if (settings.style === 'organicBionic') return createOrganicEvaluator(field, settings.blendMm)
   const wave = 2 * Math.PI / settings.cellSizeMm
   const { lattice, driver, minWallMm, maxWallMm, composition, shellThicknessMm, blendMm } = settings
   if (!Number.isFinite(wave) || wave <= 0 || ![minWallMm, maxWallMm, shellThicknessMm, blendMm].every(Number.isFinite) ||
@@ -257,6 +261,36 @@ export function createImplicitEvaluator(field: ImplicitField, settings: Implicit
   })
 }
 
+export function organicBionicSdf(field: ImplicitField, blendMm: number) {
+  const sample = new Float64Array(5)
+  if (!Number.isFinite(blendMm) || blendMm < 0) throw new RangeError('Invalid organic fillet blend')
+  return (x: number, y: number, z: number) => {
+    sampleImplicitField(field, x, y, z, sample)
+    const material = field.hasSolid ? smin(sample[3], sample[2], blendMm) : sample[3]
+    // A hard subtraction preserves the bore diameter through the fillet.
+    return field.voidSdf ? smax(material, -sample[4], 0) : material
+  }
+}
+
+function createOrganicEvaluator(field: ImplicitField, blendMm: number) {
+  const material = organicBionicSdf(field, blendMm)
+  const evaluate = (x: number, y: number, z: number) => Math.max(sdBox(x, y, z, field.size), material(x, y, z))
+  return Object.assign(evaluate, {
+    ray(dx: number, dy: number, dz: number) {
+      const slope = ([x, y, z]: Point3) => x * Math.abs(dx) + y * Math.abs(dy) + z * Math.abs(dz)
+      const bound = Math.max(1e-20, slope(field.slopes[3]),
+        field.hasSolid ? slope(field.slopes[2]) : 0, field.voidSdf ? slope(field.slopes[4]) : 0)
+      return (x: number, y: number, z: number, state: { phi: number; step: number }) => {
+        state.phi = material(x, y, z)
+        state.step = 0.98 * Math.abs(state.phi) / bound
+      }
+    },
+    grid([xs, ys, zs]: readonly Float64Array[]) {
+      return (x: number, y: number, z: number) => evaluate(xs[x], ys[y], zs[z])
+    },
+  })
+}
+
 export function evaluateImplicitSdf(field: ImplicitField, settings: ImplicitSettings, x: number, y: number, z: number) {
   return createImplicitEvaluator(field, settings)(x, y, z)
 }
@@ -342,6 +376,7 @@ type CachedImplicitMasks = {
   passive?: PassiveMasks
   bossSdf?: Float32Array
   voidSdf?: Float32Array
+  bores?: ImplicitFieldInput['bores']
 }
 
 /** Retain the stable passive distance transforms between frames in one worker. */
@@ -354,12 +389,158 @@ function sameMask(a?: Uint8Array, b?: Uint8Array) {
   return a === b || !!a && !!b && a.length === b.length && a.every((value, i) => value === b[i])
 }
 
+/** Separable, monotone cubic reconstruction at twice the cell-center resolution.
+ * Zero tangents at extrema prevent overshoot and preserve prescribed plateaus. */
+function reconstructOrganic(values: ArrayLike<number>, bricks: Point3) {
+  const dimensions = [...bricks]
+  const tangent = (a: number, b: number) => a * b > 0 ? 2 * a * b / (a + b) : 0
+  for (let axis = 0, stride = 1; axis < 3; axis++) {
+    const length = dimensions[axis], block = length * stride
+    const fine = new Float32Array(values.length * 2)
+    for (let i = 0; i < 2 * length; i++) {
+      const at = Math.max(0, Math.min(length - 1, (i - 0.5) / 2)), j = Math.floor(at)
+      const t = at - j, u = 1 - t
+      const previous = Math.max(0, j - 1), next = Math.min(length - 1, j + 1), last = Math.min(length - 1, j + 2)
+      for (let start = 0; start < values.length; start += block) for (let offset = 0; offset < stride; offset++) {
+        const base = start + offset
+        const a = values[base + j * stride], b = values[base + next * stride]
+        const m = tangent(a - values[base + previous * stride], b - a)
+        const n = tangent(b - a, values[base + last * stride] - b)
+        fine[2 * start + offset + i * stride] = u * u * ((1 + 2 * t) * a + t * m)
+          + t * t * ((1 + 2 * u) * b - u * n)
+      }
+    }
+    values = fine
+    dimensions[axis] *= 2
+    stride *= dimensions[axis]
+  }
+  return values as Float32Array
+}
+
+/** Relax distance-transform ripples without changing the phase at a sample. */
+function smoothOrganicDistances(distance: Float32Array, dimensions: Point3) {
+  let source = distance
+  let target: Float32Array = new Float32Array(distance.length)
+  const temporary = new Float32Array(distance.length)
+  for (let axis = 0, stride = 1; axis < 3; axis++) {
+    const length = dimensions[axis], block = length * stride
+    for (let start = 0; start < distance.length; start += block) {
+      for (let i = start; i < start + block; i++) {
+        const lower = i - stride >= start ? i - stride : i
+        const upper = i + stride < start + block ? i + stride : i
+        target[i] = (source[lower] + 2 * source[i] + source[upper]) / 4
+      }
+    }
+    const next = source === distance ? temporary : source
+    source = target
+    target = next
+    stride *= length
+  }
+  for (let i = 0; i < distance.length; i++) {
+    const original = distance[i], filtered = source[i]
+    const sign = Math.sign(original)
+    distance[i] = halfFloat(sign * Math.max(0.35 * Math.abs(original), sign * filtered))
+  }
+  return distance
+}
+
+function extendAcrossBores(phi: ArrayLike<number>, bricks: Point3, mask: Uint8Array) {
+  const [nx, ny, nz] = bricks, layer = nx * ny
+  const out = Float32Array.from(phi), pending: number[] = []
+  for (let e = 0; e < out.length; e++) if (mask[e]) {
+    out[e] = NaN
+    pending.push(e)
+  }
+  while (pending.length) {
+    const resolved: [number, number][] = []
+    for (const e of pending) {
+      const x = e % nx, y = Math.floor(e / nx) % ny, z = Math.floor(e / layer)
+      let sum = 0, count = 0
+      for (const neighbor of [x > 0 && e - 1, x + 1 < nx && e + 1, y > 0 && e - nx, y + 1 < ny && e + nx,
+        z > 0 && e - layer, z + 1 < nz && e + layer]) {
+        if (typeof neighbor !== 'number' || !Number.isFinite(out[neighbor])) continue
+        sum += out[neighbor]
+        count++
+      }
+      if (count) resolved.push([e, sum / count])
+    }
+    if (!resolved.length) return out.fill(1)
+    for (const [e, value] of resolved) out[e] = value
+    let remaining = 0
+    for (const e of pending) if (!Number.isFinite(out[e])) pending[remaining++] = e
+    pending.length = remaining
+  }
+  return out
+}
+
+function analyticBoreField(bores: NonNullable<ImplicitFieldInput['bores']>, dimensions: Point3, pitch: Point3) {
+  const [nx, ny, nz] = dimensions
+  const result = new Float32Array(nx * ny * nz)
+  for (let z = 0, i = 0; z < nz; z++) for (let y = 0; y < ny; y++) {
+    const radial = bores.map(bore => (Math.hypot(((y + 0.5) * pitch[1] - bore.y) / bore.ry,
+      ((z + 0.5) * pitch[2] - bore.z) / bore.rz) - 1) * Math.min(bore.ry, bore.rz))
+    for (let x = 0; x < nx; x++, i++) {
+      let distance = Infinity
+      for (let j = 0; j < bores.length; j++) {
+        const a = radial[j], b = (x + 0.5) * pitch[0] - bores[j].depth
+        const capped = Math.hypot(Math.max(0, a), Math.max(0, b)) + Math.min(0, Math.max(a, b))
+        distance = Math.min(distance, capped)
+      }
+      result[i] = halfFloat(distance)
+    }
+  }
+  return result
+}
+
+function packOrganicField({ grid, elementType, density, stress, stressReference, passive, bores }: ImplicitFieldInput,
+  phi: ArrayLike<number>, cache?: { masks?: CachedImplicitMasks }) {
+  const size: Point3 = [grid.widthMm, grid.heightMm, grid.depthMm]
+  const bricks: Point3 = [grid.nelx, grid.nely, grid.nelz]
+  const count = elementCount(grid)
+  if (elementType !== 'hex8' || phi.length !== count || density.length !== count || (stress && stress.length !== count)
+    || !size.every(value => Number.isFinite(value) && value > 0 && value <= 10000)
+    || !bricks.every(value => Number.isInteger(value) && value > 0)
+    || !Array.prototype.every.call(phi, (value: number) => Number.isFinite(value) && Math.abs(value) <= 1)) {
+    throw new RangeError('Invalid organic field input')
+  }
+  const dimensions: Point3 = [2 * bricks[0], 2 * bricks[1], 2 * bricks[2]]
+  const pitch: Point3 = [size[0] / dimensions[0], size[1] / dimensions[1], size[2] / dimensions[2]]
+  let peak = stressReference && Number.isFinite(stressReference) && stressReference > 0 ? stressReference : 0
+  if (!peak && stress) for (let i = 0; i < stress.length; i++) if (Number.isFinite(stress[i])) peak = Math.max(peak, stress[i])
+  const rho = reconstructOrganic(density, bricks)
+  const normalizedStress = stress && peak ? reconstructOrganic(Float32Array.from(stress, (value, e) =>
+    passive?.void?.[e] || !Number.isFinite(value) ? 0 : clamp01(value / peak)), bricks) : new Float32Array(rho.length)
+  const far = halfFloat(Math.hypot(...size))
+  const cached = cache?.masks
+  const sameGeometry = cached && size.every((mm, axis) => mm === cached.size[axis] &&
+    dimensions[axis] === cached.dimensions[axis] && bricks[axis] === cached.bricks[axis])
+  const sameBores = bores?.length === cached?.bores?.length && (!bores || bores.every((bore, i) => {
+    const old = cached!.bores![i]
+    return bore.y === old.y && bore.z === old.z && bore.ry === old.ry && bore.rz === old.rz && bore.depth === old.depth
+  }))
+  const reuseBoss = sameGeometry && sameMask(passive?.solid, cached?.passive?.solid)
+  const reuseVoid = sameGeometry && sameMask(passive?.void, cached?.passive?.void) && sameBores
+  const maskSdf = (mask?: Uint8Array) => mask?.some(Boolean) ?
+    signedField(reconstructOrganic(mask, bricks), dimensions, pitch, 0.5, far) : undefined
+  const bossSdf = reuseBoss ? cached?.bossSdf : maskSdf(passive?.solid)
+  const voidSdf = reuseVoid ? cached?.voidSdf : bores?.length ? analyticBoreField(bores, dimensions, pitch) : maskSdf(passive?.void)
+  if (cache && (!reuseBoss || !reuseVoid)) cache.masks = { size, dimensions, bricks, bores,
+    passive: { solid: passive?.solid?.slice(), void: passive?.void?.slice() }, bossSdf, voidSdf }
+  const material = bores?.length && passive?.void ? extendAcrossBores(phi, bricks, passive.void) : phi
+  const smooth = reconstructOrganic(material, bricks)
+  // Reinitialize to millimetres using subcell zero crossings in the smooth field.
+  const topology = smoothOrganicDistances(signedField(smooth, dimensions, pitch, 0, far), dimensions)
+  return packChannels(size, dimensions, pitch, rho, normalizedStress, topology, peak, bossSdf, voidSdf)
+}
+
 export function buildImplicitField(input: ImplicitFieldInput): ImplicitField {
   return packImplicitField(input)
 }
 
-function packImplicitField({ grid, elementType, mesh, density, stress, stressReference, passive, threshold }: ImplicitFieldInput,
+function packImplicitField(input: ImplicitFieldInput,
   cache?: { masks?: CachedImplicitMasks }): ImplicitField {
+  if (input.phi) return packOrganicField(input, input.phi, cache)
+  const { grid, elementType, mesh, density, stress, stressReference, passive, threshold } = input
   const size: Point3 = [grid.widthMm, grid.heightMm, grid.depthMm]
   const bricks: Point3 = [grid.nelx, grid.nely, grid.nelz]
   if (elementType === 'adaptiveTet4' && !mesh) throw new RangeError('Adaptive Tet4 field requires its mesh')
@@ -427,6 +608,12 @@ function packImplicitField({ grid, elementType, mesh, density, stress, stressRef
       void: passive?.void?.slice() }, bossSdf, voidSdf }
   }
   const topology = signedField(rho, dimensions, pitch, threshold, far)
+  return packChannels(size, dimensions, pitch, rho, normalizedStress, topology, peak, bossSdf, voidSdf)
+}
+
+function packChannels(size: Point3, dimensions: Point3, pitch: Point3, rho: Float32Array, normalizedStress: Float32Array,
+  topology: Float32Array, peak: number, bossSdf?: Float32Array, voidSdf?: Float32Array): ImplicitField {
+  const [nx, ny] = dimensions, count = rho.length, far = halfFloat(Math.hypot(...size))
   const rgba = new Float32Array(4 * count)
   for (let i = 0; i < count; i++) {
     rgba[4 * i] = halfFloat(rho[i])
@@ -449,7 +636,7 @@ function packImplicitField({ grid, elementType, mesh, density, stress, stressRef
     }
     for (const slope of slopes) slope[axis] /= pitch[axis]
   }
-  return { size, dimensions, rgba, voidSdf: cache ? voidSdf?.slice() : voidSdf, hasSolid: !!bossSdf, stressReference: peak, slopes }
+  return { size, dimensions, rgba, voidSdf: voidSdf?.slice(), hasSolid: !!bossSdf, stressReference: peak, slopes }
 }
 
 export function estimateImplicitFill(field: ImplicitField, settings: ImplicitSettings, samples = 8192) {

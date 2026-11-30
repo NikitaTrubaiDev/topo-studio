@@ -3,13 +3,14 @@
 import { generateAdaptiveMesh3D, transferAdaptiveDensity3D } from '../solver3d/adaptiveMesh3d'
 import { preflightAdaptiveSolver3D } from '../solver3d/unstructuredTet4'
 import { Simp3D, validateProblem3D } from '../solver3d/simp3d'
+import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
 import { loadWasmBackend3D, type SolverEngine3D, type WasmBackend3D } from '../solver3d/wasmBackend'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
 let problem: SimpProblem3D | undefined
-let solver: Simp3D | undefined
+let solver: Simp3D | LevelSet3D | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let running = false
 let finished = false
@@ -48,7 +49,7 @@ async function selectEngine(engine: SolverEngine3D) {
   send({ type: 'engine', engine: backend ? 'wasm' : 'js' })
 }
 
-function reportEngineFallback(next: Simp3D) {
+function reportEngineFallback(next: Simp3D | LevelSet3D) {
   if (backend && next.engine === 'js') {
     backend = undefined
     send({ type: 'engine', engine: 'js' })
@@ -64,13 +65,17 @@ function report(error: unknown, recoverable = false) {
   } else send({ type: 'error', issue: 'workerError', ...recovery })
 }
 
-function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D) {
+function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D, levelSet?: LevelSetSettings3D) {
   reset()
   problem = next
   const { grid, params, passive, elementType = 'hex8' } = next
   let event: Preview3D
   try {
-    if (elementType === 'adaptiveTet4') {
+    if (levelSet) {
+      const organic = new LevelSet3D(next, levelSet)
+      solver = organic
+      event = { type: 'preview', requestId, phi: organic.initialPhi(), density: organic.initialDensity(), passive: organic.passiveMasks }
+    } else if (elementType === 'adaptiveTet4') {
       const mesh = generateAdaptiveMesh3D(next)
       problem = { ...next, mesh }
       try {
@@ -97,9 +102,11 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
       const brick = Math.floor(e / perBrick)
       return passive?.void?.[brick] ? 0 : passive?.solid?.[brick] ? 1 : params.volFrac
     })
-    event = { type: 'preview', requestId, density, passive, issue: error instanceof ProblemError3D ? error.code : 'workerError' }
+    const phi = levelSet && initialLevelSet3D(grid, passive)
+    event = { type: 'preview', requestId, density: phi ? phi.map(value => Number(value > 0)) : density,
+      ...(phi && { phi }), passive, issue: error instanceof ProblemError3D ? error.code : 'workerError' }
   }
-  send(event, [event.density.buffer])
+  send(event, [event.density.buffer, ...(event.phi ? [event.phi.buffer] : [])])
   if (engine) void selectEngine(engine)
 }
 
@@ -109,12 +116,13 @@ function ensureSolver() {
 }
 
 function snapshotBuffers(snapshot: TimedSnapshot3D) {
-  return [snapshot.density.buffer, snapshot.vonMises.buffer, ...snapshot.displacements.map(u => u.buffer)]
+  return [snapshot.density.buffer, snapshot.vonMises.buffer, ...snapshot.displacements.map(u => u.buffer),
+    ...(snapshot.phi ? [snapshot.phi.buffer] : [])]
 }
 
 function refine(threshold?: number) {
   const previous = solver?.problem.mesh
-  if (!previous || !solver || !latest) return
+  if (!previous || !(solver instanceof Simp3D) || !latest) return
   stop()
   const mesh = generateAdaptiveMesh3D(solver.problem, { mesh: previous, density: latest.density, vonMises: latest.vonMises, threshold })
   if (mesh === previous) {
@@ -147,13 +155,16 @@ function iterate() {
   if (!solver || finished) return
   try {
     const start = performance.now()
-    const snapshot = { ...solver.step(), iterMs: performance.now() - start }
+    const snapshot: TimedSnapshot3D = { ...solver.step(), iterMs: performance.now() - start }
     reportEngineFallback(solver)
     finished = snapshot.done
     if (solver.problem.mesh) latest = { iteration: snapshot.iteration, density: snapshot.density.slice(), vonMises: snapshot.vonMises.slice() }
     send({ type: 'frame', snapshot }, snapshotBuffers(snapshot))
     if (finished) stop()
-    else if (running) timer = setTimeout(iterate, 0)
+    else if (running) {
+      const ramping = snapshot.phi && snapshot.iteration < levelSetRampIterations3D
+      timer = setTimeout(iterate, ramping ? Math.max(0, 100 - snapshot.iterMs) : 0)
+    }
     else send({ type: 'paused' })
   } catch (error) {
     report(error)
@@ -164,14 +175,14 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
   try {
     switch (data.type) {
       case 'preview':
-        preview(data.requestId, data.problem, data.engine)
+        preview(data.requestId, data.problem, data.engine, data.levelSet)
         break
       case 'engine':
         void selectEngine(data.engine)
         break
       case 'init':
         reset()
-        solver = new Simp3D(data.problem)
+        solver = data.levelSet ? new LevelSet3D(data.problem, data.levelSet) : new Simp3D(data.problem)
         break
       case 'start':
         if (!running && !finished && ensureSolver()) {

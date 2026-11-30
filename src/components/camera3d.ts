@@ -19,7 +19,8 @@ export function cameraGesture(mode: CameraMode3D, button: number, shift: boolean
   }
 }
 
-export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void) {
+export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void,
+  isoDirection = new Vector3(1, 1, 1)) {
   const target = center.clone()
   const offset = new Vector3(), right = new Vector3(), up = new Vector3()
   const spherical = new Spherical()
@@ -39,7 +40,7 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
   }
 
   function fit(view: QuickView3D = 'fit') {
-    if (view === 'iso') offset.set(1, 1, 1)
+    if (view === 'iso') offset.copy(isoDirection)
     else if (view === 'front') offset.set(0, 0, 1)
     else if (view === 'top') offset.set(0, 1, 0)
     else if (view === 'right') offset.set(1, 0, 0)

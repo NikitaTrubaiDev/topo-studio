@@ -138,7 +138,7 @@ function createViewportBackend(canvas: HTMLCanvasElement) {
   return { renderer, software }
 }
 
-function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>) {
+function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>, mountingFace?: boolean) {
   const { widthMm: x, heightMm: y, depthMm: z } = grid
   const span = Math.hypot(x, y, z)
   const center = new Vector3(x / 2, y / 2, z / 2)
@@ -182,7 +182,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
       else if (software) software.render(scene, camera)
     })
   }
-  const controls = createCamera3D(canvas, camera, center, span, render)
+  const controls = createCamera3D(canvas, camera, center, span, render, mountingFace ? new Vector3(-1, 0.55, 0.68) : undefined)
   const planes: Plane[] = []
   const sectionPlanes = [new Plane(new Vector3(-1, 0, 0), x), new Plane(new Vector3(0, -1, 0), y),
     new Plane(new Vector3(0, 0, -1), z)]
@@ -364,7 +364,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   threshold: number
   setThreshold: (value: number) => void
   renderData?: ReturnType<typeof creaseGeometry3D>
-  implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean; pending: boolean;
+  implicit?: { field?: ImplicitField; settings: ImplicitSettings; color: ImplicitColorMode; failed: boolean; pending: boolean; mountingFace?: boolean;
     sections: number[]; showEditor: boolean }
   editor: Editor3D
 }) {
@@ -376,14 +376,14 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const [failed, setFailed] = useState(false)
   const [fallbackNeeded, setFallbackNeeded] = useState(false)
   const [cameraMode, setCameraMode] = useState<CameraMode3D>('nx')
-  const [showSupports, setShowSupports] = useState(true)
+  const [showSupports, setShowSupports] = useState(!implicit)
   const [wireframe, setWireframe] = useState(false)
   const [showGhost, setShowGhost] = useState(false)
   const [ghostOpacity, setGhostOpacity] = useState(0.15)
   const femView = view === 'voxels' || view === 'density'
   const refinementView = view === 'density'
   const showEdges = wireframe || refinementView
-  const [showLoads, setShowLoads] = useState(true)
+  const [showLoads, setShowLoads] = useState(!implicit)
   const [localSections, setSections] = useState([1, 1, 1])
   const sections = implicit?.sections ?? localSections
   const sectioned = sections.some(value => value < 1)
@@ -399,6 +399,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const implicitField = implicit?.field
   const implicitSettings = implicit?.settings
   const implicitColor = implicit?.color
+  const mountingFace = implicit?.mountingFace
   const sectionMax = useMemo<Point3 | undefined>(() => {
     if (!sectioned) return
     const [x, y, z] = sections
@@ -419,7 +420,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     let current: ReturnType<typeof setupScene>
     try {
       backend.current ??= createViewportBackend(canvas.current)
-      current = setupScene(canvas.current, grid, backend.current)
+      current = setupScene(canvas.current, grid, backend.current, mountingFace)
       scene.current = current
       setFailed(false)
     } catch {
@@ -435,7 +436,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       current.dispose()
       scene.current = null
     }
-  }, [active, grid])
+  }, [active, grid, mountingFace])
 
   useEffect(() => () => {
     backend.current?.renderer?.dispose()
@@ -496,6 +497,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       skin.geometry.setAttribute('color', new BufferAttribute(colors, 3))
       skin.material.vertexColors = true
       skin.material.color.set(0xffffff)
+    } else if (implicitColor === 'bone') {
+      skin.material.color.set('#d6bc98')
+      if (skin.material instanceof MeshStandardMaterial) {
+        skin.material.metalness = 0
+        skin.material.roughness = 0.8
+      }
     }
     implicitLayer.add(skin)
     current.render()

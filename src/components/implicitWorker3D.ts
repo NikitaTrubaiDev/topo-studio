@@ -83,7 +83,8 @@ export function useImplicitField3D(input: ImplicitFieldInput | undefined) {
   const latest = useImplicitPreview3D(request)
   const source = latest?.request.input
   const compatible = input && source && input.grid === source.grid && input.elementType === source.elementType &&
-    input.mesh === source.mesh && input.passive === source.passive
+    input.mesh === source.mesh && input.passive === source.passive && Boolean(input.phi) === Boolean(source.phi) &&
+    input.bores === source.bores
   return {
     field: compatible && latest.event.type === 'implicit-field' ? latest.event.field : undefined,
     current: !!input && source === input,

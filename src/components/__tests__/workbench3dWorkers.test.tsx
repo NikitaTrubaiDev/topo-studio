@@ -172,24 +172,24 @@ it('cancels superseded surface jobs and downloads both formats using the cached 
   expect(latest.postMessage).toHaveBeenCalledTimes(1)
 })
 
-it('exports directly from the implicit workbench and cancels superseded voxel resolutions', () => {
+it('exports the organic level set directly and cancels superseded export resolutions', () => {
   const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
   act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
-  preview(ManualWorker.instances.at(-1)!)
-  expect(mount.textContent).toContain('Implicit Lattice Controls')
-  select('#implicit-lattice-3d', 'diamond')
+  const phi = Float64Array.of(1)
+  preview(ManualWorker.instances.at(-1)!, { phi })
+  expect(mount.querySelector('#implicit-lattice-3d')).toBeNull()
   const packer = ManualWorker.instances.at(-1)!
-  expect(packer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-field' }))
+  expect(packer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-field', input: expect.objectContaining({ phi }) }))
   const field = { size: [120, 60, 40], dimensions: [1, 1, 1], rgba: Float32Array.of(0.6, 0.5, 100, -100),
     hasSolid: false, stressReference: 10 } as const
   act(() => packer.onmessage?.({ data: { type: 'implicit-field', field: {
     ...field, size: [...field.size], dimensions: [...field.dimensions], slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
   } } }))
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
-  expect(mount.querySelector('dialog h2')?.textContent).toContain('Implicit SDF Lattice')
+  expect(mount.querySelector('dialog h2')?.textContent).toContain('Organic Bionic (Level-Set)')
   const first = ManualWorker.instances.at(-1)!
   expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
-    settings: expect.objectContaining({ lattice: 'diamond', composition: 'carvedLattice', shellThicknessMm: 0 }) }))
+    settings: expect.objectContaining({ style: 'organicBionic', blendMm: 1 }) }))
   select('#implicit-export-resolution-3d', '128')
   const latest = ManualWorker.instances.at(-1)!
   expect(first.terminate).toHaveBeenCalled()
@@ -205,14 +205,27 @@ it('exports directly from the implicit workbench and cancels superseded voxel re
   ])
 })
 
-it('keeps lattice settings when changing quality and hides FEM-only controls', () => {
+it('defaults to the balanced organic bracket and keeps explicitly selected lattice settings', () => {
   act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
   expect(mount.querySelector('aside select')?.id).toBe('implicit-preset-3d')
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-preset-3d')?.value).toBe('boltBracket3d')
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-quality-3d')?.value).toBe('1')
+  expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.value).toBe('0.26')
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-finish-3d')?.selectedOptions[0].text).toBe('Liquid Titanium')
+  expect(mount.querySelector('#implicit-surface-tension-3d')).not.toBeNull()
+  expect(mount.querySelector('#widthMm-implicit-3d')).not.toBeNull()
+  expect(mount.querySelector('#implicit-lattice-3d')).toBeNull()
+  expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+    type: 'preview', levelSet: { surfaceTension: expect.any(Number) },
+    problem: expect.objectContaining({ grid: expect.objectContaining({ nelx: 36, nely: 18, nelz: 12 }) }),
+  }))
   expect(mount.querySelector('#element-type-3d')).toBeNull()
   expect(mount.querySelector('details')?.open).toBe(false)
   expect(mount.querySelectorAll('.section-planes-3d input')).toHaveLength(3)
+  act(() => button('TPMS Lattice').click())
+  expect(mount.querySelector('#implicit-surface-tension-3d')).toBeNull()
   select('#implicit-lattice-3d', 'lidinoid')
-  for (const [quality, nelx] of [['1', 36], ['2', 48], ['0', 24]] as const) {
+  for (const [quality, nelx] of [['2', 48], ['0', 24], ['1', 36]] as const) {
     select('#implicit-quality-3d', quality)
     expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
       type: 'preview', problem: expect.objectContaining({ elementType: 'hex8', grid: expect.objectContaining({ nelx }) }),
@@ -247,10 +260,13 @@ it('pauses the outgoing solver before preparing another 3D workbench and preserv
   expect(tabs[2].getAttribute('aria-selected')).toBe('true')
   await act(async () => fem.onmessage?.({ data: { type: 'paused' } }))
   await act(async () => { await vi.dynamicImportSettled() })
-  const implicit = ManualWorker.instances.at(-1)!
-  expect(implicit).not.toBe(fem)
-  preview(implicit)
+  const organic = ManualWorker.instances.at(-1)!
+  expect(organic).not.toBe(fem)
+  preview(organic, { phi: Float64Array.of(1) })
   expect(button('Play').disabled).toBe(true)
+  act(() => button('TPMS Lattice').click())
+  const implicit = ManualWorker.instances.at(-1)!
+  preview(implicit)
   act(() => implicit.onmessage?.({ data: { type: 'engine', engine: 'wasm' } }))
   select('#implicit-lattice-3d', 'schwarzP')
   act(() => button('Play').click())

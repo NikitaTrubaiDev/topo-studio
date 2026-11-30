@@ -26,6 +26,20 @@ export function adaptivePresetGrid3D(resolution: number, size: Pick<Grid3D, 'wid
   return { ...size, nelx: steps[0], nely: steps[1], nelz: steps[2] }
 }
 
+function boltPattern3D({ nelx, nely, nelz }: Grid3D) {
+  const y = Math.round(nely * 0.25), z = Math.round(nelz * 0.25)
+  const radius = Math.max(0.8, Math.min(nely, nelz) * 0.105)
+  return { y, z, radius, flange: Math.max(1, Math.round(nelx * 0.1)) }
+}
+
+export function boltBracketBores3D(grid: Grid3D) {
+  const { y, z, radius, flange } = boltPattern3D(grid)
+  const hx = grid.widthMm / grid.nelx, hy = grid.heightMm / grid.nely, hz = grid.depthMm / grid.nelz
+  return [y, grid.nely - y].flatMap(cy => [z, grid.nelz - z].map(cz => ({
+    y: cy * hy, z: cz * hz, ry: radius * hy, rz: radius * hz, depth: flange * hx,
+  })))
+}
+
 export function makePreset3D(
   id: Preset3D, grid: Grid3D, params = defaultParams3D, material: Material = materials.steel, elementType: ElementType3D = 'hex8',
 ): SimpProblem3D {
@@ -41,7 +55,6 @@ export function makePreset3D(
   const front = nx - 1
   const midY = Math.round(ny / 2)
   const midZ = Math.round(nz / 2)
-  const flange = Math.max(1, Math.round(nx * 0.1))
   const pad = Math.max(1, Math.round(nx * 0.09))
 
   if (id === 'cantilever3d' || id === 'lBracket3d') {
@@ -57,8 +70,7 @@ export function makePreset3D(
       load(x, ny, z, -100 / ((end - start + 1) * (nz + 1)))
     }
   } else {
-    const boltY = Math.round(ny * 0.25), boltZ = Math.round(nz * 0.25)
-    const hole = Math.max(0.8, Math.min(ny, nz) * 0.105)
+    const { y: boltY, z: boltZ, radius: hole, flange } = boltPattern3D(grid)
     const boss = hole + Math.max(1, nz * 0.07)
     const boltDistance = (y: number, z: number) =>
       Math.hypot(Math.min(y, ny - y) - boltY, Math.min(z, nz - z) - boltZ)

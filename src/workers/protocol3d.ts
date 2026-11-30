@@ -7,10 +7,11 @@ import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D }
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from '../solver3d/implicitSdf'
 import type { ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
+import type { LevelSetSettings3D, LevelSetSnapshot3D } from '../solver3d/levelSet3d'
 
-export type TimedSnapshot3D = Snapshot3D & { iterMs: number }
-export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D }
-  | { type: 'preview'; requestId: number; problem: SimpProblem3D; engine?: SolverEngine3D }
+export type TimedSnapshot3D = Snapshot3D & Partial<Pick<LevelSetSnapshot3D, 'phi' | 'targetVolFrac' | 'lambda'>> & { iterMs: number }
+export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?: LevelSetSettings3D }
+  | { type: 'preview'; requestId: number; problem: SimpProblem3D; engine?: SolverEngine3D; levelSet?: LevelSetSettings3D }
   | { type: 'engine'; engine: SolverEngine3D }
   | { type: 'start' | 'pause' | 'step' | 'reset' }
   | { type: 'refine'; threshold?: number }
@@ -27,6 +28,7 @@ export type Preview3D = {
   type: 'preview'
   requestId: number
   density: Float64Array
+  phi?: Float64Array
   passive?: PassiveMasks
   mesh?: AdaptiveMesh3D
   issue?: WorkerIssue3D

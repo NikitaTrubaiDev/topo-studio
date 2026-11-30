@@ -4,11 +4,11 @@
 } from 'three'
 import { createImplicitEvaluator, implicitSkinThickness, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
 
-export type ImplicitColorMode = 'titanium' | 'stress'
+export type ImplicitColorMode = 'titanium' | 'bone' | 'stress'
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
 const marchSteps = 768
 const hitEpsilon = (field: ImplicitField, settings: ImplicitSettings) =>
-  Math.min(settings.minWallMm * 0.025, Math.max(...field.size) * 0.000045)
+  Math.min(settings.style === 'organicBionic' ? Infinity : settings.minWallMm * 0.025, Math.max(...field.size) * 0.000045)
 
 const vertexShader = `
 out vec3 worldPoint;
@@ -54,6 +54,9 @@ uniform bool usesTopology;
 uniform bool hasSolid;
 uniform bool hasVoid;
 uniform bool colorByStress;
+uniform bool organicBionic;
+uniform bool boneFinish;
+uniform float organicPitch;
 uniform vec3 stressPalette[5];
 
 float sdBox(vec3 p) {
@@ -89,6 +92,10 @@ vec4 tpms(vec3 p) {
     0.5 * (2.0 * c2 * c.yzx * s.zxy + s2.yzx * c.zxy * c - s2.zxy * s * s.yzx) + s2 * (c2.yzx + c2.zxy));
 }
 
+vec4 implicitRaw(vec3 p) {
+  return organicBionic ? vec4(0.0) : tpms(p * wave);
+}
+
 struct FieldTaps {
   ivec3 lo;
   ivec3 hi;
@@ -116,7 +123,15 @@ vec4 sampleField(highp sampler3D textureData, FieldTaps taps) {
 
 float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps) {
   FieldTaps taps = fieldTaps(p);
-  vec4 field = (driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
+  vec4 field = (organicBionic || driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
+  float cutout = hasVoid ? -sampleField(voidTexture, taps).r : 0.0;
+  caps = vec3(field.a, cutout, field.b);
+  if (organicBionic) {
+    distance = 0.0;
+    norm = 1.0;
+    float phi = hasSolid ? smin(field.a, field.b, blendMm) : field.a;
+    return hasVoid ? max(phi, cutout) : phi;
+  }
   float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
   norm = max(length(raw.yzw), ${tpmsGradientFloor});
   distance = abs(raw.x) / (wave * norm);
@@ -124,9 +139,7 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
   if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
   if (usesTopology) phi = max(phi, field.a);
   if (hasSolid) phi = smin(phi, field.b, blendMm);
-  float cutout = hasVoid ? -sampleField(voidTexture, taps).r : 0.0;
   if (hasVoid) phi = smax(phi, cutout, blendMm);
-  caps = vec3(field.a, cutout, field.b);
   return phi;
 }
 
@@ -134,7 +147,7 @@ float sceneSdf(vec3 p) {
   float domain = sdBox(p);
   float distance, norm;
   vec3 caps;
-  return max(domain, materialSdf(p, domain, tpms(p * wave), distance, norm, caps));
+  return max(domain, materialSdf(p, domain, implicitRaw(p), distance, norm, caps));
 }
 
 float boxInterior(vec3 p) {
@@ -145,7 +158,7 @@ float boxInterior(vec3 p) {
 float refineMaterial(vec3 p) {
   float distance, norm;
   vec3 caps;
-  return materialSdf(p, boxInterior(p), tpms(p * wave), distance, norm, caps);
+  return materialSdf(p, boxInterior(p), implicitRaw(p), distance, norm, caps);
 }
 
 vec3 calcNormal(vec3 p) {
@@ -153,7 +166,7 @@ vec3 calcNormal(vec3 p) {
   const vec3 b = vec3(-1.0, -1.0, 1.0);
   const vec3 c = vec3(-1.0, 1.0, -1.0);
   const vec3 d = vec3(1.0, 1.0, 1.0);
-  float e = 2.0 * epsilon;
+  float e = organicBionic ? max(2.0 * epsilon, 0.40 * organicPitch) : 2.0 * epsilon;
   return a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
     + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d);
 }
@@ -161,7 +174,7 @@ vec3 calcNormal(vec3 p) {
 float ambientOcclusion(vec3 p, vec3 normal) {
   float occlusion = 0.0;
   float weight = 1.0;
-  float stride = min(0.075 * cellSizeMm, 0.55 * maxWall);
+  float stride = organicBionic ? 1.25 * organicPitch : min(0.075 * cellSizeMm, 0.55 * maxWall);
   for (int i = 1; i <= 5; ++i) {
     float distance = stride * float(i);
     vec3 q = p + normal * distance;
@@ -170,7 +183,7 @@ float ambientOcclusion(vec3 p, vec3 normal) {
     occlusion += weight * max(distance - phi, 0.0) / distance;
     weight *= 0.72;
   }
-  return clamp(1.0 - 0.34 * occlusion, 0.18, 1.0);
+  return clamp(1.0 - (boneFinish ? 0.40 : 0.34) * occlusion, 0.18, 1.0);
 }
 
 vec3 lightSurface(vec3 n, vec3 v, vec3 base, vec3 l, vec3 light, float roughness) {
@@ -212,7 +225,7 @@ void main() {
   vec3 faceNormal = vec3(0.0);
   for (int i = 0; i < ${marchSteps}; ++i) {
     vec3 at = origin + ray * t;
-    vec4 raw = tpms(at * wave);
+    vec4 raw = implicitRaw(at);
     float distance, norm;
     vec3 caps;
     float phi = materialSdf(at, boxInterior(at), raw, distance, norm, caps);
@@ -245,19 +258,22 @@ void main() {
     float margin = abs(phi);
     if (margin <= epsilon) { hit = true; break; }
     if (t >= end) break;
-    // Same Taylor and Boolean bounds as the CPU picker.
-    float b = abs(dot(raw.yzw, ray)) + curvature * max(0.0, distance - phi) + gradeSlope * norm;
-    float c = margin * norm;
-    float twiceA = curvature * (phi > 0.0 ? 1.0 + 2.0 * gradeSlope : 1.0);
-    float clear = min(2.0 * c / (b + sqrt(b * b + 2.0 * twiceA * c)), margin / max(otherSlope, 1e-20));
-    if (usesTopology && phi > 0.0) {
+    // Same trilinear slope and TPMS Taylor bounds as the CPU picker.
+    float clear = margin / max(otherSlope, 1e-20);
+    if (!organicBionic) {
+      float b = abs(dot(raw.yzw, ray)) + curvature * max(0.0, distance - phi) + gradeSlope * norm;
+      float c = margin * norm;
+      float twiceA = curvature * (phi > 0.0 ? 1.0 + 2.0 * gradeSlope : 1.0);
+      clear = min(clear, 2.0 * c / (b + sqrt(b * b + 2.0 * twiceA * c)));
+    }
+    if (!organicBionic && usesTopology && phi > 0.0) {
       float clearance = hasSolid ? 0.25 * blendMm : 0.0;
       float outside = (caps.x - clearance) / max(topologySlope, 1e-20);
       float awayFromBoss = hasSolid ? (caps.z - clearance) / max(solidSlope, 1e-20) : 1e30;
       clear = max(clear, min(outside, awayFromBoss));
     }
-    if (hasVoid) clear = max(clear, caps.y / max(voidSlope, 1e-20));
-    if (hasSolid && phi < 0.0) {
+    if (!organicBionic && hasVoid) clear = max(clear, caps.y / max(voidSlope, 1e-20));
+    if (!organicBionic && hasSolid && phi < 0.0) {
       float margin = hasVoid ? 0.25 * blendMm : 0.0;
       float bossStep = (-caps.z - margin) / max(solidSlope, 1e-20);
       float cutStep = hasVoid ? (-caps.y - margin) / max(voidSlope, 1e-20) : 1e30;
@@ -276,7 +292,7 @@ void main() {
   vec3 n = boundary ? faceNormal : calcNormal(p);
   n = dot(n, n) > 0.0 ? normalize(n) : -ray;
   if (dot(n, ray) > 0.0) n = -n;
-  vec3 base = vec3(0.35, 0.43, 0.52);
+  vec3 base = boneFinish ? vec3(0.66, 0.52, 0.36) : vec3(0.35, 0.43, 0.52);
   if (colorByStress) {
     float stress = clamp(sampleField(fieldTexture, fieldTaps(p)).g, 0.0, 1.0) * 4.0;
     int band = min(3, int(floor(stress)));
@@ -285,9 +301,16 @@ void main() {
   float ao = cut ? 1.0 : ambientOcclusion(p, n);
   vec3 v = -ray;
   vec3 lit = base * (0.42 + 0.22 * n.y);
-  lit += lightSurface(n, v, base, normalize(vec3(0.65, 0.95, 0.48)), vec3(2.9, 2.7, 2.5), 34.0);
-  lit += lightSurface(n, v, base, normalize(vec3(-0.8, 0.24, 0.75)), vec3(0.95, 1.25, 1.58), 20.0);
-  lit += lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(0.75, 1.52, 1.8), 24.0);
+  if (boneFinish) {
+    lit += base * (0.72 * max(dot(n, normalize(vec3(0.65, 0.95, 0.48))), 0.0)
+      + 0.45 * max(dot(n, normalize(vec3(-0.8, 0.24, 0.75))), 0.0));
+    lit += 0.16 * lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(1.0, 0.94, 0.82), 12.0);
+  } else {
+    lit += lightSurface(n, v, base, normalize(vec3(0.65, 0.95, 0.48)), vec3(2.9, 2.7, 2.5), organicBionic ? 64.0 : 34.0);
+    lit += lightSurface(n, v, base, normalize(vec3(-0.8, 0.24, 0.75)), vec3(0.95, 1.25, 1.58), 20.0);
+    lit += lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(0.75, 1.52, 1.8), 24.0);
+    if (organicBionic && !colorByStress) lit += vec3(0.09, 0.15, 0.21) * pow(1.0 - max(dot(n, v), 0.0), 3.0);
+  }
   if (cut) lit = mix(lit, base * vec3(1.64, 1.44, 1.15), 0.76);
   vec4 clip = worldToClip * vec4(p, 1.0);
   gl_FragDepth = 0.5 + 0.5 * (clip.z / clip.w);
@@ -385,6 +408,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     skinMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
     usesTopology: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
     colorByStress: { value: false }, stressPalette: { value: implicitStressPalette },
+    organicBionic: { value: false }, boneFinish: { value: false }, organicPitch: { value: 0 },
   }
   const material = new ShaderMaterial({ glslVersion: GLSL3, vertexShader, fragmentShader, uniforms, side: BackSide })
   material.addEventListener('dispose', () => {
@@ -434,16 +458,20 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
       uniforms.cellSizeMm.value = settings.cellSizeMm
       uniforms.minWall.value = settings.minWallMm
       uniforms.maxWall.value = settings.maxWallMm
-      uniforms.skinMm.value = implicitSkinThickness(settings)
+      const organic = settings.style === 'organicBionic'
+      uniforms.organicBionic.value = organic
+      uniforms.organicPitch.value = Math.min(...next.size.map((span, axis) => span / next.dimensions[axis]))
+      uniforms.skinMm.value = organic ? 0 : implicitSkinThickness(settings)
       uniforms.blendMm.value = settings.blendMm
       uniforms.epsilon.value = hitEpsilon(next, settings)
       uniforms.lattice.value = tpmsTypes.indexOf(settings.lattice)
-      const usesTopology = settings.composition !== 'gradedLattice'
+      const usesTopology = organic || settings.composition !== 'gradedLattice'
       const wallRange = 0.5 * (settings.maxWallMm - settings.minWallMm)
       const driver = wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
       uniforms.driver.value = driver
       uniforms.usesTopology.value = usesTopology
       uniforms.colorByStress.value = color === 'stress'
+      uniforms.boneFinish.value = color === 'bone'
       uniforms.gradeSlopes.value.set(...(driver < 2 ? next.slopes[driver] : next.slopes[0])).multiplyScalar(driver < 2 ? wallRange : 0)
       uniforms.solidSlopes.value.set(...next.slopes[2]).multiplyScalar(Number(next.hasSolid))
       uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(usesTopology))

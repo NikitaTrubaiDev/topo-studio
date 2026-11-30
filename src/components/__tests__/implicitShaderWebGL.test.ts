@@ -13,9 +13,10 @@ const solid = new Uint8Array(64), voidMask = new Uint8Array(64)
 solid[elementIndex(grid, 0, 1, 1)] = 1
 for (let x = 0; x < grid.nelx; x++) voidMask[elementIndex(grid, x, 1, 2)] = 1
 const density = Float64Array.from(solid, (_, i) => i % grid.nelx < 2 ? 0.2 : 0.8)
-const field = buildImplicitField({ grid, elementType: 'hex8', density, threshold: 0.5,
+const input = { grid, elementType: 'hex8', density, threshold: 0.5,
   stress: Float64Array.from(density, (value, i) => value * (1 + i % 3)), stressReference: 2.4,
-  passive: { solid, void: voidMask } })
+  passive: { solid, void: voidMask } } as const
+const field = buildImplicitField(input)
 const carved = { ...defaultImplicitSettings, composition: 'carvedLattice' as const }
 
 const styles = [0, 2].flatMap(shellThicknessMm => [0, 1].flatMap(blendMm =>
@@ -119,20 +120,27 @@ const browser = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/ch
 const backends: [string, string[]][] = [['SwiftShader', ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']]]
 if (process.platform === 'win32') backends.push(['Direct3D 11', ['--enable-gpu', '--use-angle=d3d11', '--ignore-gpu-blocklist']])
 
-it.skipIf(!browser).each(backends)('matches CPU and WebGL2 carved ray hits on %s', (_backend, flags) => {
-  const preview = makeImplicitRaymarch(field, [])
+const shaderModes = backends.flatMap(([backend, flags]) => [false, true].map(organic =>
+  [backend, organic ? 'organic' : 'carved', flags, organic] as const))
+
+it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (_backend, _mode, flags, organic) => {
+  const testField = organic ? buildImplicitField({ ...input, phi: Float64Array.from(density, (value, i) =>
+    solid[i] ? 1 : voidMask[i] ? -1 : 2 * value - 1 + 0.2 * Math.sin(i)) }) : field
+  const preview = makeImplicitRaymarch(testField, [])
   const { material, geometry } = preview.mesh
   const { fragmentShader, uniforms } = material
   // Keep the production marcher and expose its actual hit distance as four bytes.
   const fragment = '#version 300 es\nprecision highp float; precision highp int;\n' +
     'uniform vec3 cameraPosition; uniform mat4 viewMatrix;\n' + fragmentShader.split('  vec3 p = origin + t * ray;')[0] +
     'uint bits = floatBitsToUint(t); fragColor = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0; }'
-  const rays: { origin: Point3; delta: Point3; cut?: number; near?: number; far?: number }[] = [
+  const rays: { origin: Point3; delta: Point3; cut?: number; axis?: number; near?: number; far?: number }[] = [
     { origin: [-12, 18, 18], delta: [1, 0, 0] }, // boss
     { origin: [-12, 18, 30], delta: [1, 0, 0] }, // uninterrupted bore
     { origin: [-12, 9.4, 7.2], delta: [1, 0.07, -0.04] },
     { origin: [63, 25, 26], delta: [-1, -0.13, 0.09] },
     { origin: [62, 18.4, 24.6], delta: [-1, 0, 0], cut: 31.5 },
+    { origin: [36, 62, 12.5], delta: [0.05, -1, 0], cut: 28.7, axis: 1 },
+    { origin: [41, 32.4, 62], delta: [0, 0.05, -1], cut: 33.1, axis: 2 },
     { origin: [16.9, -9, 10.2], delta: [0.29, 1, 0.08] },
     { origin: [34, 21, 11], delta: [-1, 0.1, 0.2] },
     { origin: [6, 18, 18], delta: [1, 0, 0], near: 0.15 }, // inside a boss
@@ -140,24 +148,27 @@ it.skipIf(!browser).each(backends)('matches CPU and WebGL2 carved ray hits on %s
     { origin: [12, 18, 30], delta: [1, 0, 0], near: 0.25 }, // camera inside a bore
     { origin: [-0.1, 18, 18], delta: [1, 0.05, 0.02], near: 0.3 }, // near plane clips the entry face
   ]
-  const cases = tpmsTypes.flatMap(lattice => styles.flatMap(style => {
-    const settings = { ...carved, lattice, ...style }
-    preview.update(field, settings, 'titanium')
+  const settingsList = organic ? [0, 1.5].map(blendMm => ({ ...carved, style: 'organicBionic' as const, blendMm }))
+    : tpmsTypes.flatMap(lattice => styles.map(style => ({ ...carved, lattice, ...style })))
+  const cases = settingsList.flatMap(settings => {
+    preview.update(testField, settings, 'titanium')
     const floats = ['wave', 'curvature', 'minWall', 'maxWall', 'skinMm', 'blendMm', 'epsilon']
-    const ints = ['lattice', 'driver', 'usesTopology', 'hasSolid', 'hasVoid']
+    const ints = ['lattice', 'driver', 'usesTopology', 'hasSolid', 'hasVoid', 'organicBionic']
     const vectors = ['domainSize', 'fieldDimensions', 'gradeSlopes', 'solidSlopes', 'topologySlopes', 'voidSlopes']
-    return rays.map(({ origin, delta, cut, near = 0, far = 160 }): ShaderRay & { expected: number | null } => {
+    return rays.map(({ origin, delta, cut, axis = 0, near = 0, far = 160 }): ShaderRay & { expected: number | null } => {
       const direction = new Vector3(...delta).normalize()
       const viewForward = direction.clone().add(new Vector3(0.3, -0.4, 0.07)).normalize()
       const forward = viewForward.dot(direction)
-      const pick = makeImplicitPicker(field, settings, cut ? [new Plane(new Vector3(-1, 0, 0), cut)] : [])
-      return { origin, target: new Vector3(...origin).add(new Vector3(...delta)).toArray(), section: [cut ?? 48, 48, 48],
+      const pick = makeImplicitPicker(testField, settings, cut ? [new Plane(new Vector3().setComponent(axis, -1), cut)] : [])
+      const section: Point3 = [48, 48, 48]
+      if (cut) section[axis] = cut
+      return { origin, target: new Vector3(...origin).add(new Vector3(...delta)).toArray(), section,
         viewForward: viewForward.toArray(),
         floats: [['cameraNear', near], ['cameraFar', far], ...floats.map((name): [string, number] => [name, uniforms[name].value])],
         ints: ints.map(name => [name, +uniforms[name].value]), vectors: vectors.map(name => [name, uniforms[name].value.toArray()]),
         expected: pick(new Raycaster(new Vector3(...origin), direction, near / forward, far / forward))?.distance ?? null }
     })
-  }))
+  })
   geometry.dispose()
   material.dispose()
   const cache = resolve('.vite')
@@ -165,7 +176,7 @@ it.skipIf(!browser).each(backends)('matches CPU and WebGL2 carved ray hits on %s
   const directory = mkdtempSync(join(cache, 'implicit-webgl-'))
   const fixture = join(directory, 'index.html')
   try {
-    const args = [fragment, cases, field.dimensions, [...field.rgba], [...field.voidSdf!]].map(value => JSON.stringify(value))
+    const args = [fragment, cases, testField.dimensions, [...testField.rgba], [...testField.voidSdf!]].map(value => JSON.stringify(value))
     writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>(' + renderRays.toString() + ')(' + args.join(',') + ')</script>')
     const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
       ...flags, '--user-data-dir=' + join(directory, 'profile'),

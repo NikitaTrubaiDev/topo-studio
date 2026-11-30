@@ -1,4 +1,3 @@
-import type { ReactNode } from 'react'
 import type { WorkbenchProps } from '../App'
 import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
@@ -14,23 +13,40 @@ export default function ImplicitWorkbench3D(props: WorkbenchProps) {
 }
 
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
-  resolution, changeResolution, settings, change, color, changeColor, fill, metrics, threshold, setThreshold, status }: ImplicitSetupProps) {
-  const { t, number, significant } = useTranslation()
+  resolution, changeResolution, settings, change, color, changeColor, fill, frame, threshold, setThreshold, status,
+  geometry, surfaceTension, changeSurfaceTension }: ImplicitSetupProps) {
+  const { t, number, significant, fixed } = useTranslation()
+  const organic = settings.style === 'organicBionic'
   const size = [grid.widthMm, grid.heightMm, grid.depthMm]
-  const mass = fill === undefined ? undefined
-    : fill * grid.widthMm * grid.heightMm * grid.depthMm * materials[material].densityKgM3 / 1e6
+  const metrics = frame?.metrics
+  const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
+  const mass = organic ? metrics?.mass ?? estimate : estimate
   const safety = metrics?.safetyFactor
   const safetyClass = safety === undefined ? undefined : safety < 1 ? 'fail' : safety < 1.5 ? 'caution' : 'safe'
   return <>
     <section className="implicit-shape-3d">
+      <div className="field-3d">
+        <Tooltip message="hint3dImplicitStyle" info={t('implicitStyle3d')}><span id="implicit-style-3d">{t('implicitStyle3d')}</span></Tooltip>
+        <div className="segmented implicit-style-3d" role="group" aria-labelledby="implicit-style-3d">
+          <button type="button" aria-pressed={organic} onClick={() => change({ ...settings, style: 'organicBionic' })}>{t('organicBionic3d')}</button>
+          <button type="button" aria-pressed={!organic} onClick={() => change({ ...settings, style: 'tpmsLattice' })}>{t('tpmsLattice3d')}</button>
+        </div>
+      </div>
       <LabeledControl id="implicit-preset-3d" name={t('implicitShape3d')} tip="hint3dImplicitPreset">
         <select id="implicit-preset-3d" value={preset} onChange={event => selectPreset(event.target.value as Preset3D)}
-          aria-describedby="implicit-shape-detail-3d implicit-dimensions-3d">
+          aria-describedby="implicit-shape-detail-3d">
           {presets3D.map(value => <option key={value} value={value}>{t(value)}</option>)}
         </select>
       </LabeledControl>
       <p className="hint" id="implicit-shape-detail-3d">{t(`${preset}Detail`)}</p>
-      <p className="implicit-dimensions-3d" id="implicit-dimensions-3d">{size.map(value => number(value)).join(' × ')} {t('mm')}</p>
+      <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
+        <select id="implicit-quality-3d" value={resolution} onChange={event => changeResolution(Number(event.target.value))}>
+          {qualities.map((label, i) => <option key={label} value={i}>{t(label)} {resolutions3D[i].join('×')}</option>)}
+        </select>
+      </LabeledControl>
+    </section>
+    {geometry}
+    <section className="implicit-controls-3d">
       <LabeledControl id="implicit-material-3d" name={t('material')} tip="tipMaterial">
         <select id="implicit-material-3d" value={material}
           onChange={event => changeMaterial(event.target.value as ImplicitSetupProps['material'])}>
@@ -39,47 +55,77 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       </LabeledControl>
       <div className="field-3d">
         <div className="parameter-label">
-          <Tooltip message="tipVolumeFraction" info={t('implicitTargetVolume3d')}>
+          <Tooltip message={organic ? 'hint3dOrganicVolume' : 'tipVolumeFraction'} info={t('implicitTargetVolume3d')}>
             <label htmlFor="implicit-volfrac-3d">{t('implicitTargetVolume3d')}</label>
           </Tooltip>
           <output>{number(Math.round(volFrac * 100))}%</output>
         </div>
-        <input id="implicit-volfrac-3d" type="range" min={0.02} max={1} step={0.01} value={volFrac}
+        <input id="implicit-volfrac-3d" type="range" min={organic ? 0.12 : 0.02} max={organic ? 0.60 : 1} step={0.01} value={volFrac}
           aria-valuetext={`${number(Math.round(volFrac * 100))}%`} onChange={event => changeVolume(event.target.valueAsNumber)} />
       </div>
-      <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
-        <select id="implicit-quality-3d" value={resolution} onChange={event => changeResolution(Number(event.target.value))}>
-          {qualities.map((label, i) => <option key={label} value={i}>{t(label)} {resolutions3D[i].join('×')}</option>)}
+      {organic && <>
+        <div className="field-3d">
+          <div className="parameter-label">
+            <Tooltip message="hint3dSurfaceTension" info={t('surfaceTension3d')}>
+              <label htmlFor="implicit-surface-tension-3d">{t('surfaceTension3d')}</label>
+            </Tooltip>
+            <output>{fixed(surfaceTension, 2)}</output>
+          </div>
+          <input id="implicit-surface-tension-3d" type="range" min={0.02} max={1.5} step={0.01} value={surfaceTension}
+            aria-valuetext={fixed(surfaceTension, 2)} onChange={event => changeSurfaceTension(event.target.valueAsNumber)} />
+        </div>
+        <div className="field-3d">
+          <div className="parameter-label">
+            <Tooltip message="hint3dOrganicBlend" info={t('implicitBlend3d')}>
+              <label htmlFor="implicit-blendMm-3d">{t('implicitBlend3d')}</label>
+            </Tooltip>
+            <output>{fixed(settings.blendMm, 2)} {t('mm')}</output>
+          </div>
+          <input id="implicit-blendMm-3d" type="range" min={0} max={Math.max(settings.blendMm, Math.max(...size) / 20)} step="any" value={settings.blendMm}
+            aria-valuetext={`${fixed(settings.blendMm, 2)} ${t('mm')}`}
+            onChange={event => change({ ...settings, blendMm: event.target.valueAsNumber })} />
+        </div>
+      </>}
+      <LabeledControl id="implicit-finish-3d" name={t('surfaceFinish3d')} tip="hint3dSurfaceFinish">
+        <select id="implicit-finish-3d" value={color} onChange={event => changeColor(event.target.value as ImplicitSetupProps['color'])}>
+          <option value="titanium">{t('liquidTitanium3d')}</option>
+          <option value="bone">{t('organicBone3d')}</option>
+          <option value="stress">{t('stressMap3d')}</option>
         </select>
       </LabeledControl>
     </section>
-    <ImplicitControls3D settings={settings} change={change} color={color} changeColor={changeColor}
-      span={Math.max(...size)} fill={fill} threshold={threshold} setThreshold={setThreshold}>
-      <div className="implicit-engineering-3d">
+    {!organic && <ImplicitControls3D settings={settings} change={change}
+      span={Math.max(...size)} fill={fill} threshold={threshold} setThreshold={setThreshold} />}
+    <section className="implicit-engineering-3d">
         <h3>{t('engineering')}</h3>
         <dl>
-          <div><dt><Tooltip message="hint3dImplicitMass" info={t('mass')}>{t('mass')}</Tooltip></dt>
+          <div><dt><Tooltip message={organic ? 'hint3dOrganicMass' : 'hint3dImplicitMass'} info={t('currentMass3d')}>{t('currentMass3d')}</Tooltip></dt>
             <dd>{significant(mass)} {t('g')}</dd></div>
+          {organic && <>
+            <div><dt><Tooltip message="tipMass" info={t('mass')}>{t('mass')}</Tooltip></dt>
+              <dd>{significant(metrics && metrics.initialMass - metrics.mass)} {t('g')} · {fixed(metrics?.saved, 1)}%</dd></div>
+            <div><dt><Tooltip message="tipVolume" info={t('volume')}>{t('volume')}</Tooltip></dt>
+              <dd>{fixed(fill === undefined ? undefined : fill * 100, 1)}%</dd></div>
+            <div><dt><Tooltip message="tipCompliance" info={t('compliance')}>{t('compliance')}</Tooltip></dt>
+              <dd>{significant(frame?.compliance)} {t('N')}·{t('mm')}</dd></div>
+          </>}
           <div><dt><Tooltip message="hint3dDeflection" info={t('deflection')}>{t('deflection')}</Tooltip></dt>
             <dd>{significant(metrics?.maxDeflection)} {t('mm')}</dd></div>
           <div><dt><Tooltip message="hint3dSafety" info={t('safety')}>{t('safety')}</Tooltip></dt>
             <dd className={safetyClass}>{significant(safety)}</dd></div>
+          {organic && <div><dt><Tooltip message="hint3dOrganicP95" info={t('p95Safety')}>{t('p95Safety')}</Tooltip></dt>
+            <dd>{significant(metrics?.p95SafetyFactor)}</dd></div>}
         </dl>
-        <p className="hint">{t('implicitEngineeringNote3d')}</p>
         {status}
-      </div>
-    </ImplicitControls3D>
+    </section>
   </>
 }
 
-function ImplicitControls3D({ settings, change, color, changeColor, span, fill, threshold, setThreshold, children }: {
+function ImplicitControls3D({ settings, change, span, fill, threshold, setThreshold }: {
   settings: ImplicitSettings
   change: (settings: ImplicitSettings) => void
-  color: ImplicitSetupProps['color']
-  changeColor: ImplicitSetupProps['changeColor']
   threshold: number
   setThreshold: (threshold: number) => void
-  children: ReactNode
   span: number
   fill?: number
 }) {
@@ -103,13 +149,6 @@ function ImplicitControls3D({ settings, change, color, changeColor, span, fill, 
         {options.map(([value, message]) => <option key={value} value={value}>{t(message)}</option>)}
       </select>
     </LabeledControl>)}
-    <div className="field-3d">
-      <Tooltip message="hint3dImplicitColor" info={t('implicitColor3d')}><span id="implicit-color-3d">{t('implicitColor3d')}</span></Tooltip>
-      <div className="segmented implicit-color-3d" role="group" aria-labelledby="implicit-color-3d">
-        {([['titanium', 'titanium3d'], ['stress', 'stressMap3d']] as const).map(([value, label]) =>
-          <button key={value} type="button" aria-pressed={color === value} onClick={() => changeColor(value)}>{t(label)}</button>)}
-      </div>
-    </div>
     {limits.map(([key, label, hint, min, max]) => <div key={key} className="field-3d">
       <div className="parameter-label">
         <Tooltip message={hint} info={t(label)}><label htmlFor={`implicit-${key}-3d`}>{t(label)}</label></Tooltip>
@@ -139,6 +178,5 @@ function ImplicitControls3D({ settings, change, color, changeColor, span, fill, 
         style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1,
       }).format(fill)}</output>
     </div>
-    {children}
   </section>
 }
