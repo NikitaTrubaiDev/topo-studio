@@ -11,10 +11,10 @@ import {
 
 export const resolutions3D = [[30, 16, 16], [48, 24, 18], [64, 32, 20], [80, 40, 22]] as const
 export const qualityLabels3D = ['implicitFast3d', 'implicitBalanced3d', 'implicitHigh3d', 'implicitUltra3d'] as const
-export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16]] as const
+export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16], [44, 22, 18]] as const
 // Symmetry-conforming faces around dense fixture interfaces can use
 // 24 tetrahedra per fine brick. These budgets leave room for their faces.
-const adaptiveEngineeringResolutions3D = [[24, 12, 8], [28, 14, 10], [30, 16, 10]] as const
+const adaptiveEngineeringResolutions3D = [[24, 12, 8], [28, 14, 10], [30, 16, 10], [34, 16, 12]] as const
 const engineeringPresets = {
   droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.14 },
   suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 48, defaultVolFrac: 0.20 },
@@ -135,7 +135,7 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   }
 
   function axiallyInside({ axis, start, end }: Ring3D, point: Vector3D) {
-    return point[axis] >= start && point[axis] < end
+    return point[axis] >= start && point[axis] <= end
   }
 
   function cylinder({ axis, center, start, end }: Ring3D, radius: number, role: AnalyticalFeature3D['role']): AnalyticalFeature3D {
@@ -175,7 +175,13 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
       point[(axis + 2) % 3] += v
       return physical(point)
     })
-    for (const corner of sign > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2]) facets.push(...corners[corner])
+    const middle: Vector3D = [
+      (corners[0][0] + corners[2][0]) / 2,
+      (corners[0][1] + corners[2][1]) / 2,
+      (corners[0][2] + corners[2][2]) / 2,
+    ]
+    const ring = sign > 0 ? [0, 1, 2, 3] : [0, 3, 2, 1]
+    for (let i = 0; i < 4; i++) facets.push(...corners[ring[i]], ...corners[ring[(i + 1) % 4]], ...middle)
   }
 
   function face(axis: Axis, center: Vector3D, axial: number, sign: -1 | 1,
@@ -191,7 +197,7 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     normal[axis] = sign
     position[axis] = boundary * pitch[axis]
     return { kind: 'face', normal, center: position, facets: Float64Array.from(facets),
-      areaMm2: (facets.length / 18) * pitch[(axis + 1) % 3] * pitch[(axis + 2) % 3] }
+      areaMm2: (facets.length / 36) * pitch[(axis + 1) % 3] * pitch[(axis + 2) % 3] }
   }
 
   function pad(feature: Ring3D, outerRadius: number, sign: -1 | 1) {
@@ -248,11 +254,12 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
       hardware.drill({ ...motor, start: -2, end: 66 })
       const target = hardware.pad(motor, 18, -1)
       const roll = i < 2 ? 1 : -1, pitch = i % 2 === 0 ? 1 : -1
-      first.push({ id: `motor-${i + 1}-lift`, kind: 'force', target, vector: [0, 25, 0] })
-      second.push({ id: `motor-${i + 1}-roll`, kind: 'force', target, vector: [0, 18 * roll, 0] },
-        { id: `motor-${i + 1}-yaw-roll`, kind: 'torque', target, axis: 'y', momentNm: 0.32 * roll * pitch })
-      third.push({ id: `motor-${i + 1}-pitch`, kind: 'force', target, vector: [0, 18 * pitch, 0] },
-        { id: `motor-${i + 1}-yaw-pitch`, kind: 'torque', target, axis: 'y', momentNm: -0.32 * roll * pitch })
+      // Yaw is an axial vector. Counter-rotation and lift share the same
+      // mirror parity, while roll and pitch reverse under one reflection.
+      first.push({ id: `motor-${i + 1}-lift`, kind: 'force', target, vector: [0, 25, 0] },
+        { id: `motor-${i + 1}-yaw`, kind: 'torque', target, axis: 'y', momentNm: 0.32 * roll * pitch })
+      second.push({ id: `motor-${i + 1}-roll`, kind: 'force', target, vector: [0, 18 * roll, 0] })
+      third.push({ id: `motor-${i + 1}-pitch`, kind: 'force', target, vector: [0, 18 * pitch, 0] })
     })
   } else if (id === 'suspensionUpright') {
     const bore = (x: number, y: number, radius: number, halfLength: number): Ring3D =>
@@ -282,6 +289,9 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
     for (const boss of bosses) {
       hardware.ring(boss, 13.5)
       hardware.drill({ ...boss, start: -2, end: 98 })
+      // Keep socket access clear down to the seating face. The leg can
+      // still blend into the outside and the side wall below the seat.
+      hardware.drill({ ...boss, radius: 13.5, start: boss.end, end: 98 })
     }
     bosses.forEach((boss, i) => supportRegions.push({ id: `base-bolt-${i + 1}`, kind: 'fixed', target: hardware.pad(boss, 13.5, -1) }))
 

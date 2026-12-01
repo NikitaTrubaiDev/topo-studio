@@ -300,14 +300,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const mesh = refinedMesh ?? preview?.mesh
   const boundaryPassive = problem.passive
   const boundarySymmetry = problem.params.symmetry
+  const analyticalFeatures = problem.analyticalFeatures
   const domainProblem = useMemo(() => ({ grid, params: { ...defaultParams3D, symmetry: boundarySymmetry }, passive: boundaryPassive }),
     [grid, boundarySymmetry, boundaryPassive])
   const getPicker = useMemo(() => {
     let workspace: SurfacePicking3D | undefined
     return () => workspace ??= new SurfacePicking3D(imported && !imported.mask
       ? translatedSurface3D(imported.source.mesh, imported.origin ?? [0, 0, 0])
-      : stockSurface3D(grid, brickMasks3D(domainProblem).voidMask), grid, !imported && preset === 'boltBracket3d')
-  }, [domainProblem, grid, imported, preset])
+      : stockSurface3D(grid, brickMasks3D(domainProblem).voidMask), grid, analyticalFeatures)
+  }, [domainProblem, grid, imported, analyticalFeatures])
   const resolveTarget = useMemo(() => {
     let domain: ReturnType<typeof boundaryDomain3D> | undefined
     return (target: BoundaryTarget3D) => (domain ??= boundaryDomain3D(domainProblem, mesh))(target)
@@ -321,7 +322,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const passive = preview?.passive
   const implicitPassive = passive ?? problem.passive
   const phi = frame?.phi ?? preview?.phi
-  const analyticalFeatures = problem.analyticalFeatures
   const implicitInput = useMemo<ImplicitFieldInput | undefined>(() =>
     active && ImplicitSetup && density && (!liquid || phi) ? {
       density, grid, elementType, passive: implicitPassive, threshold: skeletal ? skeletalImplicitThreshold : settings.threshold,
@@ -865,7 +865,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
               {(isAdaptive ? adaptiveResolutions3D : resolutions3D).map((value, i) => {
                 const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, isAdaptive, size).grid
                 const divisions = imported ? value : isAdaptive ? [nelx / 2, nely / 2, nelz / 2] : [nelx, nely, nelz]
-                return <option key={i} value={i}>{!isAdaptive && `${t(qualityLabels3D[i])} · `}{divisions.join(' × ')}</option>
+                return <option key={i} value={i}>{t(qualityLabels3D[i])} · {divisions.join(' × ')}</option>
               })}
             </select>
           </LabeledControl>

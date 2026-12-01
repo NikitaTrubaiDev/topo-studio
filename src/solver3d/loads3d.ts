@@ -235,6 +235,23 @@ export function boundaryDomain3D(problem: Pick<SimpProblem3D, 'grid' | 'params' 
     }
   }
 
+  function nearestNodes(point: Vector3D, radius: number, sides = 0) {
+    const tie = radius * radius * 1e-10
+    const best: number[] = []
+    let distance = Infinity
+    visit(point, radius, sides, (node, _, square) => {
+      if (square + tie < distance) {
+        best.length = 0
+        best.push(node)
+        distance = square
+      } else if (square <= distance + tie) {
+        best.push(node)
+        if (square < distance) distance = square
+      }
+    })
+    return best
+  }
+
   function nearest(point: Vector3D, radius: number, sides = 0) {
     let best = -1, distance = Infinity
     visit(point, radius, sides, (node, _, square) => {
@@ -282,9 +299,10 @@ export function boundaryDomain3D(problem: Pick<SimpProblem3D, 'grid' | 'params' 
           const sides = target.kind === 'face' ? planarSides
             : surfaceSides(unit3D(perpendicular3D(sub3D(target.center, point), axis)), axis)
           if (!sides) continue
-          const node = nearest(point, gridDiagonal * (mesh ? 1.01 : 0.75), sides)
-          if (node < 0) continue
-          weights.set(node, (weights.get(node) ?? 0) + weight)
+          const nodes = nearestNodes(point, gridDiagonal * (mesh ? 1.01 : 0.75), sides)
+          if (!nodes.length) continue
+          const split = weight / nodes.length
+          for (const node of nodes) weights.set(node, (weights.get(node) ?? 0) + split)
           mappedArea += weight
         }
       }

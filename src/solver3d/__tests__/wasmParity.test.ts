@@ -87,7 +87,7 @@ describe.each([
   }, 60_000)
 })
 
-it.each(['x', 'xz', 'xyz'] as const)('matches Hex8 SIMD and TypeScript updates with %s symmetry', symmetry => {
+it.each(['x', 'y', 'z', 'xz', 'xyz'] as const)('matches Hex8 SIMD and TypeScript updates with %s symmetry', symmetry => {
   const base = problemFor('hex8', false, [12, 6, 4])
   const problem = { ...base, params: { ...base.params, heaviside: true, symmetry } }
   const js = new Simp3D(problem), wasm = new Simp3D(problem, undefined, undefined, backend)

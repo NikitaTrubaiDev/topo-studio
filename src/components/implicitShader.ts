@@ -71,13 +71,14 @@ float sdBox(vec3 p, vec3 lo, vec3 hi) {
 
 float sdCylinder(vec3 p, int axis, vec2 dimensions) {
   vec2 section = axis == 0 ? p.yz : axis == 1 ? p.xz : p.xy;
-  vec2 q = vec2(length(section), abs(p[axis])) - dimensions;
+  float height = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+  vec2 q = vec2(length(section), abs(height)) - dimensions;
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
 }
 
 vec2 analyticalDistances(vec3 p) {
   vec2 distance = vec2(1e20);
-  for (int i = 0; i < featureCount; ++i) {
+  for (int i = 0; i < ${analyticalCapacity} && i < featureCount; ++i) {
     vec4 a = featureA[i], b = featureB[i];
     int kind = int(abs(a.w));
     float phi = kind == 4 ? sdBox(p, a.xyz, b.xyz) : sdCylinder(p - a.xyz, kind - 1, b.xy);
@@ -154,22 +155,20 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
   vec4 field = (organicBionic || driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
   float cutout = hasVoid ? -sampleField(voidTexture, taps).r : 0.0;
   caps = vec3(field.a, cutout, field.b);
-  if (organicBionic) {
-    distance = 0.0;
-    norm = 1.0;
-    float phi = hasSolid ? smin(field.a, field.b, blendMm) : field.a;
-    phi = composeAnalytical(p, phi);
-    return hasVoid ? max(phi, cutout) : phi;
+  distance = 0.0;
+  norm = 1.0;
+  float phi = field.a;
+  if (!organicBionic) {
+    float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
+    norm = max(length(raw.yzw), ${tpmsGradientFloor});
+    distance = abs(raw.x) / (wave * norm);
+    phi = distance - 0.5 * mix(minWall, maxWall, grade);
+    if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
+    if (usesTopology) phi = max(phi, field.a);
   }
-  float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
-  norm = max(length(raw.yzw), ${tpmsGradientFloor});
-  distance = abs(raw.x) / (wave * norm);
-  float phi = distance - 0.5 * mix(minWall, maxWall, grade);
-  if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
-  if (usesTopology) phi = max(phi, field.a);
   if (hasSolid) phi = smin(phi, field.b, blendMm);
   phi = composeAnalytical(p, phi);
-  if (hasVoid) phi = smax(phi, cutout, blendMm);
+  if (hasVoid) phi = organicBionic ? max(phi, cutout) : smax(phi, cutout, blendMm);
   return phi;
 }
 
@@ -222,6 +221,12 @@ vec3 lightSurface(vec3 n, vec3 v, vec3 base, vec3 l, vec3 light, float roughness
   float diffuse = max(dot(n, l), 0.0);
   float highlight = pow(max(dot(n, normalize(l + v)), 0.0), roughness);
   return light * (base * (0.38 * diffuse) + mix(0.2 * base, base, 0.65) * highlight * diffuse);
+}
+
+vec3 boxFaceNormal(vec3 distances, float hit, vec3 ray) {
+  if (distances.x == hit) return vec3(sign(ray.x), 0.0, 0.0);
+  if (distances.y == hit) return vec3(0.0, sign(ray.y), 0.0);
+  return vec3(0.0, 0.0, sign(ray.z));
 }
 
 void main() {
@@ -277,14 +282,12 @@ void main() {
       break;
     }
     if (i == 0 && enter >= nearPlane && phi <= 0.0) {
-      int axis = enters.x == enter ? 0 : enters.y == enter ? 1 : 2;
-      faceNormal[axis] = -sign(ray[axis]);
+      faceNormal = -boxFaceNormal(enters, enter, ray);
       boundary = hit = true;
       break;
     }
     if (t >= leave && phi <= 0.0) {
-      int axis = leaves.x == leave ? 0 : leaves.y == leave ? 1 : 2;
-      faceNormal[axis] = sign(ray[axis]);
+      faceNormal = boxFaceNormal(leaves, leave, ray);
       boundary = hit = true;
       break;
     }

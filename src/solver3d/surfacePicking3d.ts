@@ -1,7 +1,6 @@
 import { elementSurface3D } from './mesh3d'
-import { boltBracketBores3D } from './presets3d'
 import { signedTriangleVolume6, type Surface3D } from './surface3d'
-import { cellSize, nodePosition, type BoreTarget3D, type FaceTarget3D, type Grid3D, type Vector3D } from './types3d'
+import { cellSize, nodePosition, type AnalyticalFeature3D, type BoreTarget3D, type FaceTarget3D, type Grid3D, type Vector3D } from './types3d'
 import { add3D, basis3D, cross3D, dot3D, norm3D, perpendicular3D, scale3D, solveSymmetric3D, sub3D,
   symmetricEigen3D, unit3D, xyz3D } from './vectors3d'
 
@@ -9,6 +8,26 @@ type Facet = { ids: readonly number[]; points: readonly Vector3D[]; normal: Vect
 const zero: Vector3D = [0, 0, 0]
 const planarCosine = Math.cos(12 * Math.PI / 180)
 const smoothCosine = Math.cos(52 * Math.PI / 180)
+
+/** An axis-aligned cut through a concentric boss defines a preset bore.
+ * Use the shared axial span to distinguish adjacent ears and counterbores. */
+function presetBores(features: readonly AnalyticalFeature3D[]) {
+  const cylinders = features.filter(feature => feature.kind === 'cylinder')
+  return cylinders.flatMap(boss => {
+    if (boss.role !== 'solid') return []
+    const index = 'xyz'.indexOf(boss.axis)
+    return cylinders.flatMap(cut => {
+      if (cut.role !== 'void' || cut.axis !== boss.axis || cut.radius >= boss.radius ||
+        !cut.center.every((value, i) => i === index || value === boss.center[i])) return []
+      const start = Math.max(boss.center[index] - boss.halfLength, cut.center[index] - cut.halfLength)
+      const end = Math.min(boss.center[index] + boss.halfLength, cut.center[index] + cut.halfLength)
+      if (end <= start) return []
+      const center: [number, number, number] = [...boss.center]
+      center[index] = (start + end) / 2
+      return [{ center, axis: basis3D[index], radiusMm: cut.radius, lengthMm: end - start, index, start, end }]
+    })
+  })
+}
 
 export function stockSurface3D(grid: Grid3D, voidMask: Uint8Array): Surface3D {
   const { positions, triangles } = elementSurface3D(grid, 'hex8', voidMask.map(bit => 1 - bit), 0.5, false)
@@ -106,12 +125,12 @@ export class SurfacePicking3D {
   private readonly axisByFacet = new Map<number, BoreTarget3D>()
   private bores?: BoreTarget3D[]
 
-  constructor(readonly surface: Surface3D, grid: Grid3D, boltBracket = false) {
+  constructor(readonly surface: Surface3D, grid: Grid3D, features: readonly AnalyticalFeature3D[] = []) {
     const { vertices, triangles, brepFaces } = surface
     this.tolerance = Math.max(grid.widthMm, grid.heightMm, grid.depthMm) * 2e-6
     this.pitch = Math.hypot(...cellSize(grid))
     this.faceSnap = Math.min(...cellSize(grid)) / 2 + this.tolerance
-    this.features = boltBracket ? boltBracketBores3D(grid) : []
+    this.features = presetBores(features)
     const count = triangles.length / 3, stride = vertices.length / 3
     this.neighbors = Array.from({ length: count }, () => [])
     let signedVolume = 0
@@ -253,15 +272,15 @@ export class SurfacePicking3D {
       bores.push(target)
       for (const id of ids) this.axisByFacet.set(id, target)
     }
-    for (const { y, z, ry, rz, depth } of this.features) {
-      const center: Vector3D = [depth / 2, y, z], axis = basis3D[0]
+    for (const { center, axis, radiusMm, lengthMm, index, start, end } of this.features) {
       const ids = this.facets.flatMap(({ points, normal }, id) => {
-        if (Math.abs(normal[0]) > 0.3 || points.some(point => point[0] > depth + this.tolerance)) return []
+        if (Math.abs(normal[index]) > 0.3) return []
         const middle = scale3D(points.reduce(add3D, zero), 1 / 3)
+        if (middle[index] < start - this.tolerance || middle[index] > end + this.tolerance) return []
         const radial = perpendicular3D(sub3D(center, middle), axis)
-        return Math.hypot(radial[1] / ry, radial[2] / rz) < 1.8 && dot3D(unit3D(radial), normal) > 0.55 ? [id] : []
+        return norm3D(radial) < 1.8 * radiusMm && dot3D(unit3D(radial), normal) > 0.55 ? [id] : []
       })
-      if (ids.length) accept({ kind: 'bore', axis, center, radiusMm: Math.sqrt(ry * rz), lengthMm: depth, facets: this.pack(ids) }, ids)
+      if (ids.length) accept({ kind: 'bore', axis, center, radiusMm, lengthMm, facets: this.pack(ids) }, ids)
     }
     const candidates: { target: BoreTarget3D; ids: number[] }[] = []
     const track = (ids: number[]) => {

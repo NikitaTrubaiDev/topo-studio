@@ -56,7 +56,8 @@ it.each(['boltBracket3d', 'droneFrame', 'aeroBracket', 'suspensionUpright'] as c
         if (bore.kind !== 'cylinder' || bore.role !== 'void') continue
         const a = 'xyz'.indexOf(bore.axis), u = (a + 1) % 3, v = (a + 2) % 3
         const boss = analyticalFeatures?.find(feature => feature.role === 'solid' && feature.kind === 'cylinder' &&
-          feature.axis === bore.axis && feature.center[u] === bore.center[u] && feature.center[v] === bore.center[v])
+          feature.axis === bore.axis && feature.center[u] === bore.center[u] && feature.center[v] === bore.center[v] &&
+          Math.abs(feature.center[a] - bore.center[a]) < bore.halfLength)
         if (!boss || boss.kind !== 'cylinder') continue
         checkedBores++
         const point: Point3 = [...boss.center]

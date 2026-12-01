@@ -56,26 +56,35 @@ type ShaderRay = {
 }
 
 // Serialized into the local browser fixture. It deliberately uses only browser globals.
-function renderRays(fragment: string, rays: ShaderRay[], dimensions: Point3, rgba: number[], cutouts: number[]) {
+function renderRays(fragment: string, production: string, rays: ShaderRay[], dimensions: Point3, rgba: number[], cutouts: number[]) {
   const output = document.querySelector('#result')!
   try {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
-    const gl = canvas.getContext('webgl2')
-    if (!gl) throw Error('WebGL2 unavailable')
-    const program = gl.createProgram()!
+    const context = canvas.getContext('webgl2')
+    if (!context) throw Error('WebGL2 unavailable')
+    const gl = context
     const vertex = '#version 300 es\nuniform vec3 rayTarget; out vec3 worldPoint; void main() {' +
       'vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);' +
       'gl_Position = vec4(p, 0.0, 1.0); worldPoint = rayTarget; }'
-    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
-      const shader = gl.createShader(type)!
-      gl.shaderSource(shader, source)
-      gl.compileShader(shader)
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader) ?? '')
-      gl.attachShader(program, shader)
+    function link(source: string) {
+      const program = gl.createProgram()!
+      for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, source]] as const) {
+        const shader = gl.createShader(type)!
+        gl.shaderSource(shader, text)
+        gl.compileShader(shader)
+        const log = gl.getShaderInfoLog(shader)?.trim()
+        if (log || !gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(log || 'Shader compilation failed')
+        gl.attachShader(program, shader)
+        gl.deleteShader(shader)
+      }
+      gl.linkProgram(program)
+      const log = gl.getProgramInfoLog(program)?.trim()
+      if (log || !gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(log || 'Shader linking failed')
+      return program
     }
-    gl.linkProgram(program)
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program) ?? '')
+    gl.deleteProgram(link(production))
+    const program = link(fragment)
     gl.useProgram(program)
     gl.disable(gl.DITHER)
     const uniform = (name: string) => gl.getUniformLocation(program, name)
@@ -141,8 +150,10 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
   const { material, geometry } = preview.mesh
   const { fragmentShader, uniforms } = material
   // Keep the production marcher and expose its actual hit distance as four bytes.
-  const fragment = '#version 300 es\nprecision highp float; precision highp int;\n' +
-    'uniform vec3 cameraPosition; uniform mat4 viewMatrix;\n' + fragmentShader.split('  vec3 p = origin + t * ray;')[0] +
+  const header = '#version 300 es\nprecision highp float; precision highp int;\n' +
+    'uniform vec3 cameraPosition; uniform mat4 viewMatrix;\n'
+  const production = header + fragmentShader.replace(/^\s*#include <.*>$/gm, '')
+  const fragment = header + fragmentShader.split('  vec3 p = origin + t * ray;')[0] +
     'uint bits = floatBitsToUint(t); fragColor = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0; }'
   const rays: { origin: Point3; delta: Point3; cut?: number; axis?: number; near?: number; far?: number }[] = exact ? [
     { origin: [-6, 24, 24], delta: [1, 0, 0] },
@@ -200,7 +211,7 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
   const directory = mkdtempSync(join(cache, 'implicit-webgl-'))
   const fixture = join(directory, 'index.html')
   try {
-    const args = [fragment, cases, testField.dimensions, [...testField.rgba], testField.voidSdf ? [...testField.voidSdf] :
+    const args = [fragment, production, cases, testField.dimensions, [...testField.rgba], testField.voidSdf ? [...testField.voidSdf] :
       Array.from({ length: testField.rgba.length / 4 }, () => 0)].map(value => JSON.stringify(value))
     writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>(' + renderRays.toString() + ')(' + args.join(',') + ')</script>')
     const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',

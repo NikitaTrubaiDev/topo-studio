@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { dictionaries, languages } from '../../i18n/dictionaries'
-import { generateAdaptiveMesh3D } from '../adaptiveMesh3d'
+import { generateAdaptiveMesh3D, maxAdaptiveTetrahedra3D } from '../adaptiveMesh3d'
 import { rigidRank3D } from '../design3d'
 import { prepareImplicitExport } from '../implicitExport'
 import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, skeletalImplicitThreshold } from '../implicitSdf'
@@ -62,22 +62,29 @@ it.each([
   }
   const moments = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? [])
     .filter(load => load.kind === 'torque').map(load => load.momentNm))
-  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32, -0.32, 0.32, 0.32, -0.32], suspensionUpright: [180], aeroBracket: [] }[preset])
+  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32], suspensionUpright: [180], aeroBracket: [] }[preset])
 })
 
 it.each(presets3D)('%s validates with feasible defaults at every quality and element type', preset => {
   for (const elementType of ['hex8', 'tet4', 'adaptiveTet4'] as const) {
     const adaptive = elementType === 'adaptiveTet4'
     const tiers = adaptive ? adaptiveResolutions3D : resolutions3D
+    expect(tiers).toHaveLength(4)
+    let previousCount = 0
     for (let tier = 0; tier < tiers.length; tier++) {
       const { grid, impossible } = resolvePresetGrid3D(preset, tier, adaptive)
       const context = `${elementType} quality ${tier}`
       expect(impossible, context).toBe(false)
+      expect(elementCount(grid), context).toBeGreaterThan(previousCount)
+      previousCount = elementCount(grid)
       const pitch = cellSize(grid)
       expect(Math.max(...pitch) / Math.min(...pitch), context).toBeLessThanOrEqual(4)
       const base = makePreset3D(preset, grid, undefined, undefined, elementType)
       const mesh = adaptive ? generateAdaptiveMesh3D(base) : undefined
-      if (mesh) preflightAdaptiveSolver3D(base, mesh)
+      if (mesh) {
+        expect(mesh.stats.elements, context).toBeLessThanOrEqual(maxAdaptiveTetrahedra3D)
+        preflightAdaptiveSolver3D(base, mesh)
+      }
       const problems: SimpProblem3D[] = [{ ...base, mesh }]
       if (elementType === 'hex8') problems.push(makePreset3D(preset, grid, implicitParams(preset)))
       for (const problem of problems) {
@@ -232,12 +239,20 @@ it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP des
     const { nelx: nx, nely: ny, nelz: nz } = grid
     const { density, vonMises } = frame
     let symmetric = true
+    let stressDifference = 0
     for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
       const e = elementIndex(grid, x, y, z)
-      symmetric &&= density[e] === density[elementIndex(grid, x, y, nz - z - 1)]
-      if (params.symmetry === 'xz') symmetric &&= density[e] === density[elementIndex(grid, nx - x - 1, y, z)]
+      const mirroredZ = elementIndex(grid, x, y, nz - z - 1)
+      symmetric &&= density[e] === density[mirroredZ]
+      if (params.symmetry === 'xz') {
+        const mirroredX = elementIndex(grid, nx - x - 1, y, z)
+        symmetric &&= density[e] === density[mirroredX]
+        stressDifference = Math.max(stressDifference, Math.abs(vonMises[e] - vonMises[mirroredX]),
+          Math.abs(vonMises[e] - vonMises[mirroredZ]))
+      }
     }
     expect(symmetric).toBe(true)
+    if (params.symmetry === 'xz') expect(stressDifference / frame.maxVonMises).toBeLessThan(0.003)
     if (preset === 'aeroBracket') {
       const peak = [0, 0, 0, 0]
       for (let z = 0; z < nz; z++) for (let y = 0; y < ny && (y + 0.5) * 96 / ny < 16; y++) for (let x = 0; x < nx; x++) {
@@ -251,6 +266,18 @@ it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP des
     const field = buildImplicitField({ ...problem, elementType: 'hex8', density, stress: frame.vonMises,
       passive: solver.passiveMasks, threshold: skeletalImplicitThreshold, skeletalIteration: frame.iteration })
     const settings = { ...defaultImplicitSettings, style: 'skeletalBionic' as const }
+    if (preset === 'aeroBracket') {
+      const evaluate = createImplicitEvaluator(field, settings)
+      for (const x of [19, 121]) for (const z of [17, 75]) {
+        for (const radius of [7, 10, 13.4]) for (let i = 0; i < 16; i++) {
+          const angle = i * Math.PI / 8
+          const px = x + radius * Math.cos(angle), pz = z + radius * Math.sin(angle)
+          expect(evaluate(px, 15.99, pz)).toBeLessThan(0)
+          expect(evaluate(px, 16, pz)).toBeCloseTo(0, 8)
+          for (const y of [16.01, 20, 40, 80, 95]) expect(evaluate(px, y, pz)).toBeGreaterThan(0)
+        }
+      }
+    }
     const result = prepareImplicitExport(field, settings, 96)
     expect(result.valid).toEqual({ stl: true, obj: true })
     const stl = prepareMesh3D(parseStl3D(result.stl!)), mf = read3mfMesh(result.threeMf!)

@@ -18,7 +18,7 @@ import { LevelSet3D } from '../levelSet3d'
 import { boundaryDomain3D, compileBoundaryRegions3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D,
   effectiveBrickMasks3D, gravityIntegration3D, type RegionNode3D } from '../loads3d'
 import { Pcg3D } from '../pcg3d'
-import { boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D } from '../presets3d'
+import { boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D, resolvePresetGrid3D } from '../presets3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../surfacePicking3d'
 import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoreTarget3D, type Force3D,
@@ -194,7 +194,7 @@ describe('3D non-design material', () => {
     const grid = presetGrid3D([12, 8, 8])
     const base = makePreset3D('boltBracket3d', grid)
     const voidMask = base.passive!.void!
-    const picker = new SurfacePicking3D(stockSurface3D(grid, voidMask), grid, true)
+    const picker = new SurfacePicking3D(stockSurface3D(grid, voidMask), grid, base.analyticalFeatures)
     const bore = boltBracketBores3D(grid)[0]
     const target = picker.boreNear([0, bore.y, bore.z])!
     const problem = { ...base, passive: { void: voidMask }, keepInRegions: [{ id: 'bore', number: 1, target }] }
@@ -387,7 +387,7 @@ describe('3D feature picking', () => {
 
   it('distinguishes all four preset bores and allows picking through their openings', () => {
     const grid = presetGrid3D([36, 18, 12]), problem = makePreset3D('boltBracket3d', grid)
-    const picker = new SurfacePicking3D(stockSurface3D(grid, brickMasks3D(problem).voidMask), grid, true)
+    const picker = new SurfacePicking3D(stockSurface3D(grid, brickMasks3D(problem).voidMask), grid, problem.analyticalFeatures)
     const targets = boltBracketBores3D(grid).map(bore => {
       const target = picker.boreNear([0, bore.y, bore.z])!
       expect(target.axis).toEqual([1, 0, 0])
@@ -398,6 +398,22 @@ describe('3D feature picking', () => {
       return target
     })
     expect(new Set(targets).size).toBe(4)
+  })
+
+  it('picks the Aerospace seating pad and its bore separately at each boss', () => {
+    const { grid } = resolvePresetGrid3D('aeroBracket', 1)
+    const problem = makePreset3D('aeroBracket', grid)
+    const picker = new SurfacePicking3D(stockSurface3D(grid, brickMasks3D(problem).voidMask), grid, problem.analyticalFeatures)
+    const resolve = boundaryDomain3D(problem)
+    for (const x of [19, 121]) for (const z of [17, 75]) {
+      const bore = picker.boreNear([x, 8, z])!
+      expect(bore).toMatchObject({ center: [x, 8, z], axis: [0, 1, 0], radiusMm: 6.5, lengthMm: 16 })
+      expect(picker.boreAlongRay([x, -10, z], [0, 1, 0], 26, () => true)).toBe(bore)
+      expect(resolve(bore).length).toBeGreaterThan(0)
+      const pad = picker.faceNear([x, 16, z + 10])!
+      expect(pad.normal).toEqual([0, 1, 0])
+      expect(resolve(pad).length).toBeGreaterThan(0)
+    }
   })
 
   it.each(['STL', 'OBJ'])('fits the circular through-bore in a welded %s plate without group metadata', format => {
