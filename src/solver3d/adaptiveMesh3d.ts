@@ -154,11 +154,6 @@ function featureTargets(problem: SimpProblem3D, options: AdaptiveOptions3D, dims
   return targets
 }
 
-function mirrorVoxel(i: number, dims: Point, sy: boolean, sz: boolean) {
-  const x = i % dims[0], y = Math.floor(i / dims[0]) % dims[1], z = Math.floor(i / (dims[0] * dims[1]))
-  return ownerIndex(dims, x, sy ? dims[1] - 1 - y : y, sz ? dims[2] - 1 - z : z)
-}
-
 export function generateAdaptiveMesh3D(problem: SimpProblem3D, field?: AdaptiveField3D): AdaptiveMesh3D {
   const { grid, params, adaptive = defaultAdaptiveOptions3D } = problem
   const latticeSize = 4
@@ -192,10 +187,16 @@ export function generateAdaptiveMesh3D(problem: SimpProblem3D, field?: AdaptiveF
       }
     })
   }
-  const sy = !!params.symmetry?.includes('y'), sz = !!params.symmetry?.includes('z')
-  if (sy || sz) for (let i = 0; i < targets.length; i++) {
-    if (sy) targets[i] = targets[mirrorVoxel(i, dims, true, false)] = Math.max(targets[i], targets[mirrorVoxel(i, dims, true, false)])
-    if (sz) targets[i] = targets[mirrorVoxel(i, dims, false, true)] = Math.max(targets[i], targets[mirrorVoxel(i, dims, false, true)])
+  const mirrors = axes.filter(d => params.symmetry?.includes('xyz'[d]))
+  // Complete one reflection before starting the next, propagating each
+  // requested refinement to its entire orbit.
+  for (const axis of mirrors) {
+    const stride = dims.slice(0, axis).reduce((a, b) => a * b, 1)
+    for (let i = 0; i < targets.length; i++) {
+      const offset = Math.floor(i / stride) % dims[axis]
+      const reflected = i + (dims[axis] - 1 - 2 * offset) * stride
+      targets[i] = targets[reflected] = Math.max(targets[i], targets[reflected])
+    }
   }
   let leafCount = leaves.length
   function refine(leaf: OctreeLeaf3D): OctreeLeaf3D[] {
@@ -233,7 +234,7 @@ export function generateAdaptiveMesh3D(problem: SimpProblem3D, field?: AdaptiveF
     owners = ownersOf(leaves, dims)
   }
   if (field && leaves.length === field.mesh.leaves.length) return field.mesh
-  return tetrahedralize(grid, leaves, owners, dims, pitch, sy || sz)
+  return tetrahedralize(grid, leaves, owners, dims, pitch, mirrors.length > 0)
 }
 
 function tetrahedralize(grid: Grid3D, leaves: OctreeLeaf3D[], owners: Int32Array, dims: Point, pitch: Point, symmetric: boolean): AdaptiveMesh3D {

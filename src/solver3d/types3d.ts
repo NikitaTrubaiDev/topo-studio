@@ -12,7 +12,8 @@ export interface Grid3D {
 
 export type ElementType3D = 'hex8' | 'tet4' | 'adaptiveTet4'
 
-export type Symmetry3D = 'none' | 'z' | 'y' | 'yz'
+export const symmetries3D = ['none', 'x', 'y', 'z', 'xz', 'yz', 'xyz'] as const
+export type Symmetry3D = typeof symmetries3D[number]
 
 export interface SimpParams3D {
   /** Power applied to physical density in the stiffness interpolation. */
@@ -55,6 +56,10 @@ export interface LoadCase3D {
 }
 
 export type Vector3D = readonly [number, number, number]
+export type AnalyticalFeature3D = { role: 'solid' | 'void' } & (
+  | { kind: 'cylinder'; axis: 'x' | 'y' | 'z'; center: Vector3D; radius: number; halfLength: number }
+  | { kind: 'box'; min: Vector3D; max: Vector3D }
+)
 export type SelectionMode3D = 'face' | 'bore' | 'point'
 export type Axis3D = 'x' | 'y' | 'z' | 'normal' | 'bore'
 
@@ -95,6 +100,7 @@ export interface SimpProblem3D {
   loadCases: readonly LoadCase3D[]
   /** One mask entry per brick. In Tet4 mode all five tetrahedra inherit it. */
   passive?: PassiveMasks
+  analyticalFeatures?: readonly AnalyticalFeature3D[]
 }
 
 export interface Metrics3D {

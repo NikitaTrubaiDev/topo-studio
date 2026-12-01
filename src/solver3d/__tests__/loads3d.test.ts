@@ -332,7 +332,7 @@ describe('3D feature picking', () => {
     const problem = makePreset3D('lBracket3d', grid)
     const picker = new SurfacePicking3D(stockSurface3D(grid, brickMasks3D(problem).voidMask), grid)
     const top = picker.faceNear([15, 40, 20])!
-    expect(top.areaMm2).toBe(1200)
+    expect(top.areaMm2).toBe(800)
     expect(top.normal).toEqual([0, 1, 0])
     expect(picker.faceNear([55, 40, 20], 1)).toBeUndefined()
     const patch = box.faceNear([60, 20, 20], 6)!

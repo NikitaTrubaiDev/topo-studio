@@ -114,9 +114,10 @@ export function brickMasks3D({ grid, params, passive }: Pick<SimpProblem3D, 'gri
   const count = elementCount(grid)
   const representatives = new Int32Array(count)
   const solid = new Uint8Array(count), voidMask = new Uint8Array(count)
-  const mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
+  const mirrorX = params.symmetry?.includes('x'), mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
   for (let z = 0, e = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, e++) {
-    const rep = elementIndex(grid, x, mirrorY ? Math.min(y, nely - 1 - y) : y, mirrorZ ? Math.min(z, nelz - 1 - z) : z)
+    const rep = elementIndex(grid, mirrorX ? Math.min(x, nelx - 1 - x) : x,
+      mirrorY ? Math.min(y, nely - 1 - y) : y, mirrorZ ? Math.min(z, nelz - 1 - z) : z)
     representatives[e] = rep
     if (passive?.solid?.[e]) solid[rep] = 1
     if (passive?.void?.[e]) voidMask[rep] = 1

@@ -2,22 +2,32 @@ import type { WorkbenchProps } from '../App'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
-import { presets3D, resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
-import type { ImplicitSettings } from '../solver3d/implicitSdf'
-import Workbench3D, { LabeledControl, materialIds, type ImplicitSetupProps } from './Workbench3D'
+import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
+import { isSolidImplicit, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
+import Workbench3D, { implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
+  symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
 import { Tooltip } from './Tooltip'
 
-const qualities = ['implicitFast3d', 'implicitBalanced3d', 'implicitHigh3d'] as const
+const styles = [
+  ['skeletalBionic', 'hint3dSkeletalBionic'],
+  ['organicBionic', 'hint3dLiquidLevelSet'],
+  ['tpmsLattice', 'hint3dImplicitType'],
+] as const
 
 export default function ImplicitWorkbench3D(props: WorkbenchProps) {
   return <Workbench3D {...props} implicitSetup={ImplicitSetup3D} />
 }
 
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
+  filterRadius, changeFilterRadius, symmetry, changeSymmetry,
   resolution, changeResolution, settings, change, color, changeColor, fill, frame, threshold, setThreshold, status,
   geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
   const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
-  const organic = settings.style === 'organicBionic'
+  const organic = isSolidImplicit(settings.style)
+  const skeletal = settings.style === 'skeletalBionic'
+  const liquid = settings.style === 'organicBionic'
+  const filterMm = filterRadius * Math.min(...cellSize(grid))
   const size = [grid.widthMm, grid.heightMm, grid.depthMm]
   const metrics = frame?.metrics
   const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
@@ -29,8 +39,11 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       <div className="field-3d">
         <Tooltip message="hint3dImplicitStyle" info={t('implicitStyle3d')}><span id="implicit-style-3d">{t('implicitStyle3d')}</span></Tooltip>
         <div className="segmented implicit-style-3d" role="group" aria-labelledby="implicit-style-3d">
-          <button type="button" aria-pressed={organic} onClick={() => change({ ...settings, style: 'organicBionic' })}>{t('organicBionic3d')}</button>
-          <button type="button" aria-pressed={!organic} onClick={() => change({ ...settings, style: 'tpmsLattice' })}>{t('tpmsLattice3d')}</button>
+          {styles.map(([style, tip]) => <Tooltip key={style} message={tip}>
+            <button type="button" aria-pressed={settings.style === style} onClick={() => change({ ...settings, style })}>
+              {t(implicitStyleLabels3D[style])}
+            </button>
+          </Tooltip>)}
         </div>
       </div>
       <LabeledControl id="implicit-preset-3d" name={t('implicitShape3d')} tip="hint3dImplicitPreset">
@@ -44,7 +57,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       {importControls}
       <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
         <select id="implicit-quality-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
-          {qualities.map((label, i) => {
+          {qualityLabels3D.map((label, i) => {
             const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, false, grid).grid
             const divisions = importedName ? resolutions3D[i] : [nelx, nely, nelz]
             return <option key={label} value={i}>{t(label)} {divisions.join('×')}</option>
@@ -62,15 +75,32 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       </LabeledControl>
       <div className="field-3d">
         <div className="parameter-label">
-          <Tooltip message={organic ? 'hint3dOrganicVolume' : 'tipVolumeFraction'} info={t('implicitTargetVolume3d')}>
+          <Tooltip message={liquid ? 'hint3dOrganicVolume' : 'tipVolumeFraction'} info={t('implicitTargetVolume3d')}>
             <label htmlFor="implicit-volfrac-3d">{t('implicitTargetVolume3d')}</label>
           </Tooltip>
           <output>{number(Math.round(volFrac * 100))}%</output>
         </div>
-        <input id="implicit-volfrac-3d" type="range" min={organic ? 0.12 : 0.02} max={organic ? 0.60 : 1} step={0.01} value={volFrac}
+        <input id="implicit-volfrac-3d" type="range" min={skeletal ? 0.08 : liquid ? 0.12 : 0.02} max={liquid ? 0.60 : 1} step={0.01} value={volFrac}
           aria-valuetext={`${number(Math.round(volFrac * 100))}%`} onChange={event => changeVolume(event.target.valueAsNumber)} />
       </div>
-      {organic && <>
+      {skeletal && <div className="field-3d">
+        <div className="parameter-label">
+          <Tooltip message="hint3dRadius" info={t('implicitFilterRadius3d')}>
+            <label htmlFor="implicit-filter-radius-3d">{t('implicitFilterRadius3d')}</label>
+          </Tooltip>
+          <output>{length(filterMm)} {lengthLabel}</output>
+        </div>
+        <input id="implicit-filter-radius-3d" type="range" min={1.05} max={3.5} step={0.05} value={filterRadius}
+          aria-valuetext={`${length(filterMm)} ${lengthLabel}`} onChange={event => changeFilterRadius(event.target.valueAsNumber)} />
+      </div>}
+      {organic && !importedName && <LabeledControl id="implicit-symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
+        <select id="implicit-symmetry-3d" value={symmetry} onChange={event => changeSymmetry(event.target.value as Symmetry3D)}>
+          {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value)}>
+            {t(symmetryLabels3D[value])}
+          </option>)}
+        </select>
+      </LabeledControl>}
+      {liquid &&
         <div className="field-3d">
           <div className="parameter-label">
             <Tooltip message="hint3dSurfaceTension" info={t('surfaceTension3d')}>
@@ -81,6 +111,8 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
           <input id="implicit-surface-tension-3d" type="range" min={0.02} max={1.5} step={0.01} value={surfaceTension}
             aria-valuetext={fixed(surfaceTension, 2)} onChange={event => changeSurfaceTension(event.target.valueAsNumber)} />
         </div>
+      }
+      {organic &&
         <div className="field-3d">
           <div className="parameter-label">
             <Tooltip message="hint3dOrganicBlend" info={t('implicitBlend3d')}>
@@ -93,7 +125,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
             aria-valuetext={`${length(settings.blendMm)} ${lengthLabel}`}
             onChange={event => change({ ...settings, blendMm: toMillimeters(event.target.valueAsNumber, lengthUnit) })} />
         </div>
-      </>}
+      }
       <LabeledControl id="implicit-finish-3d" name={t('surfaceFinish3d')} tip="hint3dSurfaceFinish">
         <select id="implicit-finish-3d" value={color} onChange={event => changeColor(event.target.value as ImplicitSetupProps['color'])}>
           <option value="titanium">{t('liquidTitanium3d')}</option>

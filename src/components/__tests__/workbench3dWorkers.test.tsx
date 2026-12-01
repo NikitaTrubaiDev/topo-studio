@@ -122,7 +122,7 @@ it('keeps controls responsive during high-resolution nonlinear Tet4 preview and 
   expect(mount.textContent).toContain('Preparing 3D preview')
   select('#preset-3d', 'archBridge3d')
   select('#element-type-3d', 'tet4')
-  select('#resolution-3d', '3')
+  select('#resolution-3d', '2')
   act(() => mount.querySelector<HTMLInputElement>('aside input[type="checkbox"]')!.click())
   slide('#rmin-3d', '4')
   const latest = ManualWorker.instances.at(-1)!
@@ -206,6 +206,7 @@ it('cancels superseded surface jobs and downloads all formats using the cached v
 it('exports the organic level set directly and cancels superseded export resolutions', () => {
   const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
   act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
+  act(() => button('Liquid Level-Set').click())
   const phi = Float64Array.of(1)
   preview(ManualWorker.instances.at(-1)!, { phi })
   expect(mount.querySelector('#implicit-lattice-3d')).toBeNull()
@@ -217,7 +218,7 @@ it('exports the organic level set directly and cancels superseded export resolut
     ...field, size: [...field.size], dimensions: [...field.dimensions], slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
   } } }))
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
-  expect(mount.querySelector('dialog h2')?.textContent).toContain('Organic Bionic (Level-Set)')
+  expect(mount.querySelector('dialog h2')?.textContent).toContain('Liquid Level-Set')
   const first = ManualWorker.instances.at(-1)!
   expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
     settings: expect.objectContaining({ style: 'organicBionic', blendMm: 1 }) }))
@@ -237,19 +238,23 @@ it('exports the organic level set directly and cancels superseded export resolut
   ])
 })
 
-it('defaults to the balanced organic bracket and keeps explicitly selected lattice settings', () => {
+it('defaults to the balanced skeletal bracket and keeps explicitly selected lattice settings', () => {
   act(() => root.render(<ImplicitWorkbench3D active header={transport => transport} />))
   expect(mount.querySelector('aside select')?.id).toBe('implicit-preset-3d')
   expect(mount.querySelector<HTMLSelectElement>('#implicit-preset-3d')?.value).toBe('boltBracket3d')
   expect(mount.querySelector<HTMLSelectElement>('#implicit-quality-3d')?.value).toBe('1')
-  expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.value).toBe('0.26')
+  expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.value).toBe('0.18')
+  expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.min).toBe('0.08')
+  expect(button('Skeletal Bionic (SIMP → SDF)').getAttribute('aria-pressed')).toBe('true')
   expect(mount.querySelector<HTMLSelectElement>('#implicit-finish-3d')?.selectedOptions[0].text).toBe('Liquid Titanium')
-  expect(mount.querySelector('#implicit-surface-tension-3d')).not.toBeNull()
+  expect(mount.querySelector('#implicit-surface-tension-3d')).toBeNull()
+  expect(mount.querySelector('#implicit-filter-radius-3d')).not.toBeNull()
   expect(mount.querySelector('#widthMm-implicit-3d')).not.toBeNull()
   expect(mount.querySelector('#implicit-lattice-3d')).toBeNull()
   expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
-    type: 'preview', levelSet: { surfaceTension: expect.any(Number) },
-    problem: expect.objectContaining({ grid: expect.objectContaining({ nelx: 36, nely: 18, nelz: 12 }) }),
+    type: 'preview',
+    problem: expect.objectContaining({ grid: expect.objectContaining({ nelx: 48, nely: 24, nelz: 18 }),
+      params: expect.objectContaining({ penal: 3, heaviside: true, rmin: 1.55 }) }),
   }))
   expect(mount.querySelector('#element-type-3d')).toBeNull()
   expect(mount.querySelector('details')?.open).toBe(false)
@@ -257,7 +262,7 @@ it('defaults to the balanced organic bracket and keeps explicitly selected latti
   act(() => button('TPMS Lattice').click())
   expect(mount.querySelector('#implicit-surface-tension-3d')).toBeNull()
   select('#implicit-lattice-3d', 'lidinoid')
-  for (const [quality, nelx] of [['2', 48], ['0', 24], ['1', 36]] as const) {
+  for (const [quality, nelx] of [['2', 64], ['0', 30], ['1', 48], ['3', 80]] as const) {
     select('#implicit-quality-3d', quality)
     expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
       type: 'preview', problem: expect.objectContaining({ elementType: 'hex8', grid: expect.objectContaining({ nelx }) }),

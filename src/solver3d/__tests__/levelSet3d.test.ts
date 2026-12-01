@@ -40,7 +40,7 @@ it('starts with solid stock and four open bolt bores', () => {
   expect(cut.some(Boolean)).toBe(true)
   expect(phi.every((value, e) => value === (cut[e] ? -1 : 1) && density[e] === (cut[e] ? 0 : 1))).toBe(true)
   const bores = boltBracketBores3D(problem.grid)
-  const field = buildImplicitField({ ...problem, elementType: 'hex8', density, phi, bores, threshold: 0.5 })
+  const field = buildImplicitField({ ...problem, elementType: 'hex8', density, phi, threshold: 0.5 })
   const evaluate = createImplicitEvaluator(field, organic)
   for (const bore of bores) {
     expect(evaluate(0, bore.y, bore.z)).toBeGreaterThan(0)
@@ -87,7 +87,7 @@ it.each(['cantilever3d', 'boltBracket3d', 'archBridge3d'] as const)('ramps the c
     expectConnectedSolid(phi, grid)
     if (i >= levelSetRampIterations3D && (snapshot.done || i === iterations)) {
       const field = buildImplicitField({ ...problem, elementType: 'hex8', phi, density: snapshot.density,
-        bores: preset === 'boltBracket3d' ? boltBracketBores3D(grid) : undefined, threshold: 0.5 })
+        analyticalFeatures: problem.analyticalFeatures, threshold: 0.5 })
       expect(Math.abs(estimateImplicitFill(field, organic) - 0.26)).toBeLessThan(0.03)
     }
     if (snapshot.done) break
@@ -178,7 +178,7 @@ it.each(['boltBracket3d', 'archBridge3d'] as const)('exports the solved %s as wa
   while (frame.iteration < levelSetRampIterations3D) frame = solver.step()
   solver.setBackend()
   const field = buildImplicitField({ ...problem, elementType: 'hex8', phi: frame.phi, density: frame.density,
-    bores: preset === 'boltBracket3d' ? boltBracketBores3D(quality) : undefined, threshold: 0.5 })
+    analyticalFeatures: solver.problem.analyticalFeatures, threshold: 0.5 })
   const surface = extractImplicitSurface(field, organic, 96)
   const { vertices, triangles } = surface
   const parents = Int32Array.from({ length: vertices.length / 3 }, (_, vertex) => vertex)

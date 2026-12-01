@@ -1,12 +1,12 @@
 import { BoxGeometry, Group, InstancedMesh, Matrix4, MeshBasicMaterial, Plane, Raycaster, Vector3 } from 'three'
 import { expect, it } from 'vitest'
 import { brickMasks3D } from '../../solver3d/design3d'
-import { makePreset3D, presetGrid3D, resolutions3D } from '../../solver3d/presets3d'
+import { makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
 import { arrowLength } from '../Viewport3D'
 import { designDomainMesh3D, firstVisibleMeshHit3D, snapEditNode3D } from '../viewportPicking3d'
 
 it('picks non-void faces and rejects clipped or detached snap nodes', () => {
-  const grid = presetGrid3D(resolutions3D[0])
+  const grid = presetGrid3D([24, 12, 8])
   const { voidMask } = brickMasks3D(makePreset3D('lBracket3d', grid))
   const mesh = designDomainMesh3D(grid, voidMask, true)
   const throughCutout = new Raycaster(new Vector3(110, 50, 80), new Vector3(0, 0, -1))

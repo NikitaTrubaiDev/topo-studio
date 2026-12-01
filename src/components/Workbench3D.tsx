@@ -12,14 +12,15 @@ import {
 } from '../solver3d/design3d'
 import { export3mf3D, exportObj3D, exportStl3D } from '../solver3d/export3d'
 import { implicitExportResolutions, type ImplicitExportResolution } from '../solver3d/implicitExport'
-import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, isSolidImplicit, skeletalImplicitThreshold,
+  type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
 import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
 import { defaultAdaptiveOptions3D, type AdaptiveMesh3D, type AdaptiveOptions3D } from '../solver3d/adaptiveMesh3d'
-import { adaptiveResolutions3D, boltBracketBores3D, defaultImplicitVolFrac3D, defaultParams3D, isEngineeringPreset3D,
-  makePreset3D, presetAdaptiveOptions3D, presets3D, presetSize3D, presetVolumeFraction3D,
-  resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
+import { adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D,
+  makePreset3D, presetAdaptiveOptions3D, presets3D, presetSize3D, presetSymmetry3D, presetVolumeFraction3D,
+  qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalParams3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
 import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
@@ -44,7 +45,12 @@ type SurfaceSettings = { threshold: number; smoothing: number }
 
 type Dimension = 'widthMm' | 'heightMm' | 'depthMm'
 const dimensions = [['widthMm', 'width'], ['heightMm', 'height'], ['depthMm', 'depth3d']] as const
-const symmetry = { none: 'none', y: 'mirrorY', z: 'mirrorZ3d', yz: 'mirrorYZ3d' } as const
+export const symmetryLabels3D = {
+  none: 'none', x: 'mirrorX', y: 'mirrorY', z: 'mirrorZ3d', xz: 'mirrorXZ3d', yz: 'mirrorYZ3d', xyz: 'mirrorXYZ3d',
+} as const
+export const implicitStyleLabels3D = {
+  skeletalBionic: 'skeletalBionic3d', organicBionic: 'organicBionic3d', tpmsLattice: 'tpmsLattice3d',
+} as const
 export const materialIds = Object.keys(materials) as MaterialId[]
 const sliders = [
   ['volFrac', 'volumeFraction', 'tipVolumeFraction', 0.02, 1, 0.01],
@@ -55,8 +61,11 @@ const sliders = [
   ['changeTol', 'changeTol3d', 'hint3dChangeTol', 0, 0.05, 0.001],
 ] as const
 
-const incompatibleSymmetry = (preset: Preset3D, value?: Symmetry3D) =>
-  (preset === 'lBracket3d' || preset === 'aeroBracket') && (value === 'y' || value === 'yz')
+export function incompatibleSymmetry(preset: Preset3D, value?: Symmetry3D) {
+  const incompatible = { lBracket3d: 'xy', aeroBracket: 'y', droneFrame: 'y', suspensionUpright: 'xy', boltBracket3d: 'x' } as const
+  const axes = incompatible[preset as keyof typeof incompatible]
+  return value !== 'none' && !!axes && Array.from(axes).some(axis => value?.includes(axis))
+}
 
 export function LabeledControl({ id, name, tip, children }: { id: string; name: string; tip: TooltipMessage; children: ReactNode }) {
   return <div className="field-3d">
@@ -76,7 +85,7 @@ type ExportDialogProps = {
   change: (next: SurfaceSettings) => void
 } | {
   source: 'implicit'
-  organic: boolean
+  style: ImplicitSettings['style']
   result?: ImplicitWorkerEvent3D
   resolution: ImplicitExportResolution
   setResolution: (resolution: ImplicitExportResolution) => void
@@ -119,7 +128,8 @@ function ExportDialog3D(props: ExportDialogProps) {
   const titleId = implicit ? 'implicit-export-title-3d' : 'export-title-3d'
   return <dialog ref={dialog} className="export-dialog panel" onClose={close} aria-labelledby={titleId}>
     <form method="dialog" className="export-header">
-      <h2 id={titleId}>{t('exportTitle3d')} · {t(implicit ? props.organic ? 'organicBionic3d' : 'implicitExport3d' : elementLabels[props.elementType])}</h2>
+      <h2 id={titleId}>{t('exportTitle3d')} · {t(implicit
+        ? props.style ? implicitStyleLabels3D[props.style] : 'implicitExport3d' : elementLabels[props.elementType])}</h2>
       <Tooltip message="hint3dClose"><button className="tool-button" autoFocus>{t('close')}</button></Tooltip>
     </form>
     {implicit && <LabeledControl id="implicit-export-resolution-3d" name={t('implicitExportResolution3d')} tip="hint3dImplicitResolution">
@@ -168,6 +178,10 @@ export type ImplicitSetupProps = {
   changeMaterial: (material: MaterialId) => void
   volFrac: number
   changeVolume: (volume: number) => void
+  filterRadius: number
+  changeFilterRadius: (radius: number) => void
+  symmetry: Symmetry3D
+  changeSymmetry: (symmetry: Symmetry3D) => void
   resolution: number
   changeResolution: (resolution: number) => void
   settings: ImplicitSettings
@@ -193,7 +207,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const { t, number, fixed, significant, length, lengthLabel } = useTranslation()
   const [preset, setPreset] = useState<Preset3D>(ImplicitSetup ? 'boltBracket3d' : 'cantilever3d')
   const [elementType, setElementType] = useState<ElementType3D>('hex8')
-  const [resolution, setResolution] = useState(ImplicitSetup ? 1 : 0)
+  const [resolution, setResolution] = useState(1)
   const [adaptiveOverride, setAdaptive] = useState<AdaptiveOptions3D>()
   const isAdaptive = elementType === 'adaptiveTet4'
   const [history, setHistory] = useState<BoundaryHistory3D>()
@@ -221,7 +235,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const importWorker = useRef<Worker | null>(null)
   const importing = importStatus === 'cadReading'
   const [material, setMaterial] = useState<MaterialId>('steel')
-  const [params, setParams] = useState(ImplicitSetup ? { ...defaultParams3D, volFrac: defaultImplicitVolFrac3D } : defaultParams3D)
+  const [params, setParams] = useState<SimpParams3D>(() => ImplicitSetup ? {
+    ...defaultParams3D, ...skeletalParams3D, volFrac: presetVolumeFraction3D(preset, true), symmetry: presetSymmetry3D(preset, true),
+  } : defaultParams3D)
   const [state, setState] = useState<RunState>('ready')
   const requestedEngine = useRef<SolverEngine3D>('wasm')
   const [engine, setEngine] = useState<SolverEngine3D>()
@@ -232,7 +248,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [mode, setMode] = useState<ViewMode3D>('auto')
   const [exportOpen, setExportOpen] = useState(false)
   const [implicitSettings, setImplicitSettings] = useState<ImplicitSettings>({
-    ...defaultImplicitSettings, style: 'organicBionic', composition: 'carvedLattice',
+    ...defaultImplicitSettings, style: 'skeletalBionic', composition: 'carvedLattice',
   })
   const [surfaceTension, setSurfaceTension] = useState(defaultSurfaceTension3D)
   const [implicitColor, setImplicitColor] = useState<ImplicitColorMode>('titanium')
@@ -259,10 +275,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const domainFraction = useMemo(() => domainDensity
     ? domainDensity.reduce((total, bit) => total + bit, 0) / domainDensity.length : 1, [domainDensity])
   const showImportedDomain = !!imported && (tool !== 'orbit' || (!frame && (!!ImplicitSetup || mode === 'auto')))
-  const organic = !!ImplicitSetup && implicitSettings.style === 'organicBionic'
-  const levelSet = useMemo(() => organic ? { surfaceTension } : undefined, [organic, surfaceTension])
+  const organic = !!ImplicitSetup && isSolidImplicit(implicitSettings.style)
+  const skeletal = !!ImplicitSetup && implicitSettings.style === 'skeletalBionic'
+  const liquid = !!ImplicitSetup && implicitSettings.style === 'organicBionic'
+  const levelSet = useMemo(() => liquid ? { surfaceTension } : undefined, [liquid, surfaceTension])
   const mountingFace = !imported && preset === 'boltBracket3d'
-  const bores = useMemo(() => organic && mountingFace ? boltBracketBores3D(grid) : undefined, [organic, mountingFace, grid])
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
     grid, elementType, material: materials[material], params: { ...params, volFrac: params.volFrac * domainFraction, symmetry: 'none' },
     supports: [], loadCases: [{ id: 'case-1', forces: [] }], passive: { void: imported.passiveVoid },
@@ -271,9 +288,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const design = history?.present ?? presetProblem
   const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions,
     keepInRegions: design.keepInRegions, loadCases: design.loadCases,
-    ...(organic && !imported && !history && preset !== 'lBracket3d' && !isEngineeringPreset3D(preset)
-      && { params: { ...params, symmetry: 'z' as const } }),
-    ...(isAdaptive && { adaptive }) }), [presetProblem, design, organic, imported, history, preset, params, isAdaptive, adaptive])
+    ...(isAdaptive && { adaptive }) }), [presetProblem, design, isAdaptive, adaptive])
   const activeCase = problem.loadCases.find(load => load.id === selectedCase) ?? problem.loadCases[0]
   const stable = useMemo(() => !!design.supportRegions?.length || rigidRank3D(grid, design.supports) === 6,
     [grid, design.supports, design.supportRegions])
@@ -306,15 +321,17 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const passive = preview?.passive
   const implicitPassive = passive ?? problem.passive
   const phi = frame?.phi ?? preview?.phi
+  const analyticalFeatures = problem.analyticalFeatures
   const implicitInput = useMemo<ImplicitFieldInput | undefined>(() =>
-    active && ImplicitSetup && density && (!organic || phi) ? {
-      density, grid, elementType, passive: implicitPassive, threshold: settings.threshold,
-      phi: organic ? phi : undefined, bores,
+    active && ImplicitSetup && density && (!liquid || phi) ? {
+      density, grid, elementType, passive: implicitPassive, threshold: skeletal ? skeletalImplicitThreshold : settings.threshold,
+      phi: liquid ? phi : undefined, analyticalFeatures, skeletalIteration: skeletal ? frame?.iteration ?? 0 : undefined,
       stress: frame?.vonMises, stressReference: frame?.p95VonMises || frame?.maxVonMises,
-    } : undefined, [active, ImplicitSetup, density, grid, elementType, implicitPassive, settings.threshold, frame, organic, phi, bores])
+    } : undefined, [active, ImplicitSetup, density, grid, elementType, implicitPassive, settings.threshold, frame, liquid, phi, skeletal, analyticalFeatures])
   const implicit = useImplicitField3D(implicitInput)
-  const implicitFill = useMemo(() => organic ? frame?.volFrac ?? (phi && phi.reduce((n, value) => n + Number(value > 0), 0) / phi.length)
-    : implicit.field && estimateImplicitFill(implicit.field, implicitSettings, 4096), [organic, frame?.volFrac, phi, implicit.field, implicitSettings])
+  const implicitFill = useMemo(() => organic && frame ? frame.volFrac / domainFraction
+    : implicit.field && estimateImplicitFill(implicit.field, implicitSettings, 4096),
+  [organic, frame, domainFraction, implicit.field, implicitSettings])
   const solverBusy = state === 'running' || state === 'pausing' || state === 'stepping' || state === 'refining'
   const implicitExportRequest = useMemo<ImplicitExportRequest3D | undefined>(() =>
     active && ImplicitSetup && exportOpen && !solverBusy && implicit.current && implicit.field ? {
@@ -588,12 +605,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     }
     setImported(undefined)
     clearRun()
-    resetBoundaryHistory(engineering ? 2 : 1)
+    resetBoundaryHistory(next === 'droneFrame' || next === 'aeroBracket' ? 3 : engineering ? 2 : 1)
     setPreset(next)
     setParams(current => ({
       ...current,
-      volFrac: engineeringSwitch ? presetVolumeFraction3D(next, !!ImplicitSetup) : current.volFrac,
-      symmetry: engineering || incompatibleSymmetry(next, current.symmetry) ? 'none' : current.symmetry,
+      volFrac: ImplicitSetup ? skeletal ? presetVolumeFraction3D(next, true) : defaultLiquidVolume3D
+        : engineeringSwitch ? presetVolumeFraction3D(next) : current.volFrac,
+      symmetry: ImplicitSetup || engineering || incompatibleSymmetry(next, current.symmetry)
+        ? presetSymmetry3D(next, !!ImplicitSetup) : current.symmetry,
+      preserveBoundaryMaterial: ImplicitSetup && engineeringSwitch ? !(skeletal && engineering) : current.preserveBoundaryMaterial,
     }))
   }
 
@@ -623,7 +643,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           setSections([1, 1, 1])
           chooseTool('support')
           setSelection('face')
-          setParams(current => ({ ...current, symmetry: 'none' }))
+          setParams(current => ({ ...current, symmetry: 'none', preserveBoundaryMaterial: true }))
         } else {
           remeshBoundary(result.grid, result.passiveVoid)
         }
@@ -662,8 +682,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   function changeImplicit(next: ImplicitSettings) {
     if (next.style !== implicitSettings.style) {
       clearRun()
-      if (next.style === 'organicBionic') setParams(current => ({
-        ...current, volFrac: Math.min(0.60, Math.max(0.12, current.volFrac)),
+      const useSimp = next.style === 'skeletalBionic'
+      setParams(current => ({
+        ...current, ...(useSimp ? skeletalParams3D : { ...defaultParams3D, heaviside: false, symmetry: current.symmetry }),
+        volFrac: useSimp ? presetVolumeFraction3D(preset, true) : defaultLiquidVolume3D,
+        preserveBoundaryMaterial: !useSimp || !!imported || !isEngineeringPreset3D(preset),
       }))
     }
     setImplicitSettings(next)
@@ -791,6 +814,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         {ImplicitSetup ? <>
           <ImplicitSetup grid={grid} preset={preset} selectPreset={selectPreset} material={material} changeMaterial={changeMaterial}
             volFrac={params.volFrac} changeVolume={value => setParam('volFrac', value)} resolution={resolution} changeResolution={changeResolution}
+            filterRadius={params.rmin} changeFilterRadius={value => setParam('rmin', value)}
+            symmetry={params.symmetry ?? 'none'} changeSymmetry={value => setParam('symmetry', value)}
             settings={implicitSettings} change={changeImplicit} color={implicitColor} changeColor={setImplicitColor}
             fill={implicitFill} frame={frame} threshold={settings.threshold} setThreshold={setThreshold} status={status} geometry={geometry}
             importControls={importControls} importedName={imported?.source.name} importing={importing}
@@ -840,7 +865,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
               {(isAdaptive ? adaptiveResolutions3D : resolutions3D).map((value, i) => {
                 const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, isAdaptive, size).grid
                 const divisions = imported ? value : isAdaptive ? [nelx / 2, nely / 2, nelz / 2] : [nelx, nely, nelz]
-                return <option key={i} value={i}>{divisions.join(' × ')}</option>
+                return <option key={i} value={i}>{!isAdaptive && `${t(qualityLabels3D[i])} · `}{divisions.join(' × ')}</option>
               })}
             </select>
           </LabeledControl>
@@ -903,8 +928,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           <LabeledControl id="symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
             <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
-              {(Object.keys(symmetry) as Symmetry3D[]).map(value => <option key={value} value={value}
-                disabled={incompatibleSymmetry(preset, value)}>{t(symmetry[value])}</option>)}
+              {(Object.keys(symmetryLabels3D) as Symmetry3D[]).map(value => <option key={value} value={value}
+                disabled={incompatibleSymmetry(preset, value)}>{t(symmetryLabels3D[value])}</option>)}
             </select>
           </LabeledControl>
           {symmetryNote && <p id="symmetry-note-3d" className="hint">{t(symmetryNote)}</p>}
@@ -945,7 +970,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           applyAt={applyAt} remove={removeFeature} highlight={highlightFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
         </div>
         {exportOpen && (ImplicitSetup
-          ? <ExportDialog3D source="implicit" organic={organic} result={implicitExported} resolution={implicitResolution} setResolution={setImplicitResolution}
+          ? <ExportDialog3D source="implicit" style={implicitSettings.style} result={implicitExported} resolution={implicitResolution} setResolution={setImplicitResolution}
               pending={pendingPreview || (!!implicitInput && !implicitExported)} close={() => setExportOpen(false)} />
           : <ExportDialog3D source="cad" result={exported} settings={settings} change={setSettings} elementType={elementType}
               pending={pendingPreview || (!!density && !exported)} close={() => setExportOpen(false)} />)}

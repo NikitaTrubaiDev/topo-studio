@@ -87,6 +87,24 @@ describe.each([
   }, 60_000)
 })
 
+it.each(['x', 'xz', 'xyz'] as const)('matches Hex8 SIMD and TypeScript updates with %s symmetry', symmetry => {
+  const base = problemFor('hex8', false, [12, 6, 4])
+  const problem = { ...base, params: { ...base.params, heaviside: true, symmetry } }
+  const js = new Simp3D(problem), wasm = new Simp3D(problem, undefined, undefined, backend)
+  const { representatives } = validateProblem3D(problem)
+  try {
+    for (let i = 0; i < 3; i++) {
+      const expected = js.step(), actual = wasm.step()
+      expect(wasm.engine).toBe('wasm')
+      relative(actual.density, expected.density)
+      relative([actual.compliance, actual.volFrac], [expected.compliance, expected.volFrac])
+      expect(actual.density.every((rho, e) => rho === actual.density[representatives[e]])).toBe(true)
+    }
+  } finally {
+    wasm.setBackend()
+  }
+})
+
 it.each(['hex8', 'tet4', 'adaptiveTet4'] as const)('matches forward and transpose sparse filters for %s', type => {
   const problem = problemFor(type, true)
   const { grid, mesh, params } = problem

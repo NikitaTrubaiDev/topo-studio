@@ -153,7 +153,7 @@ it('matches filtered and projected Tet4 compliance and volume sensitivities to f
   expect(solver['dv'][10]).toBeGreaterThan(solver['dv'][11])
 })
 
-it.each(['y', 'z', 'yz'] as const)('maintains Tet4 volume, masks, and %s symmetry as SIMP reduces compliance', symmetry => {
+it.each(['x', 'y', 'z', 'xz', 'yz', 'xyz'] as const)('maintains Tet4 volume, masks, and %s symmetry as SIMP reduces compliance', symmetry => {
   const params = { ...defaultParams3D, symmetry, heaviside: true, changeTol: 0, maxIter: 7 }
   const problem = makePreset3D('cantilever3d', grid, params, undefined, 'tet4')
   problem.passive!.solid![elementIndex(grid, 0, 1, 0)] = 1

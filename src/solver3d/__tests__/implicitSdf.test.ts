@@ -4,11 +4,11 @@ import { isWatertight } from '../export3d'
 import { extractImplicitSurface, prepareImplicitExport } from '../implicitExport'
 import {
   buildImplicitField, createImplicitEvaluator, createImplicitFieldBuilder, defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, evaluateImplicitSdf,
-  sampleImplicitField, sdBox, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
+  sampleImplicitField, sdBox, sdCylinder, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
 } from '../implicitSdf'
-import { makePreset3D, presetGrid3D } from '../presets3d'
+import { makePreset3D, presetGrid3D, resolvePresetGrid3D } from '../presets3d'
 import { Simp3D } from '../simp3d'
-import { elementIndex, type Grid3D } from '../types3d'
+import { elementCount, elementIndex, type Grid3D } from '../types3d'
 
 const grid: Grid3D = { nelx: 8, nely: 8, nelz: 8, widthMm: 48, heightMm: 48, depthMm: 48 }
 const count = grid.nelx * grid.nely * grid.nelz
@@ -16,6 +16,62 @@ const uniformDensity = new Float64Array(count).fill(0.6)
 const build = (density = uniformDensity, stress?: Float64Array) =>
   buildImplicitField({ grid, elementType: 'hex8', density, stress, stressReference: 10, threshold: 0.5 })
 const carved: ImplicitSettings = { ...defaultImplicitSettings, composition: 'carvedLattice' }
+const skeletal = { ...defaultImplicitSettings, style: 'skeletalBionic' as const }
+
+it.each(['x', 'y', 'z'] as const)('evaluates a capped cylinder along %s in physical coordinates', axis => {
+  const center: Point3 = [13, 19, 23]
+  const a = 'xyz'.indexOf(axis), u = (a + 1) % 3, v = (a + 2) % 3
+  for (let i = 0; i < 32; i++) {
+    const theta = i * 2 * Math.PI / 32
+    const point: Point3 = [...center]
+    point[u] += 5 * Math.cos(theta)
+    point[v] += 5 * Math.sin(theta)
+    expect(sdCylinder(...point, center, axis, 5, 8)).toBeCloseTo(0, 12)
+    point[a] += 11
+    point[u] += 4 * Math.cos(theta)
+    point[v] += 4 * Math.sin(theta)
+    expect(sdCylinder(...point, center, axis, 5, 8)).toBeCloseTo(5, 12)
+  }
+  expect(sdCylinder(...center, center, axis, 5, 8)).toBe(-5)
+})
+
+it('evaluates a translated box face and outside corner exactly', () => {
+  const min: Point3 = [2, 4, 6], max: Point3 = [12, 14, 16]
+  expect(sdBox(7, 9, 11, max, min)).toBe(-5)
+  expect(sdBox(2, 10, 11, max, min)).toBe(0)
+  expect(sdBox(-1, 18, 11, max, min)).toBe(5)
+})
+
+it.each(['boltBracket3d', 'droneFrame', 'aeroBracket', 'suspensionUpright'] as const)(
+  'retains the exact %s bore radius at every quality tier', preset => {
+    for (let tier = 0; tier < 4; tier++) {
+      const { grid } = resolvePresetGrid3D(preset, tier)
+      const { analyticalFeatures, passive } = makePreset3D(preset, grid)
+      const density = new Float64Array(elementCount(grid))
+      const field = buildImplicitField({ grid, passive, analyticalFeatures, density, elementType: 'hex8',
+        skeletalIteration: 0, threshold: 0.5 })
+      const evaluate = createImplicitEvaluator(field, skeletal)
+      let checkedBores = 0
+      for (const bore of analyticalFeatures ?? []) {
+        if (bore.kind !== 'cylinder' || bore.role !== 'void') continue
+        const a = 'xyz'.indexOf(bore.axis), u = (a + 1) % 3, v = (a + 2) % 3
+        const boss = analyticalFeatures?.find(feature => feature.role === 'solid' && feature.kind === 'cylinder' &&
+          feature.axis === bore.axis && feature.center[u] === bore.center[u] && feature.center[v] === bore.center[v])
+        if (!boss || boss.kind !== 'cylinder') continue
+        checkedBores++
+        const point: Point3 = [...boss.center]
+        for (let ray = 0; ray < 24; ray++) {
+          const theta = 2 * Math.PI * ray / 24
+          for (const delta of [-0.01, 0, 0.01]) {
+            point[u] = bore.center[u] + (bore.radius + delta) * Math.cos(theta)
+            point[v] = bore.center[v] + (bore.radius + delta) * Math.sin(theta)
+            expect(evaluate(...point)).toBeCloseTo(-delta, 8)
+          }
+        }
+      }
+      expect(checkedBores).toBe(preset === 'aeroBracket' ? 5 : 4)
+    }
+  }, 30_000)
 
 const formulas: Record<TpmsType, (x: number, y: number, z: number) => number> = {
   gyroid: (x, y, z) => Math.sin(x) * Math.cos(y) + Math.sin(y) * Math.cos(z) + Math.sin(z) * Math.cos(x),

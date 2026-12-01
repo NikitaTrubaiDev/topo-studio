@@ -1,28 +1,36 @@
 import { materials } from '../solver/presets'
 import type { Material } from '../solver/types'
 import { defaultAdaptiveOptions3D, type AdaptiveOptions3D } from './adaptiveMesh3d'
+import { analyticalFeatureDistance } from './implicitSdf'
 import { proportionalGrid3D, type ModelSize3D } from './voxelize3d'
 import {
-  cellSize, elementCount, elementIndex, maxCellAspectRatio3D, nodeIndex3D,
-  type BoreTarget3D, type ElementType3D, type FaceTarget3D, type Force3D, type Grid3D,
-  type LoadRegion3D, type SimpParams3D, type SimpProblem3D, type Support3D, type SupportRegion3D, type Vector3D,
+  cellSize, elementCount, elementIndex, nodeIndex3D,
+  type AnalyticalFeature3D, type BoreTarget3D, type ElementType3D, type FaceTarget3D, type Force3D, type Grid3D,
+  type LoadRegion3D, type SimpParams3D, type SimpProblem3D, type Support3D, type SupportRegion3D, type Symmetry3D, type Vector3D,
 } from './types3d'
 
-export const resolutions3D = [[24, 12, 8], [36, 18, 12], [48, 24, 16], [64, 32, 20], [80, 40, 24]] as const
+export const resolutions3D = [[30, 16, 16], [48, 24, 18], [64, 32, 20], [80, 40, 22]] as const
+export const qualityLabels3D = ['implicitFast3d', 'implicitBalanced3d', 'implicitHigh3d', 'implicitUltra3d'] as const
 export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16]] as const
+// Symmetry-conforming faces around dense fixture interfaces can use
+// 24 tetrahedra per fine brick. These budgets leave room for their faces.
+const adaptiveEngineeringResolutions3D = [[24, 12, 8], [28, 14, 10], [30, 16, 10]] as const
 const engineeringPresets = {
-  droneFrame: { widthMm: 220, heightMm: 28, depthMm: 220, defaultVolFrac: 0.40 },
-  suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 44, defaultVolFrac: 0.40 },
-  aeroBracket: { widthMm: 140, heightMm: 84, depthMm: 92, defaultVolFrac: 0.38 },
+  droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.14 },
+  suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 48, defaultVolFrac: 0.20 },
+  aeroBracket: { widthMm: 140, heightMm: 96, depthMm: 92, defaultVolFrac: 0.16 },
 } as const
 type EngineeringPreset3D = keyof typeof engineeringPresets
 export const presets3D = ['cantilever3d', 'boltBracket3d', 'archBridge3d', 'lBracket3d',
   'droneFrame', 'suspensionUpright', 'aeroBracket'] as const
 export type Preset3D = typeof presets3D[number]
-export const defaultImplicitVolFrac3D = 0.26
+export const defaultLiquidVolume3D = 0.26
 export const defaultParams3D: SimpParams3D = {
   penal: 3, rmin: 1.8, volFrac: 0.45, moveLimit: 0.15, maxIter: 100, changeTol: 0.01, symmetry: 'none', preserveBoundaryMaterial: true,
 }
+export const skeletalParams3D = {
+  penal: 3, rmin: 1.55, heaviside: true, maxIter: 65, changeTol: 0.003,
+} satisfies Partial<SimpParams3D>
 
 const defaultSize3D = { widthMm: 120, heightMm: 60, depthMm: 40 }
 
@@ -37,8 +45,13 @@ export function presetSize3D(id: Preset3D): ModelSize3D {
 }
 
 export function presetVolumeFraction3D(id: Preset3D, implicit = false) {
-  if (implicit) return defaultImplicitVolFrac3D
-  return isEngineeringPreset3D(id) ? engineeringPresets[id].defaultVolFrac : defaultParams3D.volFrac
+  if (isEngineeringPreset3D(id)) return engineeringPresets[id].defaultVolFrac
+  return implicit ? { cantilever3d: 0.20, boltBracket3d: 0.18, archBridge3d: 0.20, lBracket3d: 0.22 }[id] : defaultParams3D.volFrac
+}
+
+export function presetSymmetry3D(id: Preset3D, implicit = false): Symmetry3D {
+  if (id === 'droneFrame' || id === 'aeroBracket') return 'xz'
+  return id === 'suspensionUpright' || implicit && id !== 'lBracket3d' ? 'z' : 'none'
 }
 
 export function presetGrid3D(resolution: readonly [number, number, number]): Grid3D {
@@ -46,15 +59,20 @@ export function presetGrid3D(resolution: readonly [number, number, number]): Gri
   return { nelx, nely, nelz, ...defaultSize3D }
 }
 
-const droneResolutions3D = [[28, 6, 28], [36, 8, 36], [48, 10, 48], [56, 10, 56], [64, 12, 64]] as const
+const engineeringResolutions3D = {
+  droneFrame: [[30, 8, 30], [42, 12, 42], [52, 16, 52], [62, 18, 62]],
+  suspensionUpright: [[20, 28, 12], [30, 42, 16], [40, 54, 20], [46, 62, 24]],
+  aeroBracket: [[24, 18, 16], [36, 26, 22], [46, 32, 28], [56, 38, 34]],
+} as const
 
 export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)) {
-  const tiers = adaptive ? adaptiveResolutions3D : id === 'droneFrame' ? droneResolutions3D : resolutions3D
+  const engineering = isEngineeringPreset3D(id)
+  const tiers = adaptive ? (engineering ? adaptiveEngineeringResolutions3D : adaptiveResolutions3D)
+    : engineering ? engineeringResolutions3D[id] : resolutions3D
   const tier = tiers[resolution] ?? tiers[0]
   const reference = adaptive ? adaptivePresetGrid3D(resolution, size) : { ...size, nelx: tier[0], nely: tier[1], nelz: tier[2] }
   const pitch = cellSize(reference)
-  const useReference = (adaptive || !isEngineeringPreset3D(id) || id === 'droneFrame')
-    && Math.max(...pitch) / Math.min(...pitch) <= (id === 'droneFrame' ? 2 : maxCellAspectRatio3D)
+  const useReference = Math.max(...pitch) / Math.min(...pitch) <= 3
     && elementCount(reference) <= tier[0] * tier[1] * tier[2]
   const proportional = useReference ? undefined : proportionalGrid3D(size, tier, adaptive)
   return { grid: proportional ?? reference, adjusted: !!proportional || isEngineeringPreset3D(id),
@@ -77,18 +95,11 @@ export function adaptivePresetGrid3D(resolution: number, size: Pick<Grid3D, 'wid
   return { ...size, nelx: steps[0], nely: steps[1], nelz: steps[2] }
 }
 
-function boltPattern3D({ nelx, nely, nelz }: Grid3D) {
-  const y = Math.round(nely * 0.25), z = Math.round(nelz * 0.25)
-  const radius = Math.max(0.8, Math.min(nely, nelz) * 0.105)
-  return { y, z, radius, flange: Math.max(1, Math.round(nelx * 0.1)) }
-}
-
 export function boltBracketBores3D(grid: Grid3D) {
   if (grid.nely < 3 || grid.nelz < 3) return []
-  const { y, z, radius, flange } = boltPattern3D(grid)
-  const hx = grid.widthMm / grid.nelx, hy = grid.heightMm / grid.nely, hz = grid.depthMm / grid.nelz
-  return [y, grid.nely - y].flatMap(cy => [z, grid.nelz - z].map(cz => ({
-    y: cy * hy, z: cz * hz, ry: radius * hy, rz: radius * hz, depth: flange * hx,
+  const radius = 4.75 * Math.min(grid.heightMm / 60, grid.depthMm / 40)
+  return [0.25, 0.75].flatMap(y => [0.25, 0.75].map(z => ({
+    y: y * grid.heightMm, z: z * grid.depthMm, ry: radius, rz: radius, depth: grid.widthMm * 0.1,
   })))
 }
 
@@ -111,9 +122,11 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   const pitch = cellSize(grid)
   const solid = new Uint8Array(elementCount(grid))
   const cut = new Uint8Array(solid.length)
+  const analyticalFeatures: AnalyticalFeature3D[] = []
   const index = ([x, y, z]: Vector3D) => elementIndex(grid, x, y, z)
   const physical = ([x, y, z]: Vector3D): Vector3D => [x * pitch[0], y * pitch[1], z * pitch[2]]
   const scaled = ([x, y, z]: Vector3D): Vector3D => [x * grid.widthMm / widthMm, y * grid.heightMm / heightMm, z * grid.depthMm / depthMm]
+  const scale = scaled([1, 1, 1])
 
   function visit(select: (point: Vector3D) => boolean, accept: (cell: Vector3D) => void) {
     for (let z = 0; z < count[2]; z++) for (let y = 0; y < count[1]; y++) for (let x = 0; x < count[0]; x++) {
@@ -125,27 +138,33 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     return point[axis] >= start && point[axis] < end
   }
 
-  function radialDistance({ axis, center }: Ring3D, point: Vector3D) {
-    const u = (axis + 1) % 3, v = (axis + 2) % 3
-    return Math.hypot(point[u] - center[u], point[v] - center[v])
+  function cylinder({ axis, center, start, end }: Ring3D, radius: number, role: AnalyticalFeature3D['role']): AnalyticalFeature3D {
+    const position: [number, number, number] = [...center]
+    position[axis] = (start + end) / 2
+    return { kind: 'cylinder', role, axis: (['x', 'y', 'z'] as const)[axis], center: scaled(position),
+      radius: radius * Math.min(scale[(axis + 1) % 3], scale[(axis + 2) % 3]),
+      halfLength: (end - start) * scale[axis] / 2 }
+  }
+
+  function add(feature: AnalyticalFeature3D) {
+    analyticalFeatures.push(feature)
+    visit(point => analyticalFeatureDistance(feature, ...scaled(point)) <= 0, cell => {
+      const e = index(cell)
+      if (feature.role === 'void') cut[e] = 1
+      solid[e] = Number(!cut[e])
+    })
   }
 
   function ring(feature: Ring3D, outerRadius: number) {
-    visit(point => axiallyInside(feature, point) && radialDistance(feature, point) <= outerRadius, cell => {
-      solid[index(cell)] = 1
-    })
-  }
-
-  function subtract(select: (point: Vector3D) => boolean) {
-    visit(select, cell => {
-      const e = index(cell)
-      cut[e] = 1
-      solid[e] = 0
-    })
+    add(cylinder(feature, outerRadius, 'solid'))
   }
 
   function drill(feature: Ring3D) {
-    subtract(point => axiallyInside(feature, point) && radialDistance(feature, point) <= feature.radius)
+    add(cylinder(feature, feature.radius, 'void'))
+  }
+
+  function box(min: Vector3D, max: Vector3D, role: AnalyticalFeature3D['role']) {
+    add({ kind: 'box', role, min: scaled(min), max: scaled(max) })
   }
 
   function appendFace(facets: number[], cell: Vector3D, axis: number, sign: -1 | 1) {
@@ -159,19 +178,26 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     for (const corner of sign > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2]) facets.push(...corners[corner])
   }
 
-  function pad(feature: Ring3D, outerRadius: number, sign: -1 | 1): FaceTarget3D {
-    const { axis, center } = feature
+  function face(axis: Axis, center: Vector3D, axial: number, sign: -1 | 1,
+    select: (point: Vector3D) => boolean): FaceTarget3D {
     const facets: number[] = []
-    const plane = sign > 0 ? count[axis] - 1 : 0
-    visit(point => radialDistance(feature, point) <= outerRadius, cell => {
+    const boundary = Math.ceil(axial / nominalPitch[axis] - 0.5)
+    const plane = sign > 0 ? boundary - 1 : boundary
+    visit(select, cell => {
       if (cell[axis] === plane && solid[index(cell)]) appendFace(facets, cell, axis, sign)
     })
     const normal: [number, number, number] = [0, 0, 0]
     const position: [number, number, number] = [...scaled(center)]
     normal[axis] = sign
-    position[axis] = sign > 0 ? count[axis] * pitch[axis] : 0
+    position[axis] = boundary * pitch[axis]
     return { kind: 'face', normal, center: position, facets: Float64Array.from(facets),
       areaMm2: (facets.length / 18) * pitch[(axis + 1) % 3] * pitch[(axis + 2) % 3] }
+  }
+
+  function pad(feature: Ring3D, outerRadius: number, sign: -1 | 1) {
+    const surface = cylinder(feature, outerRadius, 'solid')
+    return face(feature.axis, feature.center, sign > 0 ? feature.end : feature.start, sign,
+      point => analyticalFeatureDistance(surface, ...scaled(point)) <= 0)
   }
 
   function bore(features: readonly Ring3D[]): BoreTarget3D {
@@ -179,7 +205,8 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     const end = features[features.length - 1].end
     const facets: number[] = []
     for (const feature of features) {
-      visit(point => axiallyInside(feature, point) && radialDistance(feature, point) <= feature.radius, cell => {
+      const surface = cylinder(feature, feature.radius, 'void')
+      visit(point => axiallyInside(feature, point) && analyticalFeatureDistance(surface, ...scaled(point)) <= 0, cell => {
         for (const d of axes) if (d !== axis) for (const sign of [-1, 1] as const) {
           const wall: [number, number, number] = [...cell]
           wall[d] += sign
@@ -191,88 +218,97 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     const position: [number, number, number] = [...center]
     direction[axis] = 1
     position[axis] = (start + end) / 2
-    const scale = pitch.map((value, d) => value / nominalPitch[d])
     return { kind: 'bore', axis: direction, center: scaled(position),
-      radiusMm: radius * Math.sqrt(scale[(axis + 1) % 3] * scale[(axis + 2) % 3]),
+      radiusMm: radius * Math.min(scale[(axis + 1) % 3], scale[(axis + 2) % 3]),
       lengthMm: (end - start) * scale[axis], facets: Float64Array.from(facets) }
   }
-  return { passive: { solid, void: cut }, ring, drill, subtract, pad, bore }
+  return { passive: { solid, void: cut }, analyticalFeatures, ring, drill, box, face, pad, bore }
 }
 
 function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
   const hardware = presetHardware3D(id, grid)
   const supportRegions: SupportRegion3D[] = []
-  const lift: LoadRegion3D[] = [], maneuver: LoadRegion3D[] = []
+  const first: LoadRegion3D[] = [], second: LoadRegion3D[] = [], third: LoadRegion3D[] = []
 
   if (id === 'droneFrame') {
-    // Leave access beside the flight stack and room for wiring between arms.
-    // The thin perimeter outside these openings is still designable stock.
-    hardware.subtract(([x, , z]) => {
-      const dx = Math.abs(x - 110), dz = Math.abs(z - 110)
-      return Math.hypot((dx - 62) / 37, dz / 38) < 1 || Math.hypot((dz - 62) / 37, dx / 38) < 1
-    })
-    const mount = (x: number, z: number, radius: number): Ring3D =>
-      ({ axis: 1, center: [x, 14, z], radius, start: 0, end: 28 })
-    const hub = mount(110, 110, 8)
-    hardware.ring(hub, 23)
-    hardware.drill(hub)
-    supportRegions.push({ id: 'stack', kind: 'fixed', target: hardware.pad(hub, 23, -1) })
+    hardware.box([82, 46, 82], [138, 64, 138], 'solid')
+    // Reserve room below the flight stack and four open service bays
+    // between adjacent motors. Lift loads travel around these clearances.
+    hardware.drill({ axis: 1, center: [110, 0, 110], radius: 34, start: -2, end: 42 })
+    for (const [x, z] of [[47, 110], [173, 110], [110, 47], [110, 173]]) {
+      hardware.drill({ axis: 1, center: [x, 0, z], radius: 24, start: -2, end: 66 })
+    }
+    supportRegions.push({ id: 'stack', kind: 'fixed',
+      target: hardware.face(1, [110, 64, 110], 64, 1, ([x, , z]) => Math.max(Math.abs(x - 110), Math.abs(z - 110)) <= 28) })
 
-    const motors = [32, 188].flatMap(x => [32, 188].map(z => mount(x, z, 8.5)))
+    const motors = [32, 188].flatMap(x => [32, 188].map(z =>
+      ({ axis: 1, center: [x, 9, z], radius: 9, start: 0, end: 18 }) satisfies Ring3D))
     motors.forEach((motor, i) => {
-      hardware.ring(motor, 19.5)
-      hardware.drill(motor)
-      const target = hardware.pad(motor, 19.5, 1)
-      lift.push({ id: `motor-${i + 1}-thrust`, kind: 'force', target, vector: [0, 25, 0] },
-        { id: `motor-${i + 1}-yaw`, kind: 'torque', target, axis: 'y', momentNm: i === 0 || i === 3 ? 0.32 : -0.32 })
-      maneuver.push({ id: `motor-${i + 1}-thrust`, kind: 'force', target, vector: [0, [40, 23, 28, 9][i], 0] })
+      hardware.ring(motor, 18)
+      hardware.drill({ ...motor, start: -2, end: 66 })
+      const target = hardware.pad(motor, 18, -1)
+      const roll = i < 2 ? 1 : -1, pitch = i % 2 === 0 ? 1 : -1
+      first.push({ id: `motor-${i + 1}-lift`, kind: 'force', target, vector: [0, 25, 0] })
+      second.push({ id: `motor-${i + 1}-roll`, kind: 'force', target, vector: [0, 18 * roll, 0] },
+        { id: `motor-${i + 1}-yaw-roll`, kind: 'torque', target, axis: 'y', momentNm: 0.32 * roll * pitch })
+      third.push({ id: `motor-${i + 1}-pitch`, kind: 'force', target, vector: [0, 18 * pitch, 0] },
+        { id: `motor-${i + 1}-yaw-pitch`, kind: 'torque', target, axis: 'y', momentNm: -0.32 * roll * pitch })
     })
   } else if (id === 'suspensionUpright') {
-    const bore = (x: number, y: number, radius: number): Ring3D =>
-      ({ axis: 2, center: [x, y, 22], radius, start: 0, end: 44 })
-    const hub = bore(55, 75, 18)
-    const upper = bore(55, 132, 6), lower = bore(55, 18, 6)
-    const steering = bore(94, 75, 5.5)
-    for (const [feature, radius] of [[hub, 28], [upper, 13], [lower, 13], [steering, 11]] as const) {
+    const bore = (x: number, y: number, radius: number, halfLength: number): Ring3D =>
+      ({ axis: 2, center: [x, y, 24], radius, start: 24 - halfLength, end: 24 + halfLength })
+    const hub = bore(51, 75, 18, 19)
+    const upper = bore(36, 135, 6, 12), lower = bore(71, 16, 6, 12)
+    const steering = bore(94, 77, 5.5, 10)
+    for (const [feature, radius] of [[hub, 26], [upper, 12], [lower, 12], [steering, 10]] as const) {
       hardware.ring(feature, radius)
-      hardware.drill(feature)
+      hardware.drill({ ...feature, start: -2, end: 50 })
+    }
+    // Tool access between the bearing seat and the two ball-joint lugs.
+    for (const [x, y] of [[39, 110], [67, 39]]) {
+      hardware.drill({ ...bore(x, y, 8, 24), start: -2, end: 50 })
     }
     supportRegions.push({ id: 'upper-ball-joint', kind: 'fixed', target: hardware.bore([upper]) },
       { id: 'lower-ball-joint', kind: 'pin', restraint: 'xyz', target: hardware.bore([lower]) })
     const target = hardware.bore([hub])
-    lift.push({ id: 'bump', kind: 'bearing', target, vector: [0, 1800, 0] },
+    first.push({ id: 'bump', kind: 'bearing', target, vector: [0, 1800, 0] },
       { id: 'cornering', kind: 'force', target, vector: [0, 0, 1200] })
-    maneuver.push({ id: 'braking', kind: 'bearing', target, vector: [-1500, 0, 0] },
-      { id: 'braking-moment', kind: 'torque', target, axis: 'bore', momentNm: 180 })
+    second.push({ id: 'braking', kind: 'bearing', target, vector: [-1500, 0, 0] },
+      { id: 'braking-moment', kind: 'torque', target, axis: 'bore', momentNm: 180 },
+      { id: 'steering', kind: 'bearing', target: hardware.bore([steering]), vector: [0, -450, 0] })
   } else {
     const bosses = [19, 121].flatMap(x => [17, 75].map(z =>
-      ({ axis: 1, center: [x, 0, z], radius: 6.5, start: 0, end: 13 }) satisfies Ring3D))
+      ({ axis: 1, center: [x, 8, z], radius: 6.5, start: 0, end: 16 }) satisfies Ring3D))
     for (const boss of bosses) {
       hardware.ring(boss, 13.5)
-      hardware.drill({ ...boss, end: 84 })
+      hardware.drill({ ...boss, start: -2, end: 98 })
     }
     bosses.forEach((boss, i) => supportRegions.push({ id: `base-bolt-${i + 1}`, kind: 'fixed', target: hardware.pad(boss, 13.5, -1) }))
 
-    const left: Ring3D = { axis: 0, center: [70, 64, 46], radius: 9.5, start: 38, end: 57 }
-    const right: Ring3D = { ...left, start: 83, end: 102 }
-    hardware.ring(left, 18)
-    hardware.ring(right, 18)
-    hardware.drill({ ...left, start: 0, end: 140 })
-    hardware.subtract(([x, y]) => x >= left.end && x < right.start && y >= 32)
-    for (const [name, feature] of [['left', left], ['right', right]] as const) {
+    const front: Ring3D = { axis: 2, center: [70, 77, 46], radius: 9.5, start: 18, end: 36 }
+    const rear: Ring3D = { ...front, start: 56, end: 74 }
+    hardware.ring(front, 18)
+    hardware.ring(rear, 18)
+    hardware.drill({ ...front, start: -2, end: 94 })
+    hardware.box([-2, 57, 36], [142, 98, 56], 'void')
+    for (const [name, feature, lateral] of [['front', front, -48], ['rear', rear, 48]] as const) {
       const target = hardware.bore([feature])
-      lift.push({ id: `pull-${name}`, kind: 'bearing', target, vector: [0, 1600, 750] })
-      maneuver.push({ id: `side-${name}`, kind: 'bearing', target, vector: [0, 0, -900] })
+      first.push({ id: `pull-${name}`, kind: 'bearing', target, vector: [0, 50, 0] })
+      second.push({ id: `pull-right-${name}`, kind: 'bearing', target, vector: [32, 40, 0] },
+        { id: `lateral-right-${name}`, kind: 'force', target, vector: [0, 0, lateral] })
+      third.push({ id: `pull-left-${name}`, kind: 'bearing', target, vector: [-32, 40, 0] },
+        { id: `lateral-left-${name}`, kind: 'force', target, vector: [0, 0, lateral] })
     }
-    maneuver.push({ id: 'clevis-twist', kind: 'torque', target: hardware.bore([left, right]), axis: 'y', momentNm: 80 })
   }
 
-  return { passive: hardware.passive, supports: [], supportRegions,
-    loadCases: [{ id: 'case-1', forces: [], loads: lift }, { id: 'case-2', forces: [], loads: maneuver }] }
+  return { passive: hardware.passive, analyticalFeatures: hardware.analyticalFeatures, supports: [], supportRegions,
+    loadCases: [first, second, third].filter(loads => loads.length).map((loads, i) => ({ id: `case-${i + 1}`, forces: [], loads })) }
 }
 
 export function makePreset3D(
-  id: Preset3D, grid: Grid3D, params = { ...defaultParams3D, volFrac: presetVolumeFraction3D(id) },
+  id: Preset3D, grid: Grid3D, params: SimpParams3D = {
+    ...defaultParams3D, volFrac: presetVolumeFraction3D(id), symmetry: presetSymmetry3D(id),
+  },
   material: Material = materials.steel, elementType: ElementType3D = 'hex8',
 ): SimpProblem3D {
   const settings = { grid, params, material, elementType, ...(elementType === 'adaptiveTet4' && { adaptive: presetAdaptiveOptions3D(id, grid) }) }
@@ -282,6 +318,7 @@ export function makePreset3D(
   const forces: Force3D[] = []
   const solid = new Uint8Array(elementCount(grid))
   const voidMask = new Uint8Array(solid.length)
+  const analyticalFeatures: AnalyticalFeature3D[] = []
   const fix = (x: number, y: number, z: number, fixX = true) =>
     supports.push({ node: nodeIndex3D(grid, x, y, z), fixX, fixY: true, fixZ: fixX })
   const load = (x: number, y: number, z: number, fy: number, fz = 0) =>
@@ -309,41 +346,45 @@ export function makePreset3D(
     for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) solid[elementIndex(grid, 0, y, z)] = 1
     load(nx, midY, midZ, -100)
   } else {
-    const { y: boltY, z: boltZ, radius: hole, flange } = boltPattern3D(grid)
-    const boss = hole + Math.max(1, nz * 0.07)
-    const boltDistance = (y: number, z: number) =>
-      Math.hypot(Math.min(y, ny - y) - boltY, Math.min(z, nz - z) - boltZ)
-    for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) {
-      const distance = boltDistance(y + 0.5, z + 0.5)
-      for (let x = 0; x < flange; x++) {
+    const [hx, hy, hz] = cellSize(grid)
+    const bores = boltBracketBores3D(grid)
+    const padNodes = new Set<number>()
+    for (const { y: cy, z: cz, ry: radius, depth } of bores) {
+      const boss: AnalyticalFeature3D = { kind: 'cylinder', role: 'solid', axis: 'x',
+        center: [depth / 2, cy, cz], radius: radius * 2, halfLength: depth / 2 }
+      const bore: AnalyticalFeature3D = { kind: 'cylinder', role: 'void', axis: 'x',
+        center: [depth * 0.45, cy, cz], radius, halfLength: depth * 0.55 }
+      analyticalFeatures.push(boss, bore)
+      for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx && (x + 0.5) * hx <= depth; x++) {
+        const px = (x + 0.5) * hx, py = (y + 0.5) * hy, pz = (z + 0.5) * hz
         const e = elementIndex(grid, x, y, z)
-        if (distance <= hole) voidMask[e] = 1
-        else if (distance <= boss) solid[e] = 1
-      }
-    }
-    for (let z = 0; z <= nz; z++) for (let y = 0; y <= ny; y++) {
-      const distance = boltDistance(y, z)
-      if (distance < hole || distance > boss + 0.5) continue
-      let attached = false
-      for (let dz = -1; dz <= 0; dz++) for (let dy = -1; dy <= 0; dy++) {
-        if (z + dz >= 0 && z + dz < nz && y + dy >= 0 && y + dy < ny) {
-          attached ||= !!solid[elementIndex(grid, 0, y + dy, z + dz)]
+        if (analyticalFeatureDistance(bore, px, py, pz) <= 0) voidMask[e] = 1
+        else if (analyticalFeatureDistance(boss, px, py, pz) <= 0) {
+          solid[e] = 1
+          if (x === 0) for (let dz = 0; dz <= 1; dz++) for (let dy = 0; dy <= 1; dy++) {
+            padNodes.add(nodeIndex3D(grid, 0, y + dy, z + dz))
+          }
         }
       }
-      if (attached) fix(0, y, z)
     }
+    for (const node of padNodes) supports.push({ node, fixX: true, fixY: true, fixZ: true })
+    if (!supports.length) for (let z = 0; z <= nz; z++) for (let y = 0; y <= ny; y++) fix(0, y, z)
     load(nx, midY, midZ, -100)
   }
 
+  if (id === 'lBracket3d') analyticalFeatures.push({ kind: 'box', role: 'void',
+    min: [0.36 * grid.widthMm, 0.60 * grid.heightMm, -grid.depthMm],
+    max: [2 * grid.widthMm, 2 * grid.heightMm, 2 * grid.depthMm] })
   for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
     const e = elementIndex(grid, x, y, z)
     if (id === 'archBridge3d') {
       if ((y === 0 && (x < pad || x >= nx - pad)) || (y === ny - 1 && x >= nx * 0.15 && x < nx * 0.85)) solid[e] = 1
-    } else if (id === 'lBracket3d' && x >= Math.ceil(nx * 0.36) && y >= Math.ceil(ny * 0.60)) {
+    } else if (id === 'lBracket3d' && x + 0.5 >= nx * 0.36 && y + 0.5 >= ny * 0.60) {
       voidMask[e] = 1
     } else if (id === 'boltBracket3d' && x > front - pad && Math.hypot(y + 0.5 - midY, z + 0.5 - midZ) <= 1.6) {
       solid[e] = 1
     }
   }
-  return { ...settings, supports, loadCases: [{ id, forces }], passive: { solid, void: voidMask } }
+  return { ...settings, supports, loadCases: [{ id, forces }], passive: { solid, void: voidMask },
+    ...(analyticalFeatures.length > 0 && { analyticalFeatures }) }
 }

@@ -1,14 +1,16 @@
 ﻿import {
   BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, Matrix4, Mesh,
-  RedFormat, RGBAFormat, ShaderMaterial, Vector3, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
+  RedFormat, RGBAFormat, ShaderMaterial, Vector3, Vector4, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
-import { createImplicitEvaluator, implicitSkinThickness, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { createImplicitEvaluator, implicitSkinThickness, isSolidImplicit, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
 
 export type ImplicitColorMode = 'titanium' | 'bone' | 'stress'
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
 const marchSteps = 768
+const analyticalCapacity = 16
 const hitEpsilon = (field: ImplicitField, settings: ImplicitSettings) =>
-  Math.min(settings.style === 'organicBionic' ? Infinity : settings.minWallMm * 0.025, Math.max(...field.size) * 0.000045)
+  Math.min(isSolidImplicit(settings.style) ? Infinity : settings.minWallMm * 0.025,
+    Math.max(...field.size) * 0.000045, field.analyticalFeatures?.length ? 0.002 : Infinity)
 
 const vertexShader = `
 out vec3 worldPoint;
@@ -58,10 +60,31 @@ uniform bool organicBionic;
 uniform bool boneFinish;
 uniform float organicPitch;
 uniform vec3 stressPalette[5];
+uniform int featureCount;
+uniform vec4 featureA[${analyticalCapacity}];
+uniform vec4 featureB[${analyticalCapacity}];
 
-float sdBox(vec3 p) {
-  vec3 q = max(-p, p - domainSize);
+float sdBox(vec3 p, vec3 lo, vec3 hi) {
+  vec3 q = max(lo - p, p - hi);
   return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float sdCylinder(vec3 p, int axis, vec2 dimensions) {
+  vec2 section = axis == 0 ? p.yz : axis == 1 ? p.xz : p.xy;
+  vec2 q = vec2(length(section), abs(p[axis])) - dimensions;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
+
+vec2 analyticalDistances(vec3 p) {
+  vec2 distance = vec2(1e20);
+  for (int i = 0; i < featureCount; ++i) {
+    vec4 a = featureA[i], b = featureB[i];
+    int kind = int(abs(a.w));
+    float phi = kind == 4 ? sdBox(p, a.xyz, b.xyz) : sdCylinder(p - a.xyz, kind - 1, b.xy);
+    if (a.w > 0.0) distance.x = min(distance.x, phi);
+    else distance.y = min(distance.y, phi);
+  }
+  return distance;
 }
 
 float smin(float a, float b, float k) {
@@ -71,6 +94,11 @@ float smin(float a, float b, float k) {
 
 float smax(float a, float b, float k) {
   return -smin(-a, -b, k);
+}
+
+float composeAnalytical(vec3 p, float phi) {
+  vec2 distance = analyticalDistances(p);
+  return max(smin(phi, distance.x, blendMm), -distance.y);
 }
 
 vec4 tpms(vec3 p) {
@@ -130,6 +158,7 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
     distance = 0.0;
     norm = 1.0;
     float phi = hasSolid ? smin(field.a, field.b, blendMm) : field.a;
+    phi = composeAnalytical(p, phi);
     return hasVoid ? max(phi, cutout) : phi;
   }
   float grade = driver == 0 ? field.r : driver == 1 ? field.g : 0.5;
@@ -139,12 +168,13 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
   if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
   if (usesTopology) phi = max(phi, field.a);
   if (hasSolid) phi = smin(phi, field.b, blendMm);
+  phi = composeAnalytical(p, phi);
   if (hasVoid) phi = smax(phi, cutout, blendMm);
   return phi;
 }
 
 float sceneSdf(vec3 p) {
-  float domain = sdBox(p);
+  float domain = sdBox(p, vec3(0.0), domainSize);
   float distance, norm;
   vec3 caps;
   return max(domain, materialSdf(p, domain, implicitRaw(p), distance, norm, caps));
@@ -166,7 +196,9 @@ vec3 calcNormal(vec3 p) {
   const vec3 b = vec3(-1.0, -1.0, 1.0);
   const vec3 c = vec3(-1.0, 1.0, -1.0);
   const vec3 d = vec3(1.0, 1.0, 1.0);
-  float e = organicBionic ? max(2.0 * epsilon, 0.40 * organicPitch) : 2.0 * epsilon;
+  vec2 hardware = abs(analyticalDistances(p));
+  float e = organicBionic && min(hardware.x, hardware.y) > 0.2 * organicPitch
+    ? max(2.0 * epsilon, 0.40 * organicPitch) : 2.0 * epsilon;
   return a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
     + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d);
 }
@@ -218,6 +250,7 @@ void main() {
   float solidSlope = dot(solidSlopes, absRay);
   float shellSlope = skinMm > 0.0 ? max(absRay.x, max(absRay.y, absRay.z)) : 0.0;
   float otherSlope = max(max(topologySlope, voidSlope), max(shellSlope, solidSlope));
+  if (featureCount > 0) otherSlope = max(otherSlope, 1.0);
   bool boundary = false;
   bool hit = false;
   bool priorInside = false;
@@ -266,14 +299,14 @@ void main() {
       float twiceA = curvature * (phi > 0.0 ? 1.0 + 2.0 * gradeSlope : 1.0);
       clear = min(clear, 2.0 * c / (b + sqrt(b * b + 2.0 * twiceA * c)));
     }
-    if (!organicBionic && usesTopology && phi > 0.0) {
+    if (featureCount == 0 && !organicBionic && usesTopology && phi > 0.0) {
       float clearance = hasSolid ? 0.25 * blendMm : 0.0;
       float outside = (caps.x - clearance) / max(topologySlope, 1e-20);
       float awayFromBoss = hasSolid ? (caps.z - clearance) / max(solidSlope, 1e-20) : 1e30;
       clear = max(clear, min(outside, awayFromBoss));
     }
     if (!organicBionic && hasVoid) clear = max(clear, caps.y / max(voidSlope, 1e-20));
-    if (!organicBionic && hasSolid && phi < 0.0) {
+    if (featureCount == 0 && !organicBionic && hasSolid && phi < 0.0) {
       float margin = hasVoid ? 0.25 * blendMm : 0.0;
       float bossStep = (-caps.z - margin) / max(solidSlope, 1e-20);
       float cutStep = hasVoid ? (-caps.y - margin) / max(voidSlope, 1e-20) : 1e30;
@@ -328,7 +361,7 @@ export function canRaymarchImplicit(renderer: WebGLRenderer, field: ImplicitFiel
     limit = 'texImage3D' in gl && typeof gl.texImage3D === 'function' ? gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) as number : 0
     textureLimits.set(renderer, limit)
   }
-  return field.dimensions.every(count => count <= limit)
+  return field.dimensions.every(count => count <= limit) && (field.analyticalFeatures?.length ?? 0) <= analyticalCapacity
 }
 
 export function makeImplicitPicker(field: ImplicitField, settings: ImplicitSettings, planes: Plane[]) {
@@ -409,6 +442,9 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     usesTopology: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
     colorByStress: { value: false }, stressPalette: { value: implicitStressPalette },
     organicBionic: { value: false }, boneFinish: { value: false }, organicPitch: { value: 0 },
+    featureCount: { value: 0 },
+    featureA: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
+    featureB: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
   }
   const material = new ShaderMaterial({ glslVersion: GLSL3, vertexShader, fragmentShader, uniforms, side: BackSide })
   material.addEventListener('dispose', () => {
@@ -458,7 +494,20 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
       uniforms.cellSizeMm.value = settings.cellSizeMm
       uniforms.minWall.value = settings.minWallMm
       uniforms.maxWall.value = settings.maxWallMm
-      const organic = settings.style === 'organicBionic'
+      const organic = isSolidImplicit(settings.style)
+      const features = next.analyticalFeatures ?? []
+      if (features.length > analyticalCapacity) throw new RangeError('Analytical feature budget exceeded')
+      uniforms.featureCount.value = features.length
+      features.forEach((feature, i) => {
+        const role = feature.role === 'solid' ? 1 : -1
+        if (feature.kind === 'cylinder') {
+          uniforms.featureA.value[i].set(...feature.center, role * ('xyz'.indexOf(feature.axis) + 1))
+          uniforms.featureB.value[i].set(feature.radius, feature.halfLength, 0, 0)
+        } else {
+          uniforms.featureA.value[i].set(...feature.min, 4 * role)
+          uniforms.featureB.value[i].set(...feature.max, 0)
+        }
+      })
       uniforms.organicBionic.value = organic
       uniforms.organicPitch.value = Math.min(...next.size.map((span, axis) => span / next.dimensions[axis]))
       uniforms.skinMm.value = organic ? 0 : implicitSkinThickness(settings)

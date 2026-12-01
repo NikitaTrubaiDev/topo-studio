@@ -359,16 +359,17 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
   if (rigidRankAt3D(supports, nodes, span, position) < 6) throw new ProblemError3D('support3dError')
   if (!rigidComponentsStable3D(components, supports, span, position, boundary.loaded)) throw new ProblemError3D('componentSupport3dError')
   const representatives = Int32Array.from(mesh.levels, (_, e) => e)
-  const sy = problem.params.symmetry?.includes('y'), sz = problem.params.symmetry?.includes('z')
-  if (sy || sz) {
+  const mirrors = [0, 1, 2].filter(d => problem.params.symmetry?.includes('xyz'[d]))
+  if (mirrors.length) {
     const stride = 8
     const dims = mesh.dimensions.map(n => n * stride)
     const coords = (e: number) => [0, 1, 2].map(d => Math.round(mesh.centroids[3 * e + d] * stride / mesh.pitch[d]))
     const byPoint = new Map<string, number>()
     for (let e = 0; e < elements; e++) byPoint.set(coords(e).join(','), e)
     for (let e = 0; e < elements; e++) {
-      const [x, y, z] = coords(e)
-      const rep = byPoint.get([x, sy ? Math.min(y, dims[1] - y) : y, sz ? Math.min(z, dims[2] - z) : z].join(','))
+      const location = coords(e)
+      for (const axis of mirrors) location[axis] = Math.min(location[axis], dims[axis] - location[axis])
+      const rep = byPoint.get(location.join(','))
       if (rep === undefined) throw new Error('Missing mirrored tetrahedron')
       representatives[e] = rep
     }

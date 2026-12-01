@@ -37,16 +37,19 @@ export function extractImplicitSurface(field: ImplicitField, settings: ImplicitS
   }
   return marchPaddedScalar3D(samples, nx, ny, nz, triangleBudget, coordinate, (lo, _hi, fraction, axis) => {
     const start = Math.floor(lo / strides[axis]) % (cells[axis] + 2)
-    const low = start === 0
-    if (!low && start !== cells[axis]) return fraction
-    // Evaluate the exact domain plane. If it is already solid, the zero set
-    // is on that plane. Otherwise find the crossing on the in-domain half.
+    const low = start === 0, cap = low || start === cells[axis]
+    if (!cap && !field.analyticalFeatures?.length) return fraction
     const point: Point3 = [coordinate(0, lo % nx), coordinate(1, Math.floor(lo / nx) % ny),
       coordinate(2, Math.floor(lo / strides[2]))]
-    point[axis] = low ? 0 : sectionMax[axis]
-    if (evaluate(...point) <= 0) return 0.5
-    let inside = low ? 1 : 0, outside = 0.5
-    for (let step = 0; step < 10; step++) {
+    let inside = samples[lo] > 0 ? 0 : 1, outside = 1 - inside
+    // Clip against the exact plane before searching the in-domain half.
+    if (cap) {
+      point[axis] = low ? 0 : sectionMax[axis]
+      if (evaluate(...point) <= 0) return 0.5
+      outside = 0.5
+    }
+    // Refine vertices against the analytical surface before tessellation.
+    for (let step = 0; step < 12; step++) {
       const mid = (inside + outside) / 2
       point[axis] = coordinate(axis, start + mid)
       if (evaluate(...point) < 0) inside = mid

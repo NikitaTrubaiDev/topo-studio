@@ -3,33 +3,43 @@ import { dictionaries, languages } from '../../i18n/dictionaries'
 import { generateAdaptiveMesh3D } from '../adaptiveMesh3d'
 import { rigidRank3D } from '../design3d'
 import { prepareImplicitExport } from '../implicitExport'
-import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings } from '../implicitSdf'
+import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, skeletalImplicitThreshold } from '../implicitSdf'
 import { parseStl3D } from '../import3d'
 import { LevelSet3D, levelSetRampIterations3D } from '../levelSet3d'
 import {
-  adaptiveResolutions3D, defaultParams3D, isEngineeringPreset3D, makePreset3D,
-  presets3D, presetVolumeFraction3D, resolutions3D, resolvePresetGrid3D, type Preset3D,
+  adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D, makePreset3D,
+  presets3D, presetSymmetry3D, presetVolumeFraction3D, resolutions3D, resolvePresetGrid3D, skeletalParams3D, type Preset3D,
 } from '../presets3d'
 import { Simp3D, validateProblem3D } from '../simp3d'
 import { signedTriangleVolume6, type Surface3D } from '../surface3d'
 import { isWatertight } from '../surfaceValidation3d'
-import { cellSize, type SimpProblem3D, type Snapshot3D, type Vector3D } from '../types3d'
+import { cellSize, elementCount, elementIndex, type SimpProblem3D, type Snapshot3D, type Vector3D } from '../types3d'
 import { preflightAdaptiveSolver3D } from '../unstructuredTet4'
 import { prepareMesh3D } from '../voxelize3d'
 import { loadWasmBackend3D } from '../wasmBackend'
 
 const implicitParams = (preset: Preset3D) => ({
-  ...defaultParams3D, volFrac: presetVolumeFraction3D(preset, true),
-  symmetry: isEngineeringPreset3D(preset) || preset === 'lBracket3d' ? 'none' as const : 'z' as const,
+  ...defaultParams3D, volFrac: defaultLiquidVolume3D, symmetry: presetSymmetry3D(preset, true),
 })
 
 const organic = { ...defaultImplicitSettings, style: 'organicBionic' as const }
 const engineeringPresets = presets3D.filter(isEngineeringPreset3D)
 
+it.each(presets3D)('%s provides four near-cubic structured grid tiers', preset => {
+  const budgets = [[6_000, 10_000], [18_000, 24_000], [36_000, 48_000], [60_000, 80_000]]
+  for (const [tier, [low, high]] of budgets.entries()) {
+    const { grid } = resolvePresetGrid3D(preset, tier)
+    expect(elementCount(grid)).toBeGreaterThanOrEqual(low)
+    expect(elementCount(grid)).toBeLessThanOrEqual(high)
+    const pitch = cellSize(grid)
+    expect(Math.max(...pitch) / Math.min(...pitch)).toBeLessThan(3)
+  }
+})
+
 it.each([
-  ['droneFrame', [220, 28, 220]],
-  ['suspensionUpright', [110, 150, 44]],
-  ['aeroBracket', [140, 84, 92]],
+  ['droneFrame', [220, 64, 220]],
+  ['suspensionUpright', [110, 150, 48]],
+  ['aeroBracket', [140, 96, 92]],
 ] as const)('%s uses its natural physical dimensions in both grid families', (preset, dimensions) => {
   for (const adaptive of [false, true]) {
     const { grid } = resolvePresetGrid3D(preset, 0, adaptive)
@@ -38,10 +48,10 @@ it.each([
 })
 
 it.each([
-  ['droneFrame', [[0, 100, 0], [0, 100, 0]]],
-  ['suspensionUpright', [[0, 1800, 1200], [-1500, 0, 0]]],
-  ['aeroBracket', [[0, 3200, 1500], [0, 0, -1800]]],
-] as const)('%s transmits the design loads in both cases', (preset, resultants) => {
+  ['droneFrame', [[0, 100, 0], [0, 0, 0], [0, 0, 0]]],
+  ['suspensionUpright', [[0, 1800, 1200], [-1500, -450, 0]]],
+  ['aeroBracket', [[0, 100, 0], [64, 80, 0], [-64, 80, 0]]],
+] as const)('%s transmits the design loads in every case', (preset, resultants) => {
   const { grid } = resolvePresetGrid3D(preset, 0)
   const problem = makePreset3D(preset, grid)
   const { forces } = validateProblem3D(problem)
@@ -52,7 +62,7 @@ it.each([
   }
   const moments = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? [])
     .filter(load => load.kind === 'torque').map(load => load.momentNm))
-  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32], suspensionUpright: [180], aeroBracket: [80] }[preset])
+  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32, -0.32, 0.32, 0.32, -0.32], suspensionUpright: [180], aeroBracket: [] }[preset])
 })
 
 it.each(presets3D)('%s validates with feasible defaults at every quality and element type', preset => {
@@ -76,7 +86,7 @@ it.each(presets3D)('%s validates with feasible defaults at every quality and ele
         const fraction = (mask: Uint8Array) => mask.reduce((sum, bit) => sum + bit, 0) / mask.length
         expect(problem.params.volFrac, context).toBeGreaterThan(fraction(solid))
         expect(problem.params.volFrac, context).toBeLessThan(1 - fraction(cut))
-        expect(setup.forces, context).toHaveLength(isEngineeringPreset3D(preset) ? 2 : 1)
+        expect(setup.forces, context).toHaveLength(preset === 'droneFrame' || preset === 'aeroBracket' ? 3 : preset === 'suspensionUpright' ? 2 : 1)
         if (!adaptive) expect(rigidRank3D(grid, setup.supports), context).toBe(6)
       }
     }
@@ -117,7 +127,7 @@ it.each(presets3D)('%s sculpts stable solutions and retains the passive masks', 
   const levelSet = new LevelSet3D(problem, undefined, backend)
   try {
     const { solid, void: cut } = levelSet.passiveMasks
-    let rampCompliance = Infinity
+    let rampReached = false
     let frame = levelSet.step()
     while (!frame.done && frame.iteration < levelSetRampIterations3D + 4) {
       const previous = frame
@@ -126,13 +136,15 @@ it.each(presets3D)('%s sculpts stable solutions and retains the passive masks', 
       expect(frame.volFrac).toBeLessThanOrEqual(previous.volFrac + 1e-8)
       expect(frame.phi.every((phi, e) => phi >= -1 && phi <= 1
         && (!solid[e] || phi === 1) && (!cut[e] || phi === -1))).toBe(true)
-      if (frame.targetVolFrac <= problem.params.volFrac + 1e-8 && rampCompliance === Infinity) rampCompliance = frame.compliance
+      if (previous.volFrac <= problem.params.volFrac + 1e-8) {
+        expect(frame.compliance).toBeLessThanOrEqual(1.001 * previous.compliance + 1e-12)
+      }
+      rampReached ||= frame.targetVolFrac <= problem.params.volFrac + 1e-8
     }
     expect(levelSet.engine).toBe('wasm')
     expect(frame.iteration).toBeGreaterThanOrEqual(levelSetRampIterations3D)
     expect(frame.volFrac).toBeCloseTo(problem.params.volFrac, 8)
-    expect(Number.isFinite(rampCompliance)).toBe(true)
-    expect(frame.compliance).toBeLessThanOrEqual(1.002 * rampCompliance)
+    expect(rampReached).toBe(true)
   } finally {
     levelSet.setBackend()
   }
@@ -159,14 +171,14 @@ it.each(engineeringPresets)('%s solves in conforming and adaptive Tet4 on WASM S
 }, 90_000)
 
 const openBores: Partial<Record<Preset3D, readonly { axis: 0 | 1 | 2; center: Vector3D }[]>> = {
-  droneFrame: [[32, 32], [32, 188], [188, 32], [188, 188], [110, 110]].map(([x, z]) => ({
-    axis: 1, center: [x, 14, z],
+  droneFrame: [[32, 32], [32, 188], [188, 32], [188, 188]].map(([x, z]) => ({
+    axis: 1, center: [x, 8, z],
   })),
-  suspensionUpright: [[55, 75], [55, 132], [55, 18], [94, 75]].map(([x, y]) => ({ axis: 2, center: [x, y, 22] })),
+  suspensionUpright: [[51, 75], [36, 135], [71, 16], [94, 77]].map(([x, y]) => ({ axis: 2, center: [x, y, 24] })),
   aeroBracket: [
     { axis: 1, center: [19, 0, 17] }, { axis: 1, center: [19, 0, 75] },
     { axis: 1, center: [121, 0, 17] }, { axis: 1, center: [121, 0, 75] },
-    { axis: 0, center: [70, 64, 46] },
+    { axis: 2, center: [70, 77, 46] },
   ],
 }
 
@@ -200,6 +212,69 @@ function read3mfMesh(bytes: ArrayBuffer): Surface3D {
   throw new Error('Missing 3MF model entry')
 }
 
+it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP design', async preset => {
+  const backend = await loadWasmBackend3D()
+  expect(backend).toBeDefined()
+  const grid = resolvePresetGrid3D(preset, 0).grid
+  const params = { ...defaultParams3D, ...skeletalParams3D, volFrac: presetVolumeFraction3D(preset, true),
+    symmetry: presetSymmetry3D(preset, true), preserveBoundaryMaterial: false }
+  const problem = makePreset3D(preset, grid, params)
+  const solver = new Simp3D(problem, undefined, undefined, backend)
+  try {
+    const first = solver.step()
+    let frame = first
+    while (!frame.done) frame = solver.step()
+    expectFinite(frame, solver.passiveMasks)
+    expect(solver.engine).toBe('wasm')
+    expect(frame.iteration).toBeGreaterThanOrEqual(50)
+    expect(frame.compliance).toBeLessThan(first.compliance * 0.6)
+    expect(frame.volFrac).toBeCloseTo(params.volFrac, 3)
+    const { nelx: nx, nely: ny, nelz: nz } = grid
+    const { density, vonMises } = frame
+    let symmetric = true
+    for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
+      const e = elementIndex(grid, x, y, z)
+      symmetric &&= density[e] === density[elementIndex(grid, x, y, nz - z - 1)]
+      if (params.symmetry === 'xz') symmetric &&= density[e] === density[elementIndex(grid, nx - x - 1, y, z)]
+    }
+    expect(symmetric).toBe(true)
+    if (preset === 'aeroBracket') {
+      const peak = [0, 0, 0, 0]
+      for (let z = 0; z < nz; z++) for (let y = 0; y < ny && (y + 0.5) * 96 / ny < 16; y++) for (let x = 0; x < nx; x++) {
+        const e = elementIndex(grid, x, y, z)
+        const side = 2 * Number(x >= nx / 2) + Number(z >= nz / 2)
+        if (solver.passiveMasks.solid[e]) peak[side] = Math.max(peak[side], vonMises[e])
+      }
+      expect(Math.min(...peak)).toBeGreaterThan(0.01)
+      expect(Math.min(...peak)).toBeGreaterThan(0.8 * Math.max(...peak))
+    }
+    const field = buildImplicitField({ ...problem, elementType: 'hex8', density, stress: frame.vonMises,
+      passive: solver.passiveMasks, threshold: skeletalImplicitThreshold, skeletalIteration: frame.iteration })
+    const settings = { ...defaultImplicitSettings, style: 'skeletalBionic' as const }
+    const result = prepareImplicitExport(field, settings, 96)
+    expect(result.valid).toEqual({ stl: true, obj: true })
+    const stl = prepareMesh3D(parseStl3D(result.stl!)), mf = read3mfMesh(result.threeMf!)
+    expect(isWatertight(stl, true)).toBe(true)
+    expect(isWatertight(mf)).toBe(true)
+    expectPositiveVolume(stl)
+    expectPositiveVolume(mf)
+    const connected = new Int32Array(mf.vertices.length / 3).map((_, i) => i)
+    function root(i: number) {
+      while (i !== connected[i]) i = connected[i] = connected[connected[i]]
+      return i
+    }
+    for (let i = 0; i < mf.triangles.length; i += 3) {
+      const a = root(mf.triangles[i])
+      connected[root(mf.triangles[i + 1])] = a
+      connected[root(mf.triangles[i + 2])] = a
+    }
+    const shells = new Set(connected.map((_, i) => root(i)))
+    expect(shells.size).toBe(1)
+  } finally {
+    solver.setBackend()
+  }
+}, 180_000)
+
 it.each(engineeringPresets)('%s keeps its bores open in Organic and TPMS', async preset => {
   const backend = await loadWasmBackend3D()
   const grid = resolvePresetGrid3D(preset, 0).grid
@@ -215,7 +290,8 @@ it.each(engineeringPresets)('%s keeps its bores open in Organic and TPMS', async
       createImplicitEvaluator(lattice, { ...defaultImplicitSettings, style: 'tpmsLattice' })]) {
       for (const { axis, center } of openBores[preset]!) {
         const span = [grid.widthMm, grid.heightMm, grid.depthMm][axis]
-        for (const offset of [0, 0.15, 0.5, 0.85, 1]) {
+        const offsets = axis === 1 ? [0, 0.08, 0.15, 0.25] : [0, 0.15, 0.5, 0.85, 1]
+        for (const offset of offsets) {
           const point: [number, number, number] = [...center]
           point[axis] = span * offset
           expect(evaluate(...point), point.join(', ')).toBeGreaterThan(0)

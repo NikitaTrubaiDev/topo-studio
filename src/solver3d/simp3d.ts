@@ -10,7 +10,7 @@ import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
 import {
-  cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D,
+  cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, symmetries3D,
   type SimpProblem3D, type Snapshot3D,
 } from './types3d'
 
@@ -51,7 +51,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
       material.densityKgM3, params.rmin, params.volFrac, params.moveLimit].every(positive)
     || !(material.nu > -1 && material.nu < 0.5) || material.Emin > material.E0
     || !(params.penal >= 1 && Number.isFinite(params.penal)) || !(params.changeTol >= 0 && params.changeTol < 1)
-    || params.volFrac > 1 || params.moveLimit > 1 || !['none', 'y', 'z', 'yz'].includes(params.symmetry ?? 'none')) {
+    || params.volFrac > 1 || params.moveLimit > 1 || !symmetries3D.includes(params.symmetry ?? 'none')) {
     throw new ProblemError3D('settings3dError')
   }
   const size = cellSize(grid)
@@ -61,7 +61,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
   }
   const masks = effectiveBrickMasks3D(problem)
   const { representatives, solid, voidMask } = masks
-  const mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
+  const mirrorX = params.symmetry?.includes('x'), mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
   let solids = 0, allowed = 0
   const nodes = nodeCount(grid)
   for (let e = 0; e < count; e++) {
@@ -111,12 +111,13 @@ export function validateProblem3D(problem: SimpProblem3D) {
   const tetRepresentatives = new Int32Array(5 * count)
   // Across an odd number of cells the mirrored brick has the opposite subdivision
   // from the reflected one. Its overlapping tetrahedra must share a single value.
-  const tieBrick = (mirrorY && nely % 2 === 1) || (mirrorZ && nelz % 2 === 1)
+  const tieBrick = (mirrorX && nelx % 2 === 1) || (mirrorY && nely % 2 === 1) || (mirrorZ && nelz % 2 === 1)
   for (let z = 0, brick = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, brick++) {
     const ry = mirrorY ? Math.min(y, nely - 1 - y) : y, rz = mirrorZ ? Math.min(z, nelz - 1 - z) : z
-    const reflection = (y === ry ? 0 : 2) | (z === rz ? 0 : 4)
+    const rx = mirrorX ? Math.min(x, nelx - 1 - x) : x
+    const reflection = (x === rx ? 0 : 1) | (y === ry ? 0 : 2) | (z === rz ? 0 : 4)
     const side = tetCorners[(x + y + z) & 1]
-    const reflectedSide = tetCorners[(x + ry + rz) & 1]
+    const reflectedSide = tetCorners[(rx + ry + rz) & 1]
     for (let t = 0; t < 5; t++) {
       const e = 5 * brick + t
       const corner = t && !tieBrick ? side[t][0] ^ reflection : -1

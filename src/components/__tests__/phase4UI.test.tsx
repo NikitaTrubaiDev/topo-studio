@@ -62,7 +62,7 @@ it.each(languages)('disables incompatible L-bracket symmetry, resets YZ, and exp
   expect(symmetry.value).toBe('yz')
   choose(preset, 'lBracket3d')
   expect(symmetry.value).toBe('none')
-  expect(Array.from(symmetry.options).filter(option => option.disabled).map(option => option.value)).toEqual(['y', 'yz'])
+  expect(Array.from(symmetry.options).filter(option => option.disabled).map(option => option.value)).toEqual(['x', 'y', 'xz', 'yz', 'xyz'])
   const note = document.getElementById(symmetry.getAttribute('aria-describedby')!)
   expect(note?.textContent).toBe(dictionaries[language].lBracketSymmetry3d)
   expect(mount.querySelector('.engineering small:last-child')?.textContent).toBe(dictionaries[language].simpSafetyEstimate3d)
@@ -78,7 +78,7 @@ it('shows the physical filter radius and adapts stretched cells before running',
   const width = mount.querySelector<HTMLInputElement>('#widthMm-3d')!
   const play = mount.querySelector<HTMLButtonElement>('button.play')!
   const step = Array.from(mount.querySelectorAll<HTMLButtonElement>('.transport button')).find(button => button.textContent?.includes('Step'))!
-  expect(mount.querySelector('#rmin-3d')?.getAttribute('aria-valuetext')).toBe('9 mm')
+  expect(mount.querySelector('#rmin-3d')?.getAttribute('aria-valuetext')).toBe('4 mm')
   expect(document.getElementById(width.getAttribute('aria-describedby')!)?.textContent).toContain('4:1')
   expect(play.disabled || step.disabled).toBe(false)
   act(() => {
@@ -149,8 +149,8 @@ it.each(languages)('shows the three element modes, the high resolution, and mesh
   const type = mount.querySelector<HTMLSelectElement>('#element-type-3d')!
   const resolution = mount.querySelector<HTMLSelectElement>('#resolution-3d')!
   expect(Array.from(type.options, option => option.textContent)).toEqual([dictionary.hex8Elements3d, dictionary.tet4Elements3d, dictionary.adaptiveTet4Elements3d])
-  expect(Array.from(resolution.options, option => option.textContent)).toContain('64 × 32 × 20')
-  choose(resolution, '3')
+  expect(Array.from(resolution.options, option => option.textContent?.endsWith('64 × 32 × 20'))).toContain(true)
+  choose(resolution, '2')
   const count = () => mount.querySelector('.telemetry dd')?.textContent?.replace(/[^\d]/g, '')
   expect(count()).toBe('40960')
   choose(type, 'tet4')

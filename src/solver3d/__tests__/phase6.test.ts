@@ -149,7 +149,7 @@ it.each(modes)('holds the %s bolt bore diameter across iso-thresholds', type => 
 })
 
 it('extracts and validates an 80×40×24 CAD mesh with hundreds of cavities within the grid and time budgets', () => {
-  const grid = presetGrid3D(resolutions3D[4])
+  const grid = presetGrid3D([80, 40, 24])
   const density = new Float64Array(elementCount(grid)).fill(1)
   for (let z = 2; z < grid.nelz - 2; z++) for (let y = 2; y < grid.nely - 2; y++) for (let x = 2; x < grid.nelx - 2; x++) {
     if (x % 5 < 2 && y % 5 < 2 && z % 5 < 2) density[elementIndex(grid, x, y, z)] = 0
@@ -180,7 +180,7 @@ it('falls back to the base grid when CAD checkerboard refinement exceeds the tri
 })
 
 it('stops CAD extraction when even the base checkerboard field exceeds the triangle budget', () => {
-  const grid = presetGrid3D(resolutions3D[4])
+  const grid = presetGrid3D(resolutions3D[3])
   expect(() => prepareCadSurface3D(checkerboard(grid), grid, 0.5, 4)).toThrow(CadTriangleBudgetError)
 })
 
@@ -197,7 +197,7 @@ it('retains watertight outward shells for seed-23 refined Tet4 material', () => 
 })
 
 it('solves a stable 76,800-element Hex8 model with multigrid', () => {
-  const grid = presetGrid3D(resolutions3D[4])
+  const grid = presetGrid3D([80, 40, 24])
   expect(elementCount(grid)).toBe(76800)
   const problem = makePreset3D('cantilever3d', grid)
   expect(rigidRank3D(grid, problem.supports)).toBe(6)
