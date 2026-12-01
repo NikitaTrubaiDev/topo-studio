@@ -215,8 +215,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [selectedTarget, setSelectedTarget] = useState<BoundaryTarget3D>()
   const [hoveredTarget, setHoveredTarget] = useState<BoundaryTarget3D>()
   const [hoveredLoad, setHoveredLoad] = useState<string>()
+  const [hoveredKeepIn, setHoveredKeepIn] = useState<string>()
   const nextCase = useRef(2)
   const nextFeature = useRef(1)
+  const nextKeepIn = useRef(1)
   const [size, setSize] = useState<ModelSize3D>(defaultSize3D)
   const [imported, setImported] = useState<ImportResult3D>()
   const [importUnit, setImportUnit] = useState<ImportLengthUnit>('mm')
@@ -273,7 +275,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   } : makePreset3D(preset, grid, params, materials[material], elementType),
   [preset, grid, params, material, elementType, imported, domainFraction])
   const design = history?.present ?? presetProblem
-  const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions, loadCases: design.loadCases,
+  const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions,
+    keepInRegions: design.keepInRegions, loadCases: design.loadCases,
     ...(organic && !imported && !history && preset !== 'lBracket3d' && { params: { ...params, symmetry: 'z' as const } }),
     ...(isAdaptive && { adaptive }) }), [presetProblem, design, organic, imported, history, preset, params, isAdaptive, adaptive])
   const activeCase = problem.loadCases.find(load => load.id === selectedCase) ?? problem.loadCases[0]
@@ -472,7 +475,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   function chooseTool(next: EditTool3D) {
     setTool(next)
     setPlacementIssue(undefined)
-    if (next === 'orbit') return
+    setSelectedTarget(undefined)
+    if (next === 'orbit' || next === 'keepIn') return
     setBoundaryMode(next)
     const required = requiredSelection3D(next, draft)
     if (required) setSelection(required)
@@ -486,7 +490,14 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (required) setSelection(required)
   }
 
-  function placeFeature(mode: 'load' | 'support', target?: BoundaryTarget3D) {
+  function placeFeature(mode: Exclude<EditTool3D, 'orbit'>, target?: BoundaryTarget3D) {
+    if (mode === 'keepIn') {
+      if (!target) throw new ProblemError3D('region3dError')
+      resolveTarget(target)
+      const number = nextKeepIn.current++
+      changeBoundary({ ...design, keepInRegions: [...design.keepInRegions ?? [], { id: `keep-in-${number}`, number, target }] })
+      return
+    }
     const id = `boundary-${nextFeature.current}`
     if (mode === 'support') {
       if (!target || (draft.support === 'pin' && target.kind !== 'bore')) throw new ProblemError3D('region3dError')
@@ -550,9 +561,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     changeBoundary(removeBoundaryEntry3D(design, entry))
   }
 
-  function highlightFeature(target?: BoundaryTarget3D, loadId?: string) {
+  function highlightFeature(target?: BoundaryTarget3D, loadId?: string, keepInId?: string) {
     setHoveredTarget(target)
     setHoveredLoad(loadId)
+    setHoveredKeepIn(keepInId)
   }
 
   function remeshBoundary(nextGrid: Grid3D, voidMask: Uint8Array) {
@@ -662,7 +674,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (!worker.current || (solverBlocked && type !== 'pause')) return
     if (error?.recoverable) setError(undefined)
     try {
-      if (type === 'start' || type === 'step') setTool('orbit')
+      if (type === 'start' || type === 'step') chooseTool('orbit')
       setState(type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping')
       worker.current.postMessage({ type, ...(type === 'refine' && { threshold: settings.threshold }) } satisfies WorkerCommand3D)
     } catch {
@@ -914,7 +926,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           implicit={ImplicitSetup ? { field: implicit.field, settings: implicitSettings, color: implicitColor, sections,
             failed: implicit.failed, pending: pendingPreview || (!!implicitInput && !implicit.field && !implicit.failed) } : undefined}
           editor={{ tool, setTool: chooseTool, force: { fx: draft.force[0], fy: draft.force[1], fz: draft.force[2] }, caseId: activeCase.id,
-            regions: { selection, select: setSelection, getPicker, radiusMm, highlighted: hoveredTarget ?? selectedTarget, hoveredLoad,
+            regions: { selection, select: setSelection, getPicker, radiusMm, highlighted: hoveredTarget ?? selectedTarget, hoveredLoad, hoveredKeepIn,
               gravity: draft.load === 'gravity', place: target => {
                 if (tool !== 'orbit') editPlacement(() => placeFeature(tool, target))
               }, remove: removeFeature } }}
@@ -922,6 +934,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         <LoadsConstraints3D grid={grid} design={design} preset={presetProblem} activeCase={activeCase} selectCase={selectCase}
           nextCase={() => `case-${nextCase.current++}`} mode={boundaryMode} setTool={chooseTool} draft={draft} changeDraft={changeDraft}
           radiusMm={radiusMm} setRadiusMm={setRadiusMm} change={changeBoundary} undo={!!history?.past.length} redo={!!history?.future.length}
+          preserveBoundaryMaterial={params.preserveBoundaryMaterial !== false}
+          setPreserveBoundaryMaterial={preserve => setParam('preserveBoundaryMaterial', preserve)}
           applyAt={applyAt} remove={removeFeature} highlight={highlightFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
         </div>
         {exportOpen && (ImplicitSetup

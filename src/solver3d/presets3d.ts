@@ -10,7 +10,7 @@ export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16]] a
 export const presets3D = ['cantilever3d', 'boltBracket3d', 'archBridge3d', 'lBracket3d'] as const
 export type Preset3D = typeof presets3D[number]
 export const defaultParams3D: SimpParams3D = {
-  penal: 3, rmin: 1.8, volFrac: 0.45, moveLimit: 0.15, maxIter: 100, changeTol: 0.01, symmetry: 'none',
+  penal: 3, rmin: 1.8, volFrac: 0.45, moveLimit: 0.15, maxIter: 100, changeTol: 0.01, symmetry: 'none', preserveBoundaryMaterial: true,
 }
 
 export function presetGrid3D(resolution: readonly [number, number, number]): Grid3D {

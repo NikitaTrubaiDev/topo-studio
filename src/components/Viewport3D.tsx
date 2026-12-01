@@ -19,7 +19,7 @@ import { useImplicitPreview3D } from './implicitWorker3D'
 import { createSoftwareViewport3D } from './softwareViewport3D'
 import { designDomainMesh3D, firstVisibleMeshHit3D, pointVisible3D, snapEditNode3D } from './viewportPicking3d'
 import { selectionModes3D, type BoundaryEntry3D } from './LoadsConstraints3D'
-import { addRegionGlyphs3D, targetHighlight3D } from './boundaryGlyphs3d'
+import { addKeepInGlyphs3D, addRegionGlyphs3D, targetHighlight3D } from './boundaryGlyphs3d'
 import { Tooltip } from './Tooltip'
 import type { FemEvent3D, FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, TimedSnapshot3D } from '../workers/protocol3d'
 
@@ -166,7 +166,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   domain.position.copy(center)
   scene.add(domain)
   const model = new Group(), implicitLayer = new Group(), ghost = new Group(), supports = new Group(), loads = new Group()
-  const stock = new Group(), selection = new Group(), hover = new Group()
+  const stock = new Group(), selection = new Group(), hover = new Group(), keepIn = new Group()
   const marker = new Mesh(new SphereGeometry(Math.min(...cellSize(grid)) * 0.28, 12, 8),
     new MeshBasicMaterial({ color: '#e9feff', depthTest: false, depthWrite: false }))
   const arrow = new ArrowHelper(new Vector3(0, 1, 0), new Vector3(), 1, '#fbb075')
@@ -179,7 +179,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   }
   marker.renderOrder = 3
   marker.visible = arrow.visible = false
-  scene.add(model, implicitLayer, ghost, stock, selection, hover, supports, loads, marker, arrow)
+  scene.add(model, implicitLayer, ghost, stock, keepIn, selection, hover, supports, loads, marker, arrow)
   const camera = new PerspectiveCamera(37, 1, span * 0.01, span * 25)
   let pendingRender = 0, implicitView = false
   const render = () => {
@@ -210,7 +210,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   resize()
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
-  return { model, implicitLayer, ghost, stock, selection, hover, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
+  return { model, implicitLayer, ghost, stock, selection, hover, keepIn, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
     raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
     picker: undefined as ReturnType<typeof makeImplicitPicker> | undefined,
     setImplicitView(value: boolean) {
@@ -339,6 +339,7 @@ type Editor3D = {
     radiusMm: number
     highlighted?: BoundaryTarget3D
     hoveredLoad?: string
+    hoveredKeepIn?: string
     gravity: boolean
     place: (target?: BoundaryTarget3D) => void
     remove: (entry: BoundaryEntry3D) => void
@@ -349,6 +350,7 @@ const editTools = [
   ['orbit', 'boundaryOrbit3d', 'hint3dOrbitInspect', 'hint3dOrbitInspect'],
   ['load', 'boundaryAddLoad3d', 'hint3dPlaceLoad', 'hint3dBoundaryPlaceLoad'],
   ['support', 'boundaryAddSupport3d', 'hint3dPlaceSupport', 'hint3dBoundaryPlaceSupport'],
+  ['keepIn', 'boundaryKeepIn3d', 'hint3dBoundaryKeepIn', 'hint3dBoundaryKeepIn'],
 ] as const
 
 export function SectionPlanes3D({ sections, setSections, grid }: {
@@ -423,7 +425,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const { grid, params, passive } = problem
   const { voidMask } = useMemo(() => brickMasks3D({ grid, params, passive }), [grid, params, passive])
   const tool = editor.tool
-  const { getPicker, selection: selectionMode, highlighted, radiusMm, gravity, hoveredLoad } = editor.regions ?? {}
+  const { getPicker, selection: selectionMode, highlighted, radiusMm, gravity, hoveredLoad, hoveredKeepIn } = editor.regions ?? {}
   const activePicker = tool !== 'orbit' && !(tool === 'load' && gravity) ? getPicker : undefined
   const implicitView = view === 'implicit'
   const implicitField = implicit?.field
@@ -568,6 +570,14 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   }, [active, problem, editor.caseId, tool, hoveredLoad])
 
   useEffect(() => {
+    if (!scene.current) return
+    const { keepIn, planes, render } = scene.current
+    disposeGroup(keepIn)
+    addKeepInGlyphs3D(problem, keepIn, planes, hoveredKeepIn)
+    render()
+  }, [active, problem, hoveredKeepIn])
+
+  useEffect(() => {
     if (!active || (!femView && !showGhost) || !density) return
     const request: FemRequest3D = { type: 'fem', density, grid, threshold: femThreshold, elementType: femType,
       wireframe: femView && showEdges, mesh: problem.mesh, ...(showGhost && { ghostThreshold: threshold }) }
@@ -648,10 +658,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     disposeGroup(selection)
     disposeGroup(hover)
     const cell = Math.min(...cellSize(grid))
-    if (highlighted) selection.add(targetHighlight3D(highlighted, '#ffc375', cell, planes))
-    if (activePicker && pointerTarget && highlighted !== pointerTarget) hover.add(targetHighlight3D(pointerTarget, '#76fafa', cell, planes))
+    if (highlighted && !hoveredKeepIn) selection.add(targetHighlight3D(highlighted, '#ffc375', cell, planes))
+    if (activePicker && pointerTarget && highlighted !== pointerTarget) {
+      hover.add(targetHighlight3D(pointerTarget, tool === 'keepIn' ? '#8fffe0' : '#76fafa', cell, planes))
+    }
     render()
-  }, [active, activePicker, grid, highlighted, pointerTarget])
+  }, [active, activePicker, grid, highlighted, hoveredKeepIn, pointerTarget, tool])
 
   const { fx, fy, fz } = editor.force
   useEffect(() => {
@@ -659,7 +671,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const element = canvas.current
     if (!current || !element) return
     const editScene = current
-    const { camera, model, implicitLayer, stock, planes, loads, supports, marker, arrow, controls, render } = current
+    const { camera, model, implicitLayer, stock, planes, loads, supports, keepIn, marker, arrow, controls, render } = current
     controls.setEditing(tool !== 'orbit')
     const ray = new Raycaster()
     const direction = new Vector3()
@@ -678,6 +690,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       ray.far = camera.far / forward
       return true
     }
+    // Placement follows the full stock even when a solved frame is eroded.
     function stockHit() { return firstVisibleMeshHit3D(ray, stock, planes) }
     function modelHit() {
       if (activePicker) return stockHit()
@@ -753,10 +766,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         || (rightDown && Math.hypot(event.clientX - rightDown[0], event.clientY - rightDown[1]) > 4)) return
       supports.updateMatrixWorld(true)
       loads.updateMatrixWorld(true)
+      keepIn.updateMatrixWorld(true)
       const depth = modelHit()?.distance
       const loadHit = firstVisibleMeshHit3D(ray, loads, planes, depth)
       const supportHit = firstVisibleMeshHit3D(ray, supports, planes, depth)
-      const hit = loadHit && (!supportHit || loadHit.distance <= supportHit.distance) ? loadHit : supportHit
+      const keepInHit = firstVisibleMeshHit3D(ray, keepIn, planes, depth === undefined ? undefined : depth + Math.min(...cellSize(grid)) * .005)
+      const hit = [keepInHit, loadHit, supportHit].flatMap(hit => hit ? [hit] : []).sort((a, b) => a.distance - b.distance)[0]
       if (!hit) return
       const { boundaries, boundary } = hit.object.userData
       const entry: BoundaryEntry3D | undefined = hit.instanceId === undefined ? boundary : boundaries?.[hit.instanceId]
@@ -789,7 +804,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     <section className="panel viewport viewport-3d" aria-label={t('viewport')}>
       {(editor.regions || !implicit || implicit.showEditor) && <div className="viewport-tools boundary-tools-3d">
         <div className="segmented" role="group" aria-label={t('drawTools')}>
-          {editTools.map(([value, label, tip, regionTip]) => <Tooltip key={value} message={editor.regions ? regionTip : tip}>
+          {editTools.filter(([value]) => value !== 'keepIn' || editor.regions).map(([value, label, tip, regionTip]) => <Tooltip key={value} message={editor.regions ? regionTip : tip}>
             <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
               onClick={() => editor.setTool(value)}>{t(label)}</button>
           </Tooltip>)}

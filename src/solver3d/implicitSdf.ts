@@ -507,7 +507,9 @@ function packOrganicField({ grid, elementType, density, stress, stressReference,
   const pitch: Point3 = [size[0] / dimensions[0], size[1] / dimensions[1], size[2] / dimensions[2]]
   let peak = stressReference && Number.isFinite(stressReference) && stressReference > 0 ? stressReference : 0
   if (!peak && stress) for (let i = 0; i < stress.length; i++) if (Number.isFinite(stress[i])) peak = Math.max(peak, stress[i])
-  const rho = reconstructOrganic(density, bricks)
+  const hasMasks = passive?.solid?.some(Boolean) || passive?.void?.some(Boolean)
+  const rho = reconstructOrganic(hasMasks ? Float64Array.from(density, (value, e) =>
+    passive?.void?.[e] ? 0 : passive?.solid?.[e] ? 1 : value) : density, bricks)
   const normalizedStress = stress && peak ? reconstructOrganic(Float32Array.from(stress, (value, e) =>
     passive?.void?.[e] || !Number.isFinite(value) ? 0 : clamp01(value / peak)), bricks) : new Float32Array(rho.length)
   const far = halfFloat(Math.hypot(...size))
@@ -526,7 +528,9 @@ function packOrganicField({ grid, elementType, density, stress, stressReference,
   const voidSdf = reuseVoid ? cached?.voidSdf : bores?.length ? analyticBoreField(bores, dimensions, pitch) : maskSdf(passive?.void)
   if (cache && (!reuseBoss || !reuseVoid)) cache.masks = { size, dimensions, bricks, bores,
     passive: { solid: passive?.solid?.slice(), void: passive?.void?.slice() }, bossSdf, voidSdf }
-  const material = bores?.length && passive?.void ? extendAcrossBores(phi, bricks, passive.void) : phi
+  const fixedPhi = hasMasks ? Float64Array.from(phi, (value, e) =>
+    passive?.void?.[e] ? -1 : passive?.solid?.[e] ? 1 : value) : phi
+  const material = bores?.length && passive?.void ? extendAcrossBores(fixedPhi, bricks, passive.void) : fixedPhi
   const smooth = reconstructOrganic(material, bricks)
   // Reinitialize to millimetres using subcell zero crossings in the smooth field.
   const topology = smoothOrganicDistances(signedField(smooth, dimensions, pitch, 0, far), dimensions)

@@ -1,4 +1,5 @@
-import { brickMasks3D, snapNode3D } from './design3d'
+import { snapNode3D } from './design3d'
+import { effectiveBrickMasks3D } from './loads3d'
 import { tetFaces } from './elementT4'
 import { cellSize, elementIndex, nodePosition, nodeIndex3D, ProblemError3D, type Grid3D, type SimpProblem3D } from './types3d'
 
@@ -92,7 +93,7 @@ function brickAt(grid: Grid3D, xyz: number[]) {
 
 function featureTargets(problem: SimpProblem3D, options: AdaptiveOptions3D, dims: Point, pitch: Point, size: number) {
   const { grid, supports, loadCases } = problem
-  const { solid, voidMask } = brickMasks3D(problem)
+  const { solid, voidMask } = effectiveBrickMasks3D(problem)
   const { nelx: nx, nely: ny, nelz: nz } = grid
   const counts = [nx, ny, nz]
   const targets = new Uint8Array(dims[0] * dims[1] * dims[2])

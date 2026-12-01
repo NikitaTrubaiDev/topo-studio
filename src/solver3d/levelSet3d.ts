@@ -1,5 +1,5 @@
 import type { PassiveMasks } from '../solver/types'
-import { rigidRank3D } from './design3d'
+import { bricksAtNode3D, rigidRank3D } from './design3d'
 import { Analysis3D, validateProblem3D } from './simp3d'
 import { cellSize, elementCount, ProblemError3D, type Grid3D, type SimpProblem3D, type Snapshot3D } from './types3d'
 import type { WasmBackend3D } from './wasmBackend'
@@ -133,18 +133,7 @@ class SolidConnectivity3D {
     this.keep = new Int32Array(stockCount)
     this.sizes = new Int32Array(stockCount)
     this.roots = new Int32Array(stockCount)
-    const { nelx, nely, nelz } = problem.grid
-    const cellsAt = (node: number) => {
-      const nx = nelx + 1, ny = nely + 1
-      const x = node % nx, y = Math.floor(node / nx) % ny, z = Math.floor(node / (nx * ny))
-      const cells: number[] = []
-      for (let k = Math.max(0, z - 1); k < Math.min(z + 1, nelz); k++) {
-        for (let j = Math.max(0, y - 1); j < Math.min(y + 1, nely); j++) {
-          for (let i = Math.max(0, x - 1); i < Math.min(x + 1, nelx); i++) cells.push((k * nely + j) * nelx + i)
-        }
-      }
-      return Int32Array.from(cells)
-    }
+    const cellsAt = (node: number) => Int32Array.from(bricksAtNode3D(problem.grid, node))
     for (let d = 0; d < forces[0].length; d += 3) {
       if (forces.some(f => f[d] || f[d + 1] || f[d + 2])) this.attachments.push(cellsAt(d / 3))
     }
@@ -321,6 +310,7 @@ export class LevelSet3D {
 
   get engine() { return this.analysis.engine }
   get passiveMasks() { return this.setup.brickMasks }
+  get volumeRange() { return [this.solidCount / this.phi.length, this.setup.allowed / this.phi.length] as const }
 
   setBackend(backend?: WasmBackend3D) { this.analysis.setBackend(backend) }
   initialPhi() { return initialLevelSet3D(this.problem.grid, this.passiveMasks) }

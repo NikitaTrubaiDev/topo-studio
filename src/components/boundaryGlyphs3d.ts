@@ -31,6 +31,17 @@ export function targetHighlight3D(target: BoundaryTarget3D, color: string, size:
   return mesh
 }
 
+export function addKeepInGlyphs3D(problem: SimpProblem3D, layer: Group, planes: Plane[], highlighted?: string) {
+  const cell = Math.min(...cellSize(problem.grid))
+  for (const { id, target } of problem.keepInRegions ?? []) {
+    const active = id === highlighted
+    const mesh = targetHighlight3D(target, active ? '#8fffe0' : '#2ad7a2', cell, planes)
+    mesh.material.opacity = active ? .62 : target.kind === 'point' ? .48 : .27
+    mesh.userData.boundary = { kind: 'keepIn', id } satisfies BoundaryEntry3D
+    layer.add(mesh)
+  }
+}
+
 function examplePoints(target: BoundaryTarget3D, limit: number, include: (point: Vector3) => boolean = () => true) {
   if (target.kind === 'point') return [new Vector3(...target.center)]
   const { facets } = target
@@ -121,7 +132,7 @@ export function addRegionGlyphs3D(problem: SimpProblem3D, supportLayer: Group, l
       for (const point of points) {
         const outward = load.target.kind === 'face' ? new Vector3(...load.target.normal)
           : load.target.kind === 'bore' ? origin.clone().sub(point).projectOnPlane(boreAxis).normalize() : new Vector3()
-        point.addScaledVector(outward, cell * .11)
+        if (load.target.kind !== 'face' || problem.params.preserveBoundaryMaterial === false) point.addScaledVector(outward, cell * .11)
         const length = span * (points.length <= 1 ? .092 : .063)
         if (outward.dot(direction) > .3) point.addScaledVector(direction, length)
         arrow(point, direction, length, shade, entry)

@@ -3,8 +3,8 @@ import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosit
 import { basis3D, norm3D, unit3D, xyz3D } from './vectors3d'
 
 export type ForceVector3D = Omit<Force3D, 'node'>
-export type Boundary3D = Pick<SimpProblem3D, 'supports' | 'supportRegions' | 'loadCases'>
-export type EditTool3D = 'orbit' | 'load' | 'support'
+export type Boundary3D = Pick<SimpProblem3D, 'supports' | 'supportRegions' | 'keepInRegions' | 'loadCases'>
+export type EditTool3D = 'orbit' | 'load' | 'support' | 'keepIn'
 const supportAxes = ['fixX', 'fixY', 'fixZ'] as const
 export type SupportKind3D = 'fixed' | 'pin' | typeof supportAxes[number]
 
@@ -105,7 +105,7 @@ export function remapBoundary3D(design: Boundary3D, oldGrid: Grid3D, grid: Grid3
   })
   return { supports: [...supports.values()], loadCases, ...(design.supportRegions && {
     supportRegions: design.supportRegions.map(remapRegion),
-  }) }
+  }), ...(design.keepInRegions && { keepInRegions: design.keepInRegions.map(remapRegion) }) }
 }
 
 /** Brick masks are mirrored across the same representatives used by the optimizer. */
@@ -132,6 +132,18 @@ export function nodeTouchesMaterial3D(grid: Grid3D, node: number, voidMask: Uint
   const nx = grid.nelx + 1, ny = grid.nely + 1
   const x = node % nx, y = Math.floor(node / nx) % ny, z = Math.floor(node / (nx * ny))
   return touchesMaterialAt3D(grid, x, y, z, voidMask)
+}
+
+export function bricksAtNode3D(grid: Grid3D, node: number) {
+  const nx = grid.nelx + 1, ny = grid.nely + 1
+  const x = node % nx, y = Math.floor(node / nx) % ny, z = Math.floor(node / (nx * ny))
+  const cells: number[] = []
+  for (let k = Math.max(0, z - 1); k < Math.min(z + 1, grid.nelz); k++) {
+    for (let j = Math.max(0, y - 1); j < Math.min(y + 1, grid.nely); j++) {
+      for (let i = Math.max(0, x - 1); i < Math.min(x + 1, grid.nelx); i++) cells.push(elementIndex(grid, i, j, k))
+    }
+  }
+  return cells
 }
 
 export function pointTouchesMaterial3D(grid: Grid3D, point: Vector3D, voidMask: Uint8Array) {

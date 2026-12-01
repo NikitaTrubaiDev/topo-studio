@@ -32,6 +32,7 @@ export const selectionModes3D = [
 export type BoundaryEntry3D =
   | { kind: 'load'; id: string; caseId: string }
   | { kind: 'support'; id: string }
+  | { kind: 'keepIn'; id: string }
   | { kind: 'nodalLoad'; caseId: string; index: number }
   | { kind: 'nodalSupport'; node: number }
 
@@ -102,9 +103,11 @@ type Props = {
   change: (next: Boundary3D | 'undo' | 'redo') => void
   undo: boolean
   redo: boolean
+  preserveBoundaryMaterial: boolean
+  setPreserveBoundaryMaterial: (preserve: boolean) => void
   applyAt: (mode: 'load' | 'support', target: SelectionMode3D, coords: Vector3D, radius: number) => void
   remove: (entry: BoundaryEntry3D) => void
-  highlight: (target?: BoundaryTarget3D, loadId?: string) => void
+  highlight: (target?: BoundaryTarget3D, loadId?: string, keepInId?: string) => void
   issue?: ProblemIssue3D
   magnitudeError: string
 }
@@ -188,7 +191,7 @@ export function LoadsConstraints3D(props: Props) {
   }
 
   function feature(label: string, entry: BoundaryEntry3D, target?: BoundaryTarget3D, children?: ReactNode) {
-    const show = () => highlight(target, entry.kind === 'load' ? entry.id : undefined)
+    const show = () => highlight(target, entry.kind === 'load' ? entry.id : undefined, entry.kind === 'keepIn' ? entry.id : undefined)
     return <li key={'id' in entry ? entry.id : entry.kind === 'nodalSupport' ? entry.node : entry.index}
       onPointerEnter={show} onPointerLeave={() => highlight()}
       onFocus={show} onBlur={() => highlight()}>
@@ -205,6 +208,11 @@ export function LoadsConstraints3D(props: Props) {
   const axisLabel = (axis: string) => `F${axis[1]} (${t('N')})`
   return <section className="panel controls boundary-editor-3d" aria-labelledby={id}>
     <h2 id={id}>{t('boundaryStudio3d')}</h2>
+    <Tooltip message="hint3dPreserveBoundaryMaterial"><label className="boundary-preserve-3d">
+      <input type="checkbox" checked={props.preserveBoundaryMaterial}
+        onChange={event => props.setPreserveBoundaryMaterial(event.target.checked)} />
+      {t('preserveBoundaryMaterial3d')}
+    </label></Tooltip>
     <div className="segmented" role="group" aria-label={t('drawTools')}>
       <button type="button" aria-pressed={mode === 'load'} onClick={() => { setInvalidInput(false); setTool('load') }}>{t('boundaryLoad3d')}</button>
       <button type="button" aria-pressed={mode === 'support'} onClick={() => { setInvalidInput(false); setTool('support') }}>{t('support')}</button>
@@ -338,6 +346,13 @@ export function LoadsConstraints3D(props: Props) {
         return feature(`${t('support')} ${flags} · ${targetLabel(target)}`, { kind: 'nodalSupport', node: support.node }, target)
       })}</ul>
     </details>}
+    {!!design.keepInRegions?.length && <>
+      <h3>{t('boundaryKeepInRegions3d')}</h3>
+      <ul className="load-list-3d">
+        {design.keepInRegions.map(({ id, number: index, target }) => feature(
+          `${t('boundaryKeepIn3d')} ${number(index)} · ${targetLabel(target)}`, { kind: 'keepIn', id }, target))}
+      </ul>
+    </>}
     <div className="action-row boundary-actions-3d">
       <Tooltip message="hint3dClearLoads"><button type="button" className="tool-button" disabled={!activeCase.forces.length && !loads.length}
         onClick={() => change({ ...design, loadCases: design.loadCases.map(load =>
@@ -357,6 +372,7 @@ export function removeBoundaryEntry3D(design: Boundary3D, entry: BoundaryEntry3D
     case 'load': return { ...design, loadCases: design.loadCases.map(load => load.id === entry.caseId
       ? { ...load, loads: load.loads?.filter(region => region.id !== entry.id) } : load) }
     case 'support': return { ...design, supportRegions: design.supportRegions?.filter(region => region.id !== entry.id) }
+    case 'keepIn': return { ...design, keepInRegions: design.keepInRegions?.filter(region => region.id !== entry.id) }
     case 'nodalLoad': return deleteForce3D(design, entry.caseId, entry.index)
     case 'nodalSupport': return { ...design, supports: design.supports.filter(support => support.node !== entry.node) }
   }

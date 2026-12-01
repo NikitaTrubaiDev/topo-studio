@@ -1,11 +1,11 @@
 import type { LengthUnit } from '../solver/lengthUnits'
 import { toMillimeters } from '../solver/lengthUnits'
 import type { AdaptiveMesh3D } from './adaptiveMesh3d'
-import { brickMasks3D, pointTouchesMaterial3D, validForceMagnitude3D } from './design3d'
+import { brickMasks3D, bricksAtNode3D, pointTouchesMaterial3D, validForceMagnitude3D } from './design3d'
 import { tetVolumeFraction } from './elementT4'
 import { visitActiveCells3D } from './mesh3d'
 import {
-  cellSize, nodeCount, nodePosition, ProblemError3D, type Axis3D, type BoundaryTarget3D, type Force3D,
+  cellSize, elementIndex, nodeCount, nodePosition, ProblemError3D, type Axis3D, type BoundaryTarget3D, type Force3D,
   type Grid3D, type LoadRegion3D, type SimpProblem3D, type Support3D, type SupportRegion3D, type Vector3D,
 } from './types3d'
 import { add3D, basis3D, cross3D, dot3D, norm3D, perpendicular3D, scale3D, solveSymmetric3D, sub3D, unit3D, xyz3D } from './vectors3d'
@@ -306,6 +306,99 @@ export function compileBoundaryRegions3D(problem: SimpProblem3D, mesh?: Adaptive
     cases: problem.loadCases.map(load => (load.loads ?? []).flatMap(region =>
       region.kind === 'gravity' ? [] : compileSurfaceLoad3D(region, resolve(region.target)))),
   }
+}
+
+const halfBrickDepth = 0.5 + 1e-9
+
+/** Clip a facet against a brick face's prism and test its projected area. */
+function overlapsBrickFace3D(facet: Vector3D[], cell: number[], axis: number, plane: number) {
+  let polygon = facet
+  for (let d = 0; d < 3; d++) for (const sign of [-1, 1]) {
+    const edge = d === axis ? plane + sign * halfBrickDepth : cell[d] + Number(sign > 0)
+    const next: Vector3D[] = []
+    for (let i = 0; i < polygon.length; i++) {
+      const a = polygon[i], b = polygon[(i + 1) % polygon.length]
+      const da = sign * (a[d] - edge), db = sign * (b[d] - edge)
+      if (da <= 0) next.push(a)
+      if ((da < 0 && db > 0) || (da > 0 && db < 0)) next.push(add3D(a, scale3D(sub3D(b, a), da / (da - db))))
+    }
+    if (next.length < 3) return false
+    polygon = next
+  }
+  const origin = polygon[0]
+  let area = 0
+  for (let i = 1; i + 1 < polygon.length; i++) area += cross3D(sub3D(polygon[i], origin), sub3D(polygon[i + 1], origin))[axis]
+  return Math.abs(area) > 1e-12
+}
+
+/** Map the selected geometry to exposed reference brick faces. Tet4 meshes
+ * inherit this same physical layer, independent of subsequent refinement. */
+function surfaceSkin3D(grid: Grid3D, voidMask: Uint8Array, target: Exclude<BoundaryTarget3D, { kind: 'point' }>) {
+  const pitch = cellSize(grid), counts = [grid.nelx, grid.nely, grid.nelz]
+  const result = new Set<number>()
+  const { facets } = target
+  if (!facets.length || facets.length % 9 || !facets.every(Number.isFinite)) throw new ProblemError3D('region3dError')
+  const direction = targetAxis3D(target, target.kind === 'face' ? 'normal' : 'bore')
+  for (let i = 0; i < facets.length; i += 9) {
+    const a = xyz3D(facets, i), b = xyz3D(facets, i + 3), c = xyz3D(facets, i + 6)
+    const normal = target.kind === 'face' ? direction
+      : unit3D(perpendicular3D(sub3D(target.center, scale3D(add3D(a, add3D(b, c)), 1 / 3)), direction))
+    const sides = surfaceSides(normal, target.kind === 'bore' ? direction : undefined)
+    const facet = [a, b, c].map(p => xyz3D(p.map((value, d) => value / pitch[d])))
+    const low = counts.map((_, d) => Math.min(...facet.map(p => p[d])))
+    const high = counts.map((_, d) => Math.max(...facet.map(p => p[d])))
+    for (let axis = 0; axis < 3; axis++) {
+      const sign = Math.sign(normal[axis]), offset = Number(sign > 0)
+      if (!(sides & (1 << (2 * axis + Number(sign < 0))))) continue
+      const start = low.map((value, d) => Math.max(0, d === axis ? Math.ceil(value - halfBrickDepth) - offset : Math.floor(value)))
+      const end = high.map((value, d) => Math.min(counts[d] - 1, d === axis ? Math.floor(value + halfBrickDepth) - offset : Math.ceil(value) - 1))
+      for (let z = start[2]; z <= end[2]; z++) for (let y = start[1]; y <= end[1]; y++) for (let x = start[0]; x <= end[0]; x++) {
+        const e = elementIndex(grid, x, y, z)
+        if (voidMask[e] || result.has(e)) continue
+        const cell = [x, y, z], neighbor = cell.slice()
+        neighbor[axis] += sign
+        if (neighbor[axis] >= 0 && neighbor[axis] < counts[axis]
+          && !voidMask[elementIndex(grid, neighbor[0], neighbor[1], neighbor[2])]) continue
+        if (overlapsBrickFace3D(facet, cell, axis, cell[axis] + offset)) result.add(e)
+      }
+    }
+  }
+  return result
+}
+
+export function boundaryMaterialTargets3D(problem: SimpProblem3D) {
+  const targets = (problem.keepInRegions ?? []).map(region => region.target)
+  if (problem.params.preserveBoundaryMaterial !== false) {
+    const regional = (target: BoundaryTarget3D) => target.kind !== 'point' || !!target.radiusMm
+    for (const support of problem.supportRegions ?? []) if (regional(support.target)) targets.push(support.target)
+    for (const loadCase of problem.loadCases) for (const load of loadCase.loads ?? []) {
+      if (load.kind !== 'gravity' && regional(load.target)) targets.push(load.target)
+    }
+  }
+  return targets
+}
+
+export function effectiveBrickMasks3D(problem: SimpProblem3D) {
+  const masks = brickMasks3D(problem)
+  const { solid, voidMask, representatives } = masks
+  if (solid.some((bit, e) => bit && voidMask[e])) throw new ProblemError3D('mask3dError')
+  const targets = boundaryMaterialTargets3D(problem)
+  if (!targets.length) return masks
+  let resolve: ReturnType<typeof boundaryDomain3D> | undefined
+  const preserve = (e: number) => { if (!voidMask[e]) solid[representatives[e]] = 1 }
+  for (const target of new Set(targets)) {
+    const skin = target.kind === 'point' ? undefined : surfaceSkin3D(problem.grid, voidMask, target)
+    if (skin?.size) {
+      for (const e of skin) preserve(e)
+    } else {
+      // Coordinate patches use the incident cells of the snapped nodes. This
+      // also handles a sub-cell CAD feature that only maps by nodal projection.
+      resolve ??= boundaryDomain3D(problem)
+      for (const { node } of resolve(target)) for (const e of bricksAtNode3D(problem.grid, node)) preserve(e)
+    }
+  }
+  for (let e = 0; e < solid.length; e++) solid[e] = solid[representatives[e]]
+  return masks
 }
 
 export function gravityIntegration3D(problem: SimpProblem3D, voidMask: Uint8Array, mesh?: AdaptiveMesh3D) {

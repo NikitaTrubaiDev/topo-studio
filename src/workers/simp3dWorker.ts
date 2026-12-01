@@ -4,6 +4,7 @@ import { generateAdaptiveMesh3D, transferAdaptiveDensity3D } from '../solver3d/a
 import { preflightAdaptiveSolver3D } from '../solver3d/unstructuredTet4'
 import { Simp3D, validateProblem3D } from '../solver3d/simp3d'
 import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
+import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
 import { loadWasmBackend3D, type SolverEngine3D, type WasmBackend3D } from '../solver3d/wasmBackend'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
@@ -84,11 +85,12 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
         solver = new Simp3D(problem)
         event = { type: 'preview', requestId, mesh, density: solver.initialDensity(), passive: solver.passiveMasks }
       } catch (error) {
-        const density = Float64Array.from(mesh.bricks, e => passive?.void?.[e] ? 0 : passive?.solid?.[e] ? 1 : params.volFrac)
-        event = { type: 'preview', requestId, mesh, density, passive,
+        const masks = effectiveBrickMasks3D(next)
+        const density = Float64Array.from(mesh.bricks, e => masks.voidMask[e] ? 0 : masks.solid[e] ? 1 : params.volFrac)
+        event = { type: 'preview', requestId, mesh, density, passive: { solid: masks.solid, void: masks.voidMask },
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
-    } else if (passive?.solid?.some(Boolean)) {
+    } else if (passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
       solver = new Simp3D(next)
       event = { type: 'preview', requestId, density: solver.initialDensity(), passive: solver.passiveMasks }
     } else {
@@ -100,14 +102,17 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
     }
   } catch (error) {
     reset()
+    const issue = error instanceof ProblemError3D ? error.code : 'workerError'
+    const masks = issue === 'volume3dError' ? effectiveBrickMasks3D(next) : undefined
+    const fallbackPassive = masks ? { solid: masks.solid, void: masks.voidMask } : passive
     const perBrick = elementType === 'tet4' ? 5 : 1
     const density = Float64Array.from({ length: elementCount(grid, elementType) }, (_, e) => {
       const brick = Math.floor(e / perBrick)
-      return passive?.void?.[brick] ? 0 : passive?.solid?.[brick] ? 1 : params.volFrac
+      return fallbackPassive?.void?.[brick] ? 0 : fallbackPassive?.solid?.[brick] ? 1 : params.volFrac
     })
-    const phi = levelSet && initialLevelSet3D(grid, passive)
+    const phi = levelSet && initialLevelSet3D(grid, fallbackPassive)
     event = { type: 'preview', requestId, density: phi ? phi.map(value => Number(value > 0)) : density,
-      ...(phi && { phi }), passive, issue: error instanceof ProblemError3D ? error.code : 'workerError' }
+      ...(phi && { phi }), passive: fallbackPassive, issue }
   }
   send(event, [event.density.buffer, ...(event.phi ? [event.phi.buffer] : [])])
   if (engine) void selectEngine(engine)

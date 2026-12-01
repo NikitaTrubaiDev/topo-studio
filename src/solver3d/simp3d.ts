@@ -1,10 +1,10 @@
 import { generateAdaptiveMesh3D } from './adaptiveMesh3d'
 import { adaptiveElementTemplates3D, preflightAdaptiveSolver3D, unstructuredSetup3D, UnstructuredConeFilter3D, UnstructuredStiffness3D } from './unstructuredTet4'
-import { brickMasks3D, forceMagnitude3D, nodeTouchesMaterial3D, rigidComponents3D, rigidComponentsStable3D, rigidRank3D, validForceMagnitude3D } from './design3d'
+import { forceMagnitude3D, nodeTouchesMaterial3D, rigidComponents3D, rigidComponentsStable3D, rigidRank3D, validForceMagnitude3D } from './design3d'
 import { elasticity3D, h8Corners, h8Stiffness, strainDisplacementH8, vonMises3D } from './elementH8'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
 import { DensityFilter3D, projectDensity3D } from './filter3d'
-import { assembleBoundaryRhs3D, compileBoundaryRegions3D, gravityIntegration3D,
+import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D,
   type DirectionalConstraints3D, type GravityIntegration3D } from './loads3d'
 import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
@@ -59,12 +59,12 @@ export function validateProblem3D(problem: SimpProblem3D) {
   if ((passive?.void && passive.void.length !== count) || (passive?.solid && passive.solid.length !== count)) {
     throw new ProblemError3D('mask3dError')
   }
-  const { representatives, solid, voidMask } = brickMasks3D(problem)
+  const masks = effectiveBrickMasks3D(problem)
+  const { representatives, solid, voidMask } = masks
   const mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
   let solids = 0, allowed = 0
   const nodes = nodeCount(grid)
   for (let e = 0; e < count; e++) {
-    if (solid[e] && voidMask[e]) throw new ProblemError3D('mask3dError')
     solids += solid[e]
     allowed += 1 - voidMask[e]
   }
@@ -92,7 +92,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
   }
   if (elementType === 'adaptiveTet4') {
     if (problem.adaptive && ![1, 2].includes(problem.adaptive.maxLevel)) throw new ProblemError3D('settings3dError')
-    return unstructuredSetup3D(problem, problem.mesh ?? generateAdaptiveMesh3D(problem))
+    return unstructuredSetup3D(problem, problem.mesh ?? generateAdaptiveMesh3D(problem), masks)
   }
   const regions = compileBoundaryRegions3D(problem)
   const restraints = [...supports, ...regions.supports]
@@ -296,6 +296,7 @@ export class Simp3D {
   private readonly volumes: Float64Array
   private readonly volumeWeights: Float64Array
   private readonly totalVolume: number
+  private minimumVolume = 0
   private readonly orbitVolume?: Float64Array
   private readonly orbitValues?: Float64Array
   private beta: number
@@ -392,7 +393,7 @@ export class Simp3D {
     const target = this.problem.params.volFrac * this.totalVolume
     // Prescribed solid cells also contribute to their free neighbors through H.
     this.candidate.set(solid)
-    const minimum = this.density(this.candidate, this.scratch)
+    const minimum = this.minimumVolume = this.density(this.candidate, this.scratch)
     const linearOffset = this.beta ? 0 : minimum - dot(this.candidate, this.volumeWeights)
     if (target < minimum - 1e-10 * this.totalVolume) throw new ProblemError3D('volume3dError')
     let low = -1, high = 1
@@ -415,6 +416,10 @@ export class Simp3D {
 
   get passiveMasks() {
     return this.setup.brickMasks
+  }
+
+  get volumeRange() {
+    return [this.minimumVolume / this.totalVolume, this.setup.allowed / this.totalVolume] as const
   }
 
   private transposeDensity(input: Float64Array, output: Float64Array) {

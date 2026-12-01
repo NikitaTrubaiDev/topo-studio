@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultParams3D, makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
-import { nodeIndex3D } from '../../solver3d/types3d'
+import { SurfacePicking3D, stockSurface3D } from '../../solver3d/surfacePicking3d'
+import { nodeIndex3D, type SimpProblem3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
 afterEach(() => {
@@ -195,6 +196,33 @@ it('transfers the tagged nonlinear Tet4 starting field and reuses solver state f
   scope.onmessage!({ data: { type: 'step' } })
   expect(events[1]).toMatchObject({ type: 'frame', snapshot: { iteration: 1, density: expected.step().density } })
 }, 15000)
+
+it.each([undefined, { surfaceTension: .24 }])('previews the effective face skin and reports an infeasible target (%j)', async levelSet => {
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  const grid = presetGrid3D([8, 4, 4])
+  const base = makePreset3D('cantilever3d', grid)
+  const pick = new SurfacePicking3D(stockSurface3D(grid, base.passive!.void!), grid)
+  const target = pick.faceNear([grid.widthMm, grid.heightMm / 2, grid.depthMm / 2])!
+  const problem: SimpProblem3D = { ...base, loadCases: [{ id: 'case-1', forces: [],
+    loads: [{ id: 'pressure', kind: 'pressure', target, pressureMPa: 1 }] }] }
+  scope.onmessage!({ data: { type: 'preview', problem, requestId: 51, levelSet } })
+  scope.onmessage!({ data: { type: 'preview', problem: { ...problem, params: { ...problem.params, volFrac: .05 } }, requestId: 52, levelSet } })
+  expect(events[0]).toMatchObject({ type: 'preview', requestId: 51 })
+  expect(events[1]).toMatchObject({ type: 'preview', requestId: 52, issue: 'volume3dError' })
+  for (const event of events) {
+    if (event.type !== 'preview') throw new Error('Missing preserved face preview')
+    expect(event.passive?.solid?.reduce((sum, bit) => sum + bit, 0)).toBe(grid.nely * grid.nelz)
+    expect(event.density.every((rho, e) => e % grid.nelx !== grid.nelx - 1 || rho === 1)).toBe(true)
+  }
+})
 
 it('generates adaptive geometry before solving and continues the same iteration history after AMR', async () => {
   const events: WorkerEvent3D[] = []

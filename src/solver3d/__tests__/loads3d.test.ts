@@ -12,15 +12,17 @@ import { boundaryHistory3D, brickMasks3D, changeBoundary3D } from '../design3d'
 import { h8Stiffness } from '../elementH8'
 import { exportObj3D } from '../export3d'
 import { parseObj3D, parseStep3D, parseStl3D } from '../import3d'
+import { prepareImplicitExport } from '../implicitExport'
+import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, organicBionicSdf } from '../implicitSdf'
 import { LevelSet3D } from '../levelSet3d'
 import { boundaryDomain3D, compileBoundaryRegions3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D,
-  gravityIntegration3D, type RegionNode3D } from '../loads3d'
+  effectiveBrickMasks3D, gravityIntegration3D, type RegionNode3D } from '../loads3d'
 import { Pcg3D } from '../pcg3d'
 import { boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D } from '../presets3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../surfacePicking3d'
-import { elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoreTarget3D, type Force3D,
-  type Grid3D, type SimpProblem3D, type Vector3D } from '../types3d'
+import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoreTarget3D, type Force3D,
+  type Grid3D, type KeepInRegion3D, type LoadRegion3D, type SimpProblem3D, type Vector3D } from '../types3d'
 import { add3D, cross3D, dot3D, norm3D, scale3D, sub3D, unit3D, xyz3D } from '../vectors3d'
 import { prepareMesh3D, voxelize3D } from '../voxelize3d'
 
@@ -52,6 +54,166 @@ function coordinateProblem(point = coordinatesMm3D([60, 20, 20], 0, 'mm', grid))
     loadCases: [{ id: 'case-1', forces: [], loads: [{ id: 'force', kind: 'force', target: point, vector: [0, -100, 15] }] }],
   }
 }
+
+const endSkin = [...blank.keys()].filter(e => e % grid.nelx === grid.nelx - 1)
+const clampSkin = [...blank.keys()].filter(e => e % grid.nelx === 0)
+const faceForce: LoadRegion3D = { id: 'force', kind: 'force', target: rightFace, vector: [0, -100, 0] }
+const facePressure: LoadRegion3D = { id: 'pressure', kind: 'pressure', target: rightFace, pressureMPa: 2.5 }
+
+function faceLoadedCantilever(load: LoadRegion3D = faceForce): SimpProblem3D {
+  return { ...coordinateProblem(), loadCases: [{ id: 'case-1', forces: [], loads: [load] }] }
+}
+
+describe('3D non-design material', () => {
+  it.each([faceForce, facePressure])('keeps every element and facet beneath a face $kind solid through optimization', load => {
+    const problem = faceLoadedCantilever(load)
+    const simp = new Simp3D(problem), levelSet = new LevelSet3D(problem)
+    const mask = Uint8Array.from(blank, (_, e) => Number(endSkin.includes(e) || clampSkin.includes(e)))
+    expect(simp.passiveMasks.solid).toEqual(mask)
+    expect(levelSet.passiveMasks.solid).toEqual(mask)
+    const settings = { ...defaultImplicitSettings, style: 'organicBionic' as const, blendMm: 0 }
+    let remaining = 1
+    for (let iteration = 0; iteration < 8; iteration++) {
+      const { density } = simp.step()
+      const organic = levelSet.step()
+      remaining = organic.volFrac
+      expect(endSkin.every(e => density[e] >= .99 && organic.phi[e] > 0)).toBe(true)
+      const field = buildImplicitField({ grid, elementType: 'hex8', phi: organic.phi, density: organic.density,
+        passive: levelSet.passiveMasks, threshold: .5 })
+      const material = organicBionicSdf(field, 0)
+      const sdf = createImplicitEvaluator(field, settings)
+      for (let i = 0; i < rightFace.facets.length; i += 9) {
+        const [x, y, z] = scale3D(add3D(xyz3D(rightFace.facets, i),
+          add3D(xyz3D(rightFace.facets, i + 3), xyz3D(rightFace.facets, i + 6))), 1 / 3)
+        expect(material(x, y, z)).toBeLessThan(0)
+        expect(sdf(x - 0.01, y, z)).toBeLessThan(0)
+        expect(sdf(x, y, z)).toBeCloseTo(0, 10)
+      }
+    }
+    expect(remaining).toBeLessThan(.95)
+  })
+
+  it.each(['tet4', 'adaptiveTet4'] as const)('keeps the same loaded and supported skin in %s', elementType => {
+    const base = faceLoadedCantilever()
+    const problem = { ...base, elementType, params: { ...base.params, rmin: 1 },
+      adaptive: { maxLevel: 1 as const, refineLoads: false, refineFeatures: false } }
+    const simp = new Simp3D(problem)
+    const bricks = simp.problem.mesh?.bricks ?? Uint32Array.from({ length: elementCount(grid, 'tet4') }, (_, e) => Math.floor(e / 5))
+    const frame = simp.step()
+    expect(frame.density.every((density, e) => !endSkin.includes(bricks[e]) || density === 1)).toBe(true)
+    expect(frame.density.some(value => value < .99)).toBe(true)
+    expect(simp.volumeRange[0]).toBeGreaterThanOrEqual(1 / 3 - 1e-10)
+  })
+
+  it('keeps the full loaded cap in implicit previews and STL, OBJ and 3MF exports', () => {
+    const levelSet = new LevelSet3D(faceLoadedCantilever())
+    const frame = levelSet.step()
+    const passive = levelSet.passiveMasks
+    const organic = buildImplicitField({ grid, elementType: 'hex8', phi: frame.phi, density: frame.density, passive, threshold: .5 })
+    const organicSettings = { ...defaultImplicitSettings, style: 'organicBionic' as const, blendMm: 0 }
+    const exported = prepareImplicitExport(organic, organicSettings, 64)
+    expect(exported.stl).toBeDefined()
+    expect(exported.obj).toBeDefined()
+    expect(exported.threeMf).toBeDefined()
+    const { vertices, triangles } = parseStl3D(exported.stl!)
+    let area = 0
+    for (let i = 0; i < triangles.length; i += 3) {
+      const [a, b, c] = [...triangles.subarray(i, i + 3)].map(vertex => xyz3D(vertices, 3 * vertex))
+      if (a[0] === grid.widthMm && b[0] === a[0] && c[0] === a[0]) area += norm3D(cross3D(sub3D(b, a), sub3D(c, a))) / 2
+    }
+    expect(area).toBeGreaterThan(.94 * rightFace.areaMm2)
+
+    const lattice = buildImplicitField({ grid, elementType: 'hex8', density: new Float64Array(blank.length), passive, threshold: .5 })
+    const sdf = createImplicitEvaluator(lattice, { ...defaultImplicitSettings, style: 'tpmsLattice', blendMm: 0 })
+    for (const e of endSkin) {
+      const y = (Math.floor(e / grid.nelx) % grid.nely + .5) * 10, z = (Math.floor(e / (grid.nelx * grid.nely)) + .5) * 10
+      expect(sdf(grid.widthMm - .01, y, z)).toBeLessThan(0)
+    }
+  })
+
+  it('keeps the domain designable under gravity and releases a face when automatic preservation is off', () => {
+    const gravity = faceLoadedCantilever({ id: 'g', kind: 'gravity', acceleration: [0, -9.81, 0] })
+    expect(effectiveBrickMasks3D(gravity).solid).toEqual(Uint8Array.from(blank, (_, e) => Number(clampSkin.includes(e))))
+    const nodal = makePreset3D('cantilever3d', grid)
+    expect(new Simp3D({ ...nodal, loadCases: gravity.loadCases }).passiveMasks.solid).toEqual(blank)
+    const loaded = faceLoadedCantilever()
+    const disabled = { ...loaded, params: { ...loaded.params, preserveBoundaryMaterial: false } }
+    const solver = new Simp3D(disabled)
+    expect(solver.passiveMasks.solid).toEqual(blank)
+    expect(new LevelSet3D(disabled).passiveMasks.solid).toEqual(blank)
+    const { density } = solver.step(false)
+    expect(endSkin.some(e => density[e] < .99)).toBe(true)
+  })
+
+  it('preserves partial face and coordinate patches across all load cases without marking neighbors behind the face', () => {
+    const target = box.faceNear([60, 20, 20], 6)!
+    const point = coordinatesMm3D([30, 20, 20], 1, 'mm', grid)
+    const base = { ...makePreset3D('cantilever3d', grid), params: { ...defaultParams3D, preserveBoundaryMaterial: undefined } }
+    const problem = { ...base, loadCases: [...base.loadCases,
+      { id: 'patches', forces: [], loads: [{ ...faceForce, target }, { ...faceForce, id: 'point', target: point }] }] }
+    const expected = blank.slice()
+    for (const z of [1, 2]) for (const y of [1, 2]) for (const x of [2, 3, 5]) expected[elementIndex(grid, x, y, z)] = 1
+    expect(effectiveBrickMasks3D(problem).solid).toEqual(expected)
+  })
+
+  it('respects cutouts and symmetric masks and reports the skin in the feasible volume range', () => {
+    const problem = faceLoadedCantilever()
+    const voidMask = blank.slice()
+    voidMask[elementIndex(grid, 5, 0, 0)] = 1
+    const feasible = { ...problem, passive: { void: voidMask }, params: { ...problem.params, rmin: 1, symmetry: 'z' as const } }
+    const expected = [(endSkin.length + clampSkin.length - 2) / blank.length, (blank.length - 2) / blank.length]
+    expect(new Simp3D(feasible).volumeRange).toEqual(expected)
+    expect(new LevelSet3D(feasible).volumeRange).toEqual(expected)
+    expect(new Simp3D({ ...feasible, params: { ...feasible.params, rmin: 1.8 } }).volumeRange[0]).toBeGreaterThan(expected[0])
+    const tooLittle = { ...feasible, params: { ...feasible.params, volFrac: expected[0] - .01 } }
+    expect(() => new Simp3D(tooLittle)).toThrow('volume3dError')
+    expect(() => new LevelSet3D(tooLittle)).toThrow('volume3dError')
+    expect(() => new Simp3D({ ...tooLittle, params: { ...tooLittle.params, preserveBoundaryMaterial: false } })).not.toThrow()
+  })
+
+  it('keeps manual faces with automatic preservation off and releases them on deletion, undo and redo', () => {
+    const base = makePreset3D('cantilever3d', grid, { ...defaultParams3D, preserveBoundaryMaterial: false })
+    const face: KeepInRegion3D = { id: 'end', number: 1, target: rightFace }
+    const original = boundaryHistory3D(base)
+    const added = changeBoundary3D(original, { ...base, keepInRegions: [face] })
+    const removed = changeBoundary3D(added, { ...added.present, keepInRegions: [] })
+    const undone = changeBoundary3D(removed, 'undo')
+    const redone = changeBoundary3D(undone, 'redo')
+    for (const history of [added, undone]) {
+      const problem = { ...base, ...history.present }
+      const simp = new Simp3D(problem).step()
+      const organic = new LevelSet3D(problem).step()
+      expect(endSkin.every(e => simp.density[e] === 1 && organic.phi[e] > 0)).toBe(true)
+    }
+    for (const history of [removed, redone, changeBoundary3D(added, 'undo')]) {
+      expect(effectiveBrickMasks3D({ ...base, ...history.present }).solid).toEqual(blank)
+    }
+  })
+
+  it('keeps only incident bore walls, protects the cutout and preserves an explicitly selected node', () => {
+    const grid = presetGrid3D([12, 8, 8])
+    const base = makePreset3D('boltBracket3d', grid)
+    const voidMask = base.passive!.void!
+    const picker = new SurfacePicking3D(stockSurface3D(grid, voidMask), grid, true)
+    const bore = boltBracketBores3D(grid)[0]
+    const target = picker.boreNear([0, bore.y, bore.z])!
+    const problem = { ...base, passive: { void: voidMask }, keepInRegions: [{ id: 'bore', number: 1, target }] }
+    const { solid } = effectiveBrickMasks3D(problem)
+    expect(solid.some(Boolean)).toBe(true)
+    const bearing: LoadRegion3D = { id: 'bearing', kind: 'bearing', vector: [0, -42, 0], target }
+    const automatic = { ...problem, keepInRegions: [], loadCases: [...problem.loadCases, { id: 'case-2', forces: [], loads: [bearing] }] }
+    expect(effectiveBrickMasks3D(automatic).solid).toEqual(solid)
+    const [hx, hy, hz] = cellSize(grid)
+    const walls = [...solid.keys()].filter(e => solid[e])
+    expect(walls.every(e => !voidMask[e] && e % grid.nelx * hx < bore.depth)).toBe(true)
+    const simp = new Simp3D(problem).step(), organic = new LevelSet3D(problem).step()
+    expect(walls.every(e => simp.density[e] === 1 && organic.phi[e] === 1)).toBe(true)
+    expect(organic.phi.every((value, e) => !voidMask[e] || value < 0)).toBe(true)
+    const node = { kind: 'point' as const, center: [grid.widthMm, hy * 4, hz * 4] as const }
+    const withNode = effectiveBrickMasks3D({ ...problem, keepInRegions: [...problem.keepInRegions, { id: 'node', number: 2, target: node }] }).solid
+    expect(withNode.reduce((sum, bit) => sum + bit, 0)).toBe(walls.length + 4)
+  })
+})
 
 describe('3D region load statics', () => {
   it('creates a pure bore-axis torque with uneven nodal weights', () => {

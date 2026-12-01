@@ -1,6 +1,6 @@
 import { adaptiveBoundary3D, maxAdaptiveTetrahedra3D, tetCoordinates3D, type AdaptiveMesh3D } from './adaptiveMesh3d'
 import { brickMasks3D, rigidComponents3D, rigidComponentsStable3D, rigidRankAt3D } from './design3d'
-import { assembleBoundaryRhs3D, compileBoundaryRegions3D, gravityIntegration3D } from './loads3d'
+import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D } from './loads3d'
 import { elasticity3D } from './elementH8'
 import { tet4Stiffness } from './elementT4'
 import { cellSize, ProblemError3D, type SimpProblem3D } from './types3d'
@@ -333,8 +333,7 @@ export class UnstructuredConeFilter3D {
   }
 }
 
-export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D) {
-  const brickMasks = brickMasks3D(problem)
+export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D, brickMasks = effectiveBrickMasks3D(problem)) {
   const solid = Uint8Array.from(mesh.bricks, e => brickMasks.solid[e])
   const voidMask = Uint8Array.from(mesh.bricks, e => brickMasks.voidMask[e])
   const legacy = adaptiveBoundary3D(problem, mesh)

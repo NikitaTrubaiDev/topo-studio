@@ -28,6 +28,8 @@ export interface SimpParams3D {
   changeTol: number
   heaviside?: boolean
   symmetry?: Symmetry3D
+  /** Preserve one layer of material at regional loads and supports. Defaults to true. */
+  preserveBoundaryMaterial?: boolean
 }
 
 export interface Support3D {
@@ -78,6 +80,8 @@ export type SupportRegion3D = { id: string } & (
   | { kind: 'roller'; target: BoundaryTarget3D; axis: Exclude<Axis3D, 'bore'> }
 )
 
+export type KeepInRegion3D = { id: string; number: number; target: BoundaryTarget3D }
+
 export interface SimpProblem3D {
   elementType?: ElementType3D
   grid: Grid3D
@@ -87,6 +91,7 @@ export interface SimpProblem3D {
   params: SimpParams3D
   supports: readonly Support3D[]
   supportRegions?: readonly SupportRegion3D[]
+  keepInRegions?: readonly KeepInRegion3D[]
   loadCases: readonly LoadCase3D[]
   /** One mask entry per brick. In Tet4 mode all five tetrahedra inherit it. */
   passive?: PassiveMasks
