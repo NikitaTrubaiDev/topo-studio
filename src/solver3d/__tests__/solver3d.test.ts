@@ -4,7 +4,7 @@ import { DensityFilter3D, projectDensity3D } from '../filter3d'
 import { isWatertight } from '../export3d'
 import { marchingCubes, taubinSmooth } from '../marchingCubes'
 import { Pcg3D } from '../pcg3d'
-import { defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D } from '../presets3d'
+import { defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D, resolvePresetGrid3D } from '../presets3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
 import { elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition } from '../types3d'
 import { dictionaries, languages } from '../../i18n/dictionaries'
@@ -221,9 +221,9 @@ it('rejects target volumes below the filtered contribution of passive solids', (
   expect(() => new Simp3D({ ...problem, passive: { solid } })).toThrow('volume3dError')
 })
 
-it.each(presets3D.flatMap(preset => resolutions3D.map(resolution => ({ preset, resolution }))))(
-  'validates $preset on $resolution', ({ preset, resolution }) => {
-    const grid = presetGrid3D(resolution)
+it.each(presets3D.flatMap(preset => resolutions3D.map((_, tier) => ({ preset, tier }))))(
+  'validates $preset at quality tier $tier', ({ preset, tier }) => {
+    const { grid } = resolvePresetGrid3D(preset, tier)
     const problem = makePreset3D(preset, grid)
     const { solid, voidMask, allowed } = validateProblem3D(problem)
     expect(allowed).toBeGreaterThan(elementCount(grid) * problem.params.volFrac)

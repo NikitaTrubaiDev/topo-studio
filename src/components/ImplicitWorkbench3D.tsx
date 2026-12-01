@@ -2,7 +2,7 @@ import type { WorkbenchProps } from '../App'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
-import { presets3D, resolutions3D, type Preset3D } from '../solver3d/presets3d'
+import { presets3D, resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
 import type { ImplicitSettings } from '../solver3d/implicitSdf'
 import Workbench3D, { LabeledControl, materialIds, type ImplicitSetupProps } from './Workbench3D'
 import { Tooltip } from './Tooltip'
@@ -44,7 +44,11 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       {importControls}
       <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
         <select id="implicit-quality-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
-          {qualities.map((label, i) => <option key={label} value={i}>{t(label)} {resolutions3D[i].join('×')}</option>)}
+          {qualities.map((label, i) => {
+            const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, false, grid).grid
+            const divisions = importedName ? resolutions3D[i] : [nelx, nely, nelz]
+            return <option key={label} value={i}>{t(label)} {divisions.join('×')}</option>
+          })}
         </select>
       </LabeledControl>
     </section>

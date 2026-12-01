@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { makePreset3D, presetGrid3D, presets3D, resolutions3D } from '../presets3d'
+import { makePreset3D, presetGrid3D, presets3D, resolutions3D, resolvePresetGrid3D } from '../presets3d'
 import { Simp3D } from '../simp3d'
 import { cantileverFixture3D } from './multigridFixture3d'
 
@@ -34,10 +34,10 @@ test.each(['hex8', 'tet4'] as const)('warm 64×32×20 SIMP iterations with %s', 
   console.info(`${elementType} 64×32×20: ${mean.toFixed(1)} ms/iteration (mean of iterations 2–6)`)
 })
 
-test('solves the other 64×32×20 presets in both element modes', { timeout: 120_000 }, () => {
-  const grid = presetGrid3D(resolutions3D[3])
+test('solves the other presets at the fourth quality tier in both element modes', { timeout: 120_000 }, () => {
   for (const elementType of ['hex8', 'tet4'] as const) {
     for (const preset of presets3D.filter(id => id !== 'cantilever3d')) {
+      const { grid } = resolvePresetGrid3D(preset, 3)
       const solver = new Simp3D(makePreset3D(preset, grid, undefined, undefined, elementType))
       const frame = solver.step()
       expect(frame.compliance, preset).toBeGreaterThan(0)

@@ -4,7 +4,7 @@ import { tet4Templates, tetCorners, tetFaces, tetVolumeFraction } from '../eleme
 import { exportObj3D, exportStl3D, isWatertight } from '../export3d'
 import { extractSurface3D, signedTriangleVolume6 } from '../marchingCubes'
 import { elementSurface3D } from '../mesh3d'
-import { defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D } from '../presets3d'
+import { defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolvePresetGrid3D } from '../presets3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
 import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition } from '../types3d'
 
@@ -214,14 +214,12 @@ it.each(['hex8', 'tet4'] as const)('exports a smoothed closed outward %s surface
   expect(exportObj3D(mesh)).toContain('\nf ')
 })
 
-it.each(presets3D)('validates Tet4 preset %s on 64×32×20', preset => {
-  const high = resolutions3D[3]
-  expect(high).toEqual([64, 32, 20])
-  const grid = presetGrid3D(high)
+it.each(presets3D)('validates Tet4 preset %s at the fourth quality tier', preset => {
+  const { grid } = resolvePresetGrid3D(preset, 3)
   const problem = makePreset3D(preset, grid, undefined, undefined, 'tet4')
   const setup = validateProblem3D(problem)
-  expect(setup.solid).toHaveLength(204800)
-  expect(setup.fixed).toHaveLength(3 * 65 * 33 * 21)
+  expect(setup.solid).toHaveLength(elementCount(grid, 'tet4'))
+  expect(setup.fixed).toHaveLength(3 * nodeCount(grid))
 })
 
 it('closes Tet4 material across all six domain planes and orients an internal cavity', () => {

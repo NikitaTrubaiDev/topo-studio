@@ -3,7 +3,7 @@ import type { WorkbenchProps } from '../App'
 import { useTranslation } from '../i18n'
 import { lengthUnits, type ImportLengthUnit } from '../solver/lengthUnits'
 import type { ImportEvent3D, ImportRequest3D, ImportResult3D } from '../workers/cadImport3dWorker'
-import { proportionalGrid3D, type MaskMode3D, type ModelSize3D } from '../solver3d/voxelize3d'
+import type { MaskMode3D, ModelSize3D } from '../solver3d/voxelize3d'
 import { materials } from '../solver/presets'
 import type { MaterialId } from '../solver/project'
 import {
@@ -16,8 +16,10 @@ import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
 import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
-import { defaultAdaptiveOptions3D, type AdaptiveMesh3D } from '../solver3d/adaptiveMesh3d'
-import { adaptivePresetGrid3D, adaptiveResolutions3D, boltBracketBores3D, defaultParams3D, makePreset3D, presetGrid3D, presets3D, resolutions3D, type Preset3D } from '../solver3d/presets3d'
+import { defaultAdaptiveOptions3D, type AdaptiveMesh3D, type AdaptiveOptions3D } from '../solver3d/adaptiveMesh3d'
+import { adaptiveResolutions3D, boltBracketBores3D, defaultImplicitVolFrac3D, defaultParams3D, isEngineeringPreset3D,
+  makePreset3D, presetAdaptiveOptions3D, presets3D, presetSize3D, presetVolumeFraction3D,
+  resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
 import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
@@ -40,17 +42,7 @@ const elementLabels = { hex8: 'hex8Elements3d', tet4: 'tet4Elements3d', adaptive
 type RunState = 'refining' | 'ready' | 'running' | 'pausing' | 'paused' | 'stepping' | 'complete' | 'error'
 type SurfaceSettings = { threshold: number; smoothing: number }
 
-function resolveGrid(size: ModelSize3D, resolution: number, adaptive: boolean) {
-  const tier = (adaptive ? adaptiveResolutions3D : resolutions3D)[resolution]
-  const reference = adaptive ? adaptivePresetGrid3D(resolution, size) : { ...presetGrid3D(tier), ...size }
-  const pitch = cellSize(reference)
-  const useReference = Math.max(...pitch) / Math.min(...pitch) <= maxCellAspectRatio3D &&
-    elementCount(reference) <= tier[0] * tier[1] * tier[2]
-  const proportional = useReference ? undefined : proportionalGrid3D(size, tier, adaptive)
-  return { grid: proportional ?? reference, adjusted: !!proportional, impossible: !useReference && !proportional }
-}
 type Dimension = 'widthMm' | 'heightMm' | 'depthMm'
-const defaultSize3D = { widthMm: 120, heightMm: 60, depthMm: 40 }
 const dimensions = [['widthMm', 'width'], ['heightMm', 'height'], ['depthMm', 'depth3d']] as const
 const symmetry = { none: 'none', y: 'mirrorY', z: 'mirrorZ3d', yz: 'mirrorYZ3d' } as const
 export const materialIds = Object.keys(materials) as MaterialId[]
@@ -64,7 +56,7 @@ const sliders = [
 ] as const
 
 const incompatibleSymmetry = (preset: Preset3D, value?: Symmetry3D) =>
-  preset === 'lBracket3d' && (value === 'y' || value === 'yz')
+  (preset === 'lBracket3d' || preset === 'aeroBracket') && (value === 'y' || value === 'yz')
 
 export function LabeledControl({ id, name, tip, children }: { id: string; name: string; tip: TooltipMessage; children: ReactNode }) {
   return <div className="field-3d">
@@ -202,7 +194,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [preset, setPreset] = useState<Preset3D>(ImplicitSetup ? 'boltBracket3d' : 'cantilever3d')
   const [elementType, setElementType] = useState<ElementType3D>('hex8')
   const [resolution, setResolution] = useState(ImplicitSetup ? 1 : 0)
-  const [adaptive, setAdaptive] = useState(defaultAdaptiveOptions3D)
+  const [adaptiveOverride, setAdaptive] = useState<AdaptiveOptions3D>()
   const isAdaptive = elementType === 'adaptiveTet4'
   const [history, setHistory] = useState<BoundaryHistory3D>()
   const [selectedCase, selectCase] = useState('')
@@ -219,7 +211,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const nextCase = useRef(2)
   const nextFeature = useRef(1)
   const nextKeepIn = useRef(1)
-  const [size, setSize] = useState<ModelSize3D>(defaultSize3D)
+  const [size, setSize] = useState<ModelSize3D>(() => presetSize3D(preset))
   const [imported, setImported] = useState<ImportResult3D>()
   const [importUnit, setImportUnit] = useState<ImportLengthUnit>('mm')
   const [maskMode, setMaskMode] = useState<MaskMode3D>('outside')
@@ -229,7 +221,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const importWorker = useRef<Worker | null>(null)
   const importing = importStatus === 'cadReading'
   const [material, setMaterial] = useState<MaterialId>('steel')
-  const [params, setParams] = useState(ImplicitSetup ? { ...defaultParams3D, volFrac: 0.26 } : defaultParams3D)
+  const [params, setParams] = useState(ImplicitSetup ? { ...defaultParams3D, volFrac: defaultImplicitVolFrac3D } : defaultParams3D)
   const [state, setState] = useState<RunState>('ready')
   const requestedEngine = useRef<SolverEngine3D>('wasm')
   const [engine, setEngine] = useState<SolverEngine3D>()
@@ -259,8 +251,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     problem: SimpProblem3D; restart: number; preview?: Preview3D; failed?: boolean
   }>()
   const [surfaceResult, setSurfaceResult] = useState<{ input: SurfaceInput3D; result: SurfaceEvent3D; frame?: TimedSnapshot3D }>()
-  const fitted = useMemo(() => resolveGrid(size, resolution, isAdaptive), [isAdaptive, resolution, size])
+  const fitted = useMemo(() => resolvePresetGrid3D(preset, resolution, isAdaptive, size), [preset, isAdaptive, resolution, size])
   const grid = imported?.grid ?? fitted.grid
+  const adaptive = useMemo(() => adaptiveOverride ?? (imported ? defaultAdaptiveOptions3D : presetAdaptiveOptions3D(preset, grid)),
+    [adaptiveOverride, imported, preset, grid])
   const domainDensity = useMemo(() => imported && Float64Array.from(imported.passiveVoid, bit => Number(!bit)), [imported])
   const domainFraction = useMemo(() => domainDensity
     ? domainDensity.reduce((total, bit) => total + bit, 0) / domainDensity.length : 1, [domainDensity])
@@ -277,7 +271,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const design = history?.present ?? presetProblem
   const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions,
     keepInRegions: design.keepInRegions, loadCases: design.loadCases,
-    ...(organic && !imported && !history && preset !== 'lBracket3d' && { params: { ...params, symmetry: 'z' as const } }),
+    ...(organic && !imported && !history && preset !== 'lBracket3d' && !isEngineeringPreset3D(preset)
+      && { params: { ...params, symmetry: 'z' as const } }),
     ...(isAdaptive && { adaptive }) }), [presetProblem, design, organic, imported, history, preset, params, isAdaptive, adaptive])
   const activeCase = problem.loadCases.find(load => load.id === selectedCase) ?? problem.loadCases[0]
   const stable = useMemo(() => !!design.supportRegions?.length || rigidRank3D(grid, design.supports) === 6,
@@ -455,13 +450,13 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setParams(current => ({ ...current, [key]: value }))
   }
 
-  function resetBoundaryHistory() {
+  function resetBoundaryHistory(caseCount = 1) {
     setHistory(undefined)
     selectCase('')
     setSelectedTarget(undefined)
     highlightFeature()
     setPlacementIssue(undefined)
-    nextCase.current = 2
+    nextCase.current = caseCount + 1
   }
 
   function changeBoundary(next: Boundary3D | 'undo' | 'redo') {
@@ -575,7 +570,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function remeshPreset(nextSize: ModelSize3D, nextResolution: number, nextType: ElementType3D) {
     if (!history) return
-    const nextGrid = resolveGrid(nextSize, nextResolution, nextType === 'adaptiveTet4').grid
+    const nextGrid = resolvePresetGrid3D(preset, nextResolution, nextType === 'adaptiveTet4', nextSize).grid
     const nextPreset = makePreset3D(preset, nextGrid, params, materials[material], nextType)
     remeshBoundary(nextGrid, brickMasks3D(nextPreset).voidMask)
   }
@@ -584,12 +579,22 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     importWorker.current?.terminate()
     importWorker.current = null
     setImportStatus(undefined)
-    if (imported) setSize(defaultSize3D)
+    const engineering = isEngineeringPreset3D(next)
+    const engineeringSwitch = engineering || isEngineeringPreset3D(preset)
+    if (imported || engineeringSwitch) {
+      setSize(presetSize3D(next))
+      setSections([1, 1, 1])
+      setAdaptive(undefined)
+    }
     setImported(undefined)
     clearRun()
-    resetBoundaryHistory()
+    resetBoundaryHistory(engineering ? 2 : 1)
     setPreset(next)
-    setParams(current => incompatibleSymmetry(next, current.symmetry) ? { ...current, symmetry: 'none' } : current)
+    setParams(current => ({
+      ...current,
+      volFrac: engineeringSwitch ? presetVolumeFraction3D(next, !!ImplicitSetup) : current.volFrac,
+      symmetry: engineering || incompatibleSymmetry(next, current.symmetry) ? 'none' : current.symmetry,
+    }))
   }
 
   function requestImport(source: ImportRequest3D['source'], mask: ImportRequest3D['mask'], nextResolution: number,
@@ -646,7 +651,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   function changeSize(key: Dimension, value: number) {
     clearRun()
     const next = { ...size, [key]: value }
-    const nextGrid = resolveGrid(next, resolution, isAdaptive).grid
+    const nextGrid = resolvePresetGrid3D(preset, resolution, isAdaptive, next).grid
     if (design.supportRegions?.length || design.loadCases.some(load => load.loads?.length)
       || nextGrid.nelx !== grid.nelx || nextGrid.nely !== grid.nely || nextGrid.nelz !== grid.nelz) {
       remeshPreset(next, resolution, elementType)
@@ -697,6 +702,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const displayedIssue = issue ?? error?.issue
   const issueText = !imported && fitted.impossible ? t('cadGridBudget') : displayedIssue === 'forceMagnitude3dError' ? forceMagnitudeError
     : displayedIssue && t(displayedIssue).replace('{limit}', number(maxCellAspectRatio3D))
+  const symmetryNote = preset === 'lBracket3d' ? 'lBracketSymmetry3d' : preset === 'aeroBracket' ? 'aeroBracketSymmetry3d' : undefined
   const meshElements = isAdaptive ? meshStats?.elements : elementCount(grid, elementType)
   const meshNodes = isAdaptive ? meshStats?.nodes : nodeCount(grid)
   const filterRadiusMm = params.rmin * Math.min(...cellSize(grid))
@@ -832,8 +838,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           <LabeledControl id="resolution-3d" name={t('resolution')} tip={isAdaptive ? 'hint3dAdaptiveResolution' : 'hint3dResolution'}>
             <select id="resolution-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
               {(isAdaptive ? adaptiveResolutions3D : resolutions3D).map((value, i) => {
-                const reference = isAdaptive ? adaptivePresetGrid3D(i, size) : undefined
-                const divisions = reference ? [reference.nelx / 2, reference.nely / 2, reference.nelz / 2] : value
+                const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, isAdaptive, size).grid
+                const divisions = imported ? value : isAdaptive ? [nelx / 2, nely / 2, nelz / 2] : [nelx, nely, nelz]
                 return <option key={i} value={i}>{divisions.join(' × ')}</option>
               })}
             </select>
@@ -895,13 +901,13 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             {t('heaviside')}
           </label></Tooltip>
           <LabeledControl id="symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
-            <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={preset === 'lBracket3d' ? 'symmetry-note-3d' : undefined}
+            <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
               {(Object.keys(symmetry) as Symmetry3D[]).map(value => <option key={value} value={value}
                 disabled={incompatibleSymmetry(preset, value)}>{t(symmetry[value])}</option>)}
             </select>
           </LabeledControl>
-          {preset === 'lBracket3d' && <p id="symmetry-note-3d" className="hint">{t('lBracketSymmetry3d')}</p>}
+          {symmetryNote && <p id="symmetry-note-3d" className="hint">{t(symmetryNote)}</p>}
         </section>
         {geometry}
         </>}
