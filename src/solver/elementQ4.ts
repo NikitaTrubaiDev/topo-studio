@@ -1,3 +1,5 @@
+import { condenseQuadraticModes } from './qm6'
+
 /** Plane-stress constitutive matrix in [εxx, εyy, γxy] order. */
 export function planeStressD(E: number, nu: number): Float64Array {
   const scale = E / (1 - nu * nu)
@@ -23,27 +25,33 @@ export function strainDisplacement(xi: number, eta: number, hx = 1, hy = 1): Flo
 
 export const centerB = strainDisplacement(0, 0)
 
-/** Exact 8×8 plane-stress Q4 stiffness via 2×2 Gauss integration. */
-export function elementStiffness(E: number, nu: number, hx = 1, hy = 1): Float64Array {
-  const D = planeStressD(E, nu)
-  const Ke = new Float64Array(64)
-  const gauss = 1 / Math.sqrt(3)
-  for (const xi of [-gauss, gauss]) {
-    for (const eta of [-gauss, gauss]) {
-      const B = strainDisplacement(xi, eta, hx, hy)
-      for (let i = 0; i < 8; i++) {
-        for (let j = i; j < 8; j++) {
-          let value = 0
-          for (let a = 0; a < 3; a++) {
-            for (let b = 0; b < 3; b++) {
-              value += B[8 * a + i] * D[3 * a + b] * B[8 * b + j]
-            }
-          }
-          Ke[8 * i + j] += value * (hx * hy / 4)
-          Ke[8 * j + i] = Ke[8 * i + j]
-        }
-      }
-    }
+/** Row-major 3×4 Bα. Columns are (u, v) for 1−ξ², then (u, v) for 1−η². */
+export function incompatibleStrainDisplacementQ4(xi: number, eta: number, hx = 1, hy = 1): Float64Array {
+  const dx = -4 * xi / hx
+  const dy = -4 * eta / hy
+  return Float64Array.of(dx, 0, 0, 0, 0, 0, 0, dy, 0, dx, dy, 0)
+}
+
+/**
+ * Q4-QM6 template for a rectangle. All matrices are row-major.
+ * The 4×8 recovery maps nodal displacements to internal amplitudes. At each
+ * Gauss point the total strain is Bu u + Ba recovery u, in plane-stress order.
+ */
+export function q4Qm6Template(E: number, nu: number, hx = 1, hy = 1) {
+  const g = 1 / Math.sqrt(3)
+  const gaussPoints = []
+  for (const xi of [-g, g]) for (const eta of [-g, g]) {
+    gaussPoints.push({
+      point: [xi, eta] as const,
+      Bu: strainDisplacement(xi, eta, hx, hy),
+      Ba: incompatibleStrainDisplacementQ4(xi, eta, hx, hy),
+    })
   }
-  return Ke
+  const { Ke, recovery } = condenseQuadraticModes(gaussPoints, planeStressD(1, nu), 3, 8, 4, hx * hy / 4, E)
+  return { Ke, recovery, gaussPoints }
+}
+
+/** Condensed 8×8 plane-stress Q4-QM6 stiffness via exact 2×2 Gauss integration. */
+export function elementStiffness(E: number, nu: number, hx = 1, hy = 1): Float64Array {
+  return q4Qm6Template(E, nu, hx, hy).Ke
 }

@@ -1,3 +1,5 @@
+import { condenseQuadraticModes } from '../solver/qm6'
+
 /** Local node order. X varies fastest, then Y, then Z. */
 export const h8Corners = [
   [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
@@ -32,25 +34,40 @@ export function strainDisplacementH8(hx: number, hy: number, hz: number, xi = 0,
   return B
 }
 
-export function h8Stiffness(E: number, nu: number, hx: number, hy: number, hz: number) {
-  const Ke = new Float64Array(24 * 24)
-  const D = elasticity3D(E, nu)
+/** Row-major 6×9 Bα. Columns are (u, v, w) for each of 1−ξ², 1−η², 1−ζ² in order. */
+export function incompatibleStrainDisplacementH8(hx: number, hy: number, hz: number, xi = 0, eta = 0, zeta = 0) {
+  const B = new Float64Array(6 * 9)
+  const dx = -4 * xi / hx
+  const dy = -4 * eta / hy
+  const dz = -4 * zeta / hz
+  B[0] = B[3 * 9 + 1] = B[5 * 9 + 2] = dx
+  B[9 + 4] = B[3 * 9 + 3] = B[4 * 9 + 5] = dy
+  B[2 * 9 + 8] = B[4 * 9 + 7] = B[5 * 9 + 6] = dz
+  return B
+}
+
+/**
+ * H8-QM6 template for an axis-aligned brick. All matrices are row-major.
+ * The 9×24 recovery maps nodal displacements to internal amplitudes. At each
+ * Gauss point the total strain is Bu u + Ba recovery u, in elasticity3D order.
+ */
+export function h8Qm6Template(E: number, nu: number, hx: number, hy: number, hz: number) {
   const g = 1 / Math.sqrt(3)
-  const detJacobian = hx * hy * hz / 8
+  const gaussPoints = []
   for (const xi of [-g, g]) for (const eta of [-g, g]) for (const zeta of [-g, g]) {
-    const B = strainDisplacementH8(hx, hy, hz, xi, eta, zeta)
-    const DB = new Float64Array(B.length)
-    for (let r = 0; r < 6; r++) for (let c = 0; c < 24; c++) {
-      for (let j = 0; j < 6; j++) DB[r * 24 + c] += D[r * 6 + j] * B[j * 24 + c]
-    }
-    for (let r = 0; r < 24; r++) for (let c = r; c < 24; c++) {
-      let value = 0
-      for (let j = 0; j < 6; j++) value += B[j * 24 + r] * DB[j * 24 + c]
-      Ke[r * 24 + c] += value * detJacobian
-    }
+    gaussPoints.push({
+      point: [xi, eta, zeta] as const,
+      Bu: strainDisplacementH8(hx, hy, hz, xi, eta, zeta),
+      Ba: incompatibleStrainDisplacementH8(hx, hy, hz, xi, eta, zeta),
+    })
   }
-  for (let r = 0; r < 24; r++) for (let c = 0; c < r; c++) Ke[r * 24 + c] = Ke[c * 24 + r]
-  return Ke
+  const { Ke, recovery } = condenseQuadraticModes(gaussPoints, elasticity3D(1, nu), 6, 24, 9, hx * hy * hz / 8, E)
+  return { Ke, recovery, gaussPoints }
+}
+
+/** Condensed 24×24 H8-QM6 stiffness via exact 2×2×2 Gauss integration. */
+export function h8Stiffness(E: number, nu: number, hx: number, hy: number, hz: number) {
+  return h8Qm6Template(E, nu, hx, hy, hz).Ke
 }
 
 export function vonMises3D(xx: number, yy: number, zz: number, xy: number, yz: number, zx: number) {

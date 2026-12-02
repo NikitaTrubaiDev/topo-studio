@@ -54,10 +54,12 @@ describe('Jacobi PCG', () => {
     const fixed = Uint8Array.of(1, 1, 0, 0, 0, 0, 1, 1)
     const result = pcg(multiply, diagonal, loads, fixed)
     expect(result.converged).toBe(true)
-    expect(result.u[2]).toBeCloseTo(-2 * force / E, 12)
-    expect(result.u[4]).toBeCloseTo(2 * force / E, 12)
-    expect(result.u[3]).toBeCloseTo(-4 * force / E, 12)
-    expect(result.u[5]).toBeCloseTo(-4 * force / E, 12)
+    // For right-edge displacements (-a, -b), (a, -b), the condensed quadratic
+    // energy is E/2 * (a²/3 + (a - b)²/2). Equilibrium gives a = 3F/E, b = 5F/E.
+    expect(result.u[2]).toBeCloseTo(-3 * force / E, 12)
+    expect(result.u[4]).toBeCloseTo(3 * force / E, 12)
+    expect(result.u[3]).toBeCloseTo(-5 * force / E, 12)
+    expect(result.u[5]).toBeCloseTo(-5 * force / E, 12)
     expect(pcg(multiply, diagonal, loads, fixed, { maxIterations: 0 }).converged).toBe(false)
   })
 })
