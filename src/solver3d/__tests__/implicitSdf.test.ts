@@ -380,7 +380,7 @@ it('includes every Phase 9 control, status and engineering tooltip in EN, DE and
     'implicitComposition3d', 'gradedLattice3d', 'hybridCore3d', 'implicitDriver3d', 'implicitDensity3d', 'implicitStress3d', 'uniform3d',
     'implicitCell3d', 'implicitMinWall3d', 'implicitMaxWall3d', 'implicitShell3d', 'implicitBlend3d', 'implicitColor3d',
     'titanium3d', 'stressMap3d', 'implicitFill3d', 'exportSource3d', 'implicitExport3d', 'implicitExportResolution3d',
-    'computingImplicitPreview3d', 'computingImplicitExport3d', 'implicitBudget3dError', 'implicitMeshError3d', 'implicitPreviewError3d',
+    'computingImplicitPreview3d', 'implicitBudget3dError', 'implicitMeshError3d', 'implicitPreviewError3d',
     'hint3dImplicitView', 'hint3dImplicitType', 'hint3dImplicitComposition', 'hint3dImplicitDriver', 'hint3dImplicitCell',
     'hint3dImplicitMinWall', 'hint3dImplicitMaxWall', 'hint3dImplicitShell', 'hint3dImplicitBlend', 'hint3dImplicitColor',
     'hint3dImplicitFill', 'hint3dImplicitThreshold', 'hint3dExportSource', 'hint3dImplicitResolution',

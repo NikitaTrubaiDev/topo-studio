@@ -17,7 +17,7 @@ import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
 import {
   cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
-  type SimpProblem3D, type Snapshot3D, type StressConstraintStatus3D,
+  type SimpParams3D, type SimpProblem3D, type Snapshot3D, type StressConstraintParams3D, type StressConstraintStatus3D,
 } from './types3d'
 
 /** Brick corner after the x <-> z diagonal swap: corner bits 0 (x) and 2 (z) trade places. */
@@ -1240,4 +1240,32 @@ export class Simp3D {
     return { ...snapshot, vonMises: vonMises.slice(), displacements: displacements.map(u => u.slice()),
       maxVonMises, p95VonMises, metrics: { ...snapshot.metrics, ...metrics } }
   }
+}
+
+/** In-place continuation of a SIMP run, for example with a new stress limit. */
+export type Continuation3D = {
+  /** Stress limit for the continued run. Omitted, the run continues as a compliance run. */
+  stressConstraint?: StressConstraintParams3D
+  /** At least this many further iterations: the budget grows to `iteration + extraIterations` when that exceeds `maxIter`. */
+  extraIterations?: number
+}
+
+/** Default further iterations of a continuation (the A3 L-bracket continuation used +80). */
+export const defaultContinuationIterations3D = 80
+
+/**
+ * A fresh `Simp3D` that continues `solver` from its current design, iteration, projection and
+ * penalty schedule with a new stress limit (or none). There is no warm-up: the design is already
+ * shaped, so the limit is in force from the current design on and a status frame published at
+ * the current iteration already reports `active`. The new solver takes over `backend`; the caller
+ * releases the previous one.
+ */
+export function continueSimp3D(solver: Simp3D, options: Continuation3D = {}, backend?: WasmBackend3D) {
+  const extra = options.extraIterations ?? defaultContinuationIterations3D
+  if (!Number.isSafeInteger(extra) || extra < 1) throw new ProblemError3D('settings3dError')
+  const state = solver.continuationState()
+  const { stressConstraint: _previous, ...base } = solver.problem.params
+  const params: SimpParams3D = { ...base, maxIter: Math.max(base.maxIter, state.iteration + extra),
+    ...(options.stressConstraint && { stressConstraint: { ...options.stressConstraint, warmupIterations: 0 } }) }
+  return new Simp3D({ ...solver.problem, params }, { ...state, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend)
 }

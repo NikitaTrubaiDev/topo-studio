@@ -367,3 +367,90 @@ it('keeps a finished run at maxIter after a no-op adaptive refinement', async ()
   expect(events.at(-1)).toEqual({ type: 'done' })
   expect(events.filter(event => event.type === 'frame')).toHaveLength(1)
 })
+
+it('continues a finished compliance run in place with a stress limit instead of restarting it', async () => {
+  vi.useFakeTimers()
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  const problem = makePreset3D('cantilever3d', presetGrid3D([8, 4, 4]), { ...defaultParams3D, maxIter: 12, changeTol: 0 })
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  const frames = () => events.flatMap(event => event.type === 'frame' ? [event.snapshot] : [])
+  // Nothing to continue before a run exists.
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 100 } })
+  expect(events.at(-1)).toEqual({ type: 'error', issue: 'settings3dError', recoverable: true })
+  send({ type: 'preview', problem, requestId: 1 })
+  send({ type: 'start' })
+  vi.runAllTimers()
+  const final = frames().at(-1)!
+  expect(final).toMatchObject({ iteration: 12, done: true })
+  expect(final.stressConstraint).toBeUndefined()
+
+  // A far-off limit measures the compliance design; a second continuation then enforces 80% of that peak.
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 1e6 }, extraIterations: 1 })
+  // Only the status frame answers, so a 'start' queued right behind it is not reported as paused.
+  expect(events.at(-1)).toMatchObject({ type: 'frame' })
+  const measured = frames().at(-1)!
+  expect(measured).toMatchObject({ iteration: 12, done: false, converged: false, stressConstraint: { active: true, satisfied: true } })
+  const peak = measured.stressConstraint!.peakMPa
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 0.8 * peak }, extraIterations: 20 })
+  const status = frames().at(-1)!
+  expect(status).toMatchObject({ iteration: 12, done: false, vonMises: expect.any(Float64Array),
+    stressConstraint: { active: true, satisfied: false, limitMPa: 0.8 * peak } })
+  send({ type: 'step' })
+  expect(frames().at(-1)).toMatchObject({ iteration: 13, stressConstraint: { active: true } })
+  send({ type: 'start' })
+  vi.runAllTimers()
+  const done = frames().at(-1)!
+  expect(done).toMatchObject({ iteration: 32, done: true, stressConstraint: { active: true, limitMPa: 0.8 * peak } })
+  expect(done.stressConstraint!.peakMPa).toBeLessThan(peak)
+  // Verification runs on the continued design.
+  send({ type: 'verify', requestId: 5, threshold: 0.5 })
+  expect(events.at(-1)).toMatchObject({ type: 'verified', requestId: 5 })
+  send({ type: 'reset' })
+}, 120_000)
+
+it('rejects a continuation on the coarse sequencing stage or while running and keeps the run', async () => {
+  vi.useFakeTimers()
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  const grid = { ...presetGrid3D([8, 4, 4]), widthMm: 40, heightMm: 20, depthMm: 20 }
+  const problem = makePreset3D('cantilever3d', grid, {
+    ...defaultParams3D, sequencing: { coarseGrid: [4, 2, 2], iterations: 3 }, maxIter: 6, changeTol: 0,
+  })
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', problem, requestId: 2 })
+  send({ type: 'step' })
+  expect(events.at(-2)).toMatchObject({ type: 'frame', snapshot: { iteration: 1, stage: 'coarse' } })
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 50 } })
+  expect(events.at(-1)).toEqual({ type: 'error', issue: 'settings3dError', recoverable: true })
+  send({ type: 'start' })
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 50 } })
+  expect(events.at(-1)).toEqual({ type: 'error', issue: 'settings3dError', recoverable: true })
+  vi.runAllTimers()
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 6, stage: 'fine', done: true } })
+  // On the fine stage of a finished run it continues; a failed continuation of a finished run re-reports done.
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 50 }, extraIterations: 0 })
+  expect(events.slice(-2)).toEqual([{ type: 'error', issue: 'settings3dError', recoverable: true }, { type: 'done' }])
+  const continued = events.length
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 50 }, extraIterations: 2 })
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 6, stage: 'fine', done: false,
+    stressConstraint: { active: true, limitMPa: 50 } } })
+  send({ type: 'start' })
+  vi.runAllTimers()
+  expect(events.slice(continued).some(event => event.type === 'paused')).toBe(false)
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 8, stage: 'fine', done: true } })
+})

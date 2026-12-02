@@ -8,7 +8,7 @@ import { isSolidImplicit, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
 import Workbench3D, { BoneBranching3D, implicitFinishes3D, implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
   renderQualities3D, StressLimit3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
-import { PeakBoundaryBadge, safetyClass } from './Engineering'
+import { PeakBoundaryBadge, safetyClass, StressConstraintStatus } from './Engineering'
 import { Tooltip } from './Tooltip'
 
 const styles = [
@@ -184,6 +184,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
             <dd>{significant(metrics?.p95SafetyFactor)}</dd></div>}
         </dl>
         {metrics?.peakNearBoundary && <PeakBoundaryBadge />}
+        <StressConstraintStatus status={frame?.stressConstraint} />
         {status}
     </section>
   </>

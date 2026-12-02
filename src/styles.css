@@ -483,3 +483,20 @@ output { color: var(--accent); font: 11px var(--mono); white-space: nowrap; }
 .stress-limit-value-3d small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; }
 .stress-limit-input-3d { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font: 11px var(--mono); }
 .stress-limit-input-3d input { width: 78px; min-width: 0; }
+
+/* Phase 17.5: live stress-limit status, budget-exhausted run status and in-place stress continuation */
+.status-budget i { background: #ffc478; }
+.stress-status-3d { display: grid; justify-items: start; gap: 3px; margin-top: 8px; }
+.stress-status-3d small { display: block; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.stress-status-3d b { font-weight: 600; color: #d5e0e6; }
+.stress-status-pill-3d { display: inline-block; padding: 1px 8px; border: 1px solid #3d4c55; border-radius: 99px;
+  background: rgba(213, 224, 230, 0.06); color: #c3d0d8; font-size: 11px; line-height: 1.4; }
+.stress-status-3d.satisfied .stress-status-pill-3d { border-color: #3f7a62; background: rgba(145, 236, 193, 0.1); color: #91ecc1; }
+.stress-status-3d.notMet .stress-status-pill-3d { border-color: #6e5a35; background: rgba(255, 196, 120, 0.08); color: #ffc478; }
+.stress-status-3d.unavailable .stress-status-pill-3d { color: var(--muted); }
+.stress-status-3d .stress-status-warning-3d { color: #ffc478; }
+.stress-heaviside-hint-3d { margin: 0; color: #ffc478; font-size: 11px; }
+.stress-continue-3d { display: grid; gap: 6px; }
+.stress-continue-3d p { margin: 0; font-size: 11px; }
+.continue-stress-3d { justify-self: start; border-color: #4a857e; color: var(--accent); background: #1c3439; }
+.continue-stress-3d:disabled { opacity: 0.5; }

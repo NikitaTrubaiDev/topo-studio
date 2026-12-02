@@ -2,7 +2,7 @@
 
 import { generateAdaptiveMesh3D, transferAdaptiveDensity3D } from '../solver3d/adaptiveMesh3d'
 import { preflightAdaptiveSolver3D } from '../solver3d/unstructuredTet4'
-import { Simp3D, validateProblem3D } from '../solver3d/simp3d'
+import { continueSimp3D, Simp3D, validateProblem3D } from '../solver3d/simp3d'
 import { SequencedSimp3D } from '../solver3d/sequencing3d'
 import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
 import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
@@ -171,6 +171,35 @@ function refine(threshold?: number) {
   send({ type: 'refined', mesh, snapshot }, snapshotBuffers(snapshot))
 }
 
+/** Continue the current SIMP run in place (stress continuation). The previous run stays intact on failure. */
+function continueRun(command: Extract<WorkerCommand3D, { type: 'continue' }>) {
+  if (running || !solver || solver instanceof LevelSet3D) throw new ProblemError3D('settings3dError')
+  const options = { stressConstraint: command.stressConstraint, extraIterations: command.extraIterations }
+  const start = performance.now()
+  let next: Simp3D | SequencedSimp3D, snapshot
+  if (solver instanceof SequencedSimp3D) {
+    snapshot = solver.continueWith(options)
+    if (!snapshot) throw new ProblemError3D('settings3dError')
+    next = solver
+  } else {
+    const fresh = continueSimp3D(solver, options, backend)
+    try {
+      snapshot = fresh.step(false, true)
+    } catch (error) {
+      fresh.setBackend()
+      throw error
+    }
+    solver.setBackend()
+    next = solver = fresh
+  }
+  problem = next.problem
+  finished = false
+  latest = undefined
+  reportEngineFallback(next)
+  // The status frame alone answers: a 'paused' event would race a 'start' the UI sends right behind 'continue'.
+  publishFrame({ ...snapshot, done: false, iterMs: performance.now() - start })
+}
+
 function publishFrame(snapshot: TimedSnapshot3D) {
   verificationDensity = snapshot.density.slice()
   if (solver?.problem.mesh && snapshot.vonMises.length) {
@@ -255,12 +284,16 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         send({ type: 'verified', requestId: data.requestId, result }, [result.density.buffer, result.vonMises.buffer])
         break
       }
+      case 'continue':
+        continueRun(data)
+        break
       case 'reset':
         reset()
         break
     }
   } catch (error) {
-    report(error, data.type === 'refine' || data.type === 'verify', data.type === 'verify' ? data.requestId : undefined)
-    if (data.type === 'refine' && finished) send({ type: 'done' })
+    report(error, data.type === 'refine' || data.type === 'verify' || data.type === 'continue',
+      data.type === 'verify' ? data.requestId : undefined)
+    if ((data.type === 'refine' || data.type === 'continue') && finished) send({ type: 'done' })
   }
 }

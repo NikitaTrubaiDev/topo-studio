@@ -1,6 +1,6 @@
 import { brickMasks3D, remapBoundary3D } from './design3d'
 import { tetVolumeFraction } from './elementT4'
-import { Simp3D, validateProblem3D } from './simp3d'
+import { continueSimp3D, Simp3D, validateProblem3D, type Continuation3D } from './simp3d'
 import { elementCount, elementIndex, ProblemError3D, type Grid3D, type SimpProblem3D } from './types3d'
 import type { WasmBackend3D } from './wasmBackend'
 
@@ -61,8 +61,11 @@ export class SequencedSimp3D {
   private backend?: WasmBackend3D
   private stage: 'coarse' | 'fine' = 'coarse'
   private coarseIterations = 0
+  /** Fine problem; a continuation replaces its parameters. */
+  problem: SimpProblem3D
 
-  constructor(readonly problem: SimpProblem3D, backend?: WasmBackend3D) {
+  constructor(problem: SimpProblem3D, backend?: WasmBackend3D) {
+    this.problem = problem
     const coarse = coarseProblem3D(problem)
     validateProblem3D(problem)
     this.backend = backend
@@ -70,6 +73,7 @@ export class SequencedSimp3D {
   }
 
   get engine() { return this.solver.engine }
+  get currentStage() { return this.stage }
   get activeProblem() { return this.solver.problem }
 
   setBackend(backend?: WasmBackend3D) {
@@ -106,5 +110,31 @@ export class SequencedSimp3D {
   displayFrame() {
     const snapshot = this.solver.displayFrame()
     return snapshot && { ...snapshot, stage: this.stage, grid: this.solver.problem.grid, done: this.stage === 'fine' && snapshot.done }
+  }
+
+  /** Continuation state of the fine stage. A coarse-stage run has none: restart it instead. */
+  continuationState() {
+    return this.stage === 'fine' ? this.solver.continuationState() : undefined
+  }
+
+  /**
+   * Continue the fine stage in place with a new stress limit (see `continueSimp3D`) and return a
+   * status frame of the current design under the new settings. Returns undefined on the coarse
+   * stage, where the caller falls back to a restart. On failure the current run is unchanged.
+   */
+  continueWith(options: Continuation3D) {
+    if (this.stage !== 'fine') return undefined
+    const next = continueSimp3D(this.solver, options, this.backend)
+    let snapshot
+    try {
+      snapshot = next.step(false, true)
+    } catch (error) {
+      next.setBackend()
+      throw error
+    }
+    this.solver.setBackend()
+    this.solver = next
+    this.problem = next.problem
+    return { ...snapshot, stage: this.stage, grid: next.problem.grid, done: false }
   }
 }

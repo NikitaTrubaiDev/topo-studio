@@ -31,7 +31,7 @@ import type { Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, Timed
 import { estimateStructuredBytes, type SolverEngine3D } from '../solver3d/wasmBackend'
 import { prolongDesign3D } from '../solver3d/sequencing3d'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
-import { InteriorStress, safetyClass, VerificationCard3D, type Verification3D } from './Engineering'
+import { InteriorStress, safetyClass, StressConstraintStatus, VerificationCard3D, type Verification3D } from './Engineering'
 import { LengthInput } from './LengthInput'
 import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
   type BoundaryDraft3D, type BoundaryEntry3D } from './LoadsConstraints3D'
@@ -149,6 +149,8 @@ export function defaultStressLimit3D(yieldMPa: number) {
   return Math.max(1, Math.round(yieldMPa / 1.5))
 }
 export const maxStressLimit3D = 10_000
+/** Further iterations granted to an in-place stress continuation (the worker's default as well). */
+export const continueStressIterations3D = 80
 
 export type StressLimitControlProps = {
   enabled: boolean
@@ -157,10 +159,14 @@ export type StressLimitControlProps = {
   yieldMPa: number
   /** Toggle the limit or commit a new allowable stress. */
   change: (enabled: boolean, valueMPa?: number) => void
+  /** FEM run without Heaviside projection: the relaxed peak of grey designs rarely meets the limit. */
+  heavisideHint?: boolean
+  /** The limit differs from the paused or finished run: offer to continue that design in place instead of restarting. */
+  continuation?: { label: 'continueStress3d' | 'continueNoStress3d'; disabled: boolean; run: () => void }
 }
 
 /** Opt-in stress constraint (Le et al. 2010, p-norm + MMA): switch plus the allowable stress in MPa. */
-export function StressLimit3D({ id, enabled, valueMPa, yieldMPa, change }: StressLimitControlProps & { id: string }) {
+export function StressLimit3D({ id, enabled, valueMPa, yieldMPa, change, heavisideHint, continuation }: StressLimitControlProps & { id: string }) {
   const { t, fixed } = useTranslation()
   return <div className="stress-limit-3d">
     <Tooltip message="hint3dStressLimit" info={t('stressLimit3d')}>
@@ -187,6 +193,14 @@ export function StressLimit3D({ id, enabled, valueMPa, yieldMPa, change }: Stres
         <span>{t('MPa')}</span>
       </span>
       <small id={`${id}-ratio`}>{t('stressLimitRatio3d').replace('{ratio}', fixed(yieldMPa / valueMPa, 2))}</small>
+    </div>}
+    {enabled && heavisideHint && <p className="hint stress-heaviside-hint-3d" role="note">{t('stressHeavisideHint3d')}</p>}
+    {continuation && <div className="stress-continue-3d">
+      <p className="hint">{t('stressPending3d')}</p>
+      <Tooltip message="hint3dContinueStress" info={t(continuation.label)}>
+        <button id={`${id}-continue`} type="button" className="tool-button continue-stress-3d" disabled={continuation.disabled}
+          onClick={continuation.run}>{t(continuation.label)}</button>
+      </Tooltip>
     </div>}
   </div>
 }
@@ -440,6 +454,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [stressLimitOn, setStressLimitOn] = useState(false)
   // Until edited, the allowable stress follows the material (yield / 1.5).
   const [stressLimitManual, setStressLimitManual] = useState<number>()
+  // In-place stress continuation: while the selected limit differs from a paused or finished run, the problem keeps
+  // the run's limit (`heldStress`) so the worker and its design survive; `continuedStress` is what a continuation applied.
+  const [heldStress, setHeldStress] = useState<{ maxStressMPa?: number }>()
+  const [continuedStress, setContinuedStress] = useState<{ maxStressMPa?: number; maxIter: number }>()
   const [verification, setVerification] = useState<Verification3D>()
   const verifyRequest = useRef(0)
   // Until the user drags the slider, the skeletal filter follows the tier (mm floor included).
@@ -487,6 +505,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const yieldMPa = materials[material].yieldMPa
   const stressLimitMPa = stressLimitManual ?? defaultStressLimit3D(yieldMPa)
   const stressLimitActive = stressLimitOn && stressLimitAllowed
+  const selectedStressMPa = stressLimitActive ? stressLimitMPa : undefined
+  const problemStressMPa = heldStress ? heldStress.maxStressMPa : selectedStressMPa
   const solverParams = useMemo<SimpParams3D>(() => {
     let next = params
     if (skeletal && !rminManual) next = { ...next, rmin: skeletalFilterRadius3D(grid) }
@@ -497,10 +517,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (branchingOn && branchingAllowed) {
       next = { ...next, branching: { radiusMm: 3 * next.rmin * Math.min(...cellSize(grid)), alphaMax: branchingAlphaMax3D(branchingStrength) } }
     }
-    if (stressLimitActive) next = { ...next, stressConstraint: { maxStressMPa: stressLimitMPa } }
+    if (problemStressMPa !== undefined) next = { ...next, stressConstraint: { maxStressMPa: problemStressMPa } }
     return next
   }, [params, skeletal, rminManual, grid, imported, isAdaptive, preset, branchingOn, branchingAllowed, branchingStrength,
-    stressLimitActive, stressLimitMPa])
+    problemStressMPa])
+  // The limit the solver actually runs with, after any in-place continuation.
+  const runStressMPa = continuedStress ? continuedStress.maxStressMPa : problemStressMPa
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
     grid, elementType, material: materials[material], params: { ...solverParams, volFrac: solverParams.volFrac * domainFraction, symmetry: 'none' },
     supports: [], loadCases: [{ id: 'case-1', forces: [] }], passive: { void: imported.passiveVoid },
@@ -707,6 +729,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function clearRun() {
     clearVerification()
+    setHeldStress(undefined)
+    setContinuedStress(undefined)
     setFrame(undefined)
     setStressFrame(undefined)
     setPerf(undefined)
@@ -734,7 +758,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }
 
   function changeStressLimit(enabled: boolean, valueMPa?: number) {
-    clearRun()
+    // A paused or finished fine-grid SIMP design is kept: the change is offered as an in-place continuation.
+    // Anything else (no run yet, running, coarse sequencing stage, an error) restarts with the built-in warm-up.
+    if (canContinueStress) setHeldStress(prior => prior ?? { maxStressMPa: problemStressMPa })
+    else clearRun()
     setStressLimitOn(enabled)
     if (valueMPa !== undefined) setStressLimitManual(valueMPa)
   }
@@ -1004,6 +1031,14 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (error?.recoverable) setError(undefined)
     try {
       if (type === 'start' || type === 'step') chooseTool('orbit')
+      if ((type === 'start' || type === 'step') && stressPending && frame) {
+        // Continue the current design in place under the selected limit, then run or step it.
+        worker.current.postMessage({ type: 'continue', extraIterations: continueStressIterations3D,
+          ...(selectedStressMPa !== undefined && { stressConstraint: { maxStressMPa: selectedStressMPa } }) } satisfies WorkerCommand3D)
+        clearVerification()
+        setContinuedStress({ maxStressMPa: selectedStressMPa,
+          maxIter: Math.max(continuedStress?.maxIter ?? solverParams.maxIter, frame.iteration + continueStressIterations3D) })
+      }
       setState(type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping')
       // Pause and manual steps always publish a full frame; only the running cadence needs the flag.
       const display = type === 'start' && (wantsDisplay || displaySent.current) ? { display: wantsDisplay } : undefined
@@ -1039,6 +1074,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }
 
   const issue = !stable ? 'support3dError' : preview?.issue ?? (error?.recoverable ? undefined : error?.issue) ?? (currentPreview?.failed ? 'workerError' : undefined)
+  const canContinueStress = !!frame && (state === 'paused' || state === 'complete') && frame.stage !== 'coarse' && stressLimitAllowed
+    && !verifying && !solverBlocked && !issue && !!worker.current
+  const stressPending = !!heldStress && runStressMPa !== selectedStressMPa
   const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && !verifying
     && (state === 'ready' || state === 'paused')
   const forceMagnitudeError = t('forceMagnitude3dError')
@@ -1064,13 +1102,17 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const branchingControl: BranchingControlProps = { enabled: branchingOn, strength: branchingStrength,
     change: changeBranching, unavailable: !branchingAllowed && !ImplicitSetup }
   const stressLimitControl: StressLimitControlProps = { enabled: stressLimitActive, valueMPa: stressLimitMPa, yieldMPa,
-    change: changeStressLimit }
+    change: changeStressLimit, heavisideHint: !ImplicitSetup && !params.heaviside,
+    ...(stressPending && { continuation: { label: selectedStressMPa === undefined ? 'continueNoStress3d' : 'continueStress3d',
+      disabled: !canContinueStress, run: () => send('start') } }) }
   // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.
   const metricFrame = useMemo(() => frame && stressFrame && !frame.vonMises.length ? { ...frame,
     maxVonMises: stressFrame.maxVonMises, p95VonMises: stressFrame.p95VonMises,
     metrics: { ...frame.metrics, safetyFactor: stressFrame.metrics.safetyFactor, p95SafetyFactor: stressFrame.metrics.p95SafetyFactor,
       interiorMaxVonMises: stressFrame.metrics.interiorMaxVonMises, interiorSafetyFactor: stressFrame.metrics.interiorSafetyFactor,
       peakNearBoundary: stressFrame.metrics.peakNearBoundary },
+    // Lite frames defer the stress-limit measurement as well.
+    stressConstraint: frame.stressConstraint ?? stressFrame.stressConstraint,
   } : frame, [frame, stressFrame])
   // Perf HUD: the stage grid (coarse frames carry their own), a kernel-memory estimate and an ETA upper bound.
   const stageGrid = frame?.grid ?? grid
@@ -1079,7 +1121,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     try { return estimateStructuredBytes(stageGrid, elementType) / MiB } catch { return undefined }
   }, [stageGrid, elementType])
   const etaMs = frame && state === 'running' ? estimateEtaMs({
-    iteration: frame.iteration, maxIter: solverParams.maxIter, iterMs: perf?.ema, stage: frame.stage,
+    iteration: frame.iteration, maxIter: continuedStress?.maxIter ?? solverParams.maxIter, iterMs: perf?.ema, stage: frame.stage,
     sequencing: solverParams.sequencing, fineRatio: elementCount(grid) / Math.max(1, elementCount(stageGrid)),
   }) : undefined
   const metrics = [
@@ -1148,8 +1190,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     </>}
     {importStatus && <p className={importing ? 'hint' : 'error'} role={importing ? 'status' : 'alert'}>{t(importStatus)}</p>}
   </>
-  const status = <span className={`status status-${state}`} role="status"><i />
-    {pendingPreview ? t('computingPreview3d') : waitingForEngine ? t('loadingEngine3d') : t(state)}
+  // A finished run either converged or ran out of iterations (possibly with an unmet stress limit): never claim convergence then.
+  const budgetReached = state === 'complete' && !!frame?.done && frame.converged === false
+  const runLabel = budgetReached ? 'budgetReached3d' : state === 'complete' && frame?.converged ? 'converged3d' : state
+  const status = <span className={`status status-${state}${budgetReached ? ' status-budget' : ''}`} role="status"><i />
+    {pendingPreview ? t('computingPreview3d') : waitingForEngine ? t('loadingEngine3d') : t(runLabel)}
     {ImplicitSetup && frame && <> · {t('iteration')} {number(frame.iteration)}</>}</span>
 
   return <div className="antialiased">
@@ -1356,13 +1401,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             <div><dt><Tooltip message="hint3dSafety" info={t('safety')}>{t('safety')}</Tooltip></dt>
               <dd className={safetyClass(safety)}>{significant(safety)}</dd>
               <small><Tooltip message="hint3dP95Safety" info={t('p95Safety')}>{t('p95Safety')} · {significant(kpi?.p95SafetyFactor)}</Tooltip></small>
-              <InteriorStress metrics={kpi} limitMPa={solverParams.stressConstraint?.maxStressMPa} />
+              <InteriorStress metrics={kpi} limitMPa={runStressMPa} />
               <small>{t('simpSafetyEstimate3d')}</small></div>
           </dl>
+          <StressConstraintStatus status={metricFrame?.stressConstraint} />
         </section>
         </>}
         {frame && <VerificationCard3D verification={verification} canVerify={canVerify} verify={verify} threshold={verifyThreshold}
-          designFraction={frame.volFrac} domainFraction={domainFraction} limitMPa={solverParams.stressConstraint?.maxStressMPa} />}
+          designFraction={frame.volFrac} domainFraction={domainFraction} limitMPa={runStressMPa}
+          thresholdLabel={skeletal ? 'sdfIsoLevel3d' : 'threshold'} />}
         <ConvergenceChart samples={samples} target={params.volFrac} />
       </div>
     </main>

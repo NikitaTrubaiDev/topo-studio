@@ -3,7 +3,7 @@ import { useTranslation } from '../i18n'
 import { Tooltip, type TooltipMessage } from './Tooltip'
 import { engineeringMetrics } from '../solver/engineering'
 import type { IterationSnapshot, PassiveMasks, SimpProblem } from '../solver/types'
-import type { ProblemIssue3D } from '../solver3d/types3d'
+import type { ProblemIssue3D, StressConstraintStatus3D } from '../solver3d/types3d'
 import type { VerificationResult3D } from '../solver3d/verify3d'
 
 /** Peak below 1 fails, below 1.5 needs caution. */
@@ -37,6 +37,31 @@ export function InteriorStress({ metrics, limitMPa }: { metrics?: InteriorStress
   </>
 }
 
+/** Phase of a stress-constrained run, from the solver's live `frame.stressConstraint` telemetry. */
+export function stressStatusKind3D(status: StressConstraintStatus3D) {
+  return status.coverage === 0 ? 'unavailable' : !status.active ? 'warmup' : status.satisfied ? 'satisfied' : 'notMet'
+}
+
+const stressStatusLabels = { unavailable: 'stressUnavailable3d', warmup: 'stressWarmup3d', satisfied: 'stressSatisfied3d',
+  notMet: 'stressNotMet3d' } as const
+
+/** Live stress-limit pill: warm-up, satisfied, not yet met or unavailable, with the measured interior relaxed peak vs σ_allow. */
+export function StressConstraintStatus({ status }: { status?: StressConstraintStatus3D }) {
+  const { t, significant } = useTranslation()
+  if (!status) return null
+  const kind = stressStatusKind3D(status)
+  return <div className={`stress-status-3d ${kind}`} data-stress-status={kind}>
+    <Tooltip message="hint3dStressStatus" info={t(stressStatusLabels[kind])}>
+      <span className="stress-status-pill-3d" role="note" tabIndex={0}>{t(stressStatusLabels[kind])}</span>
+    </Tooltip>
+    {kind !== 'unavailable' && <small className="stress-status-peak-3d">
+      {t('stressRelaxedPeak3d')} · <b>{significant(status.peakMPa)}</b> / σ<sub>allow</sub> {significant(status.limitMPa)} {t('MPa')}
+    </small>}
+    {kind === 'notMet' && status.subproblemConverged === false &&
+      <small className="stress-status-warning-3d">{t('stressDualWarning3d')}</small>}
+  </div>
+}
+
 export function Engineering({ problem, density, frame, effectivePassive }: {
   problem: SimpProblem; density: Float32Array; frame?: IterationSnapshot; effectivePassive?: PassiveMasks
 }) {
@@ -66,7 +91,8 @@ export type Verification3D = { requestId: number; threshold: number } & (
 )
 
 /** Post-optimization binary re-FEA: threshold, prune floating fragments and re-solve at full stiffness. */
-export function VerificationCard3D({ verification, canVerify, verify, threshold, designFraction, domainFraction = 1, limitMPa }: {
+export function VerificationCard3D({ verification, canVerify, verify, threshold, designFraction, domainFraction = 1, limitMPa,
+  thresholdLabel = 'threshold' }: {
   verification?: Verification3D
   canVerify: boolean
   verify: () => void
@@ -77,6 +103,8 @@ export function VerificationCard3D({ verification, canVerify, verify, threshold,
   /** Share of the box that belongs to the design domain (imported CAD); fractions are shown relative to it. */
   domainFraction?: number
   limitMPa?: number
+  /** Name of the verified level: the density threshold (FEM, TPMS, liquid) or the skeletal SDF iso-level. */
+  thresholdLabel?: 'threshold' | 'sdfIsoLevel3d'
 }) {
   const { t, fixed, significant, length, lengthLabel, number } = useTranslation()
   const pending = verification?.status === 'pending'
@@ -95,7 +123,7 @@ export function VerificationCard3D({ verification, canVerify, verify, threshold,
       </Tooltip>
     </div>
     {!verification && <p className="hint">{t('verifyIdle3d').replace('{threshold}', fixed(threshold, 2))}</p>}
-    {pending && <p className="hint" role="status">{t('verifying3d')} {t('threshold')} {fixed(verification.threshold, 2)}</p>}
+    {pending && <p className="hint" role="status">{t('verifying3d')} {t(thresholdLabel)} {fixed(verification.threshold, 2)}</p>}
     {verification?.status === 'error' && <p className="error verify-error-3d" role="alert">
       {t('verifyFailed3d')} {t(verification.issue)}
       {verification.relativeResidual !== undefined && ` ${t('solveResidual3d').replace('{residual}', significant(verification.relativeResidual))}`}
@@ -110,7 +138,7 @@ export function VerificationCard3D({ verification, canVerify, verify, threshold,
       </>)}
       {row(t('deflection'), 'hint3dDeflection', <>{length(result.maxDeflection)} {lengthLabel}</>)}
       {row(t('solidFraction3d'), 'hint3dSolidFraction', <>{percent(result.solidFraction)}%</>,
-        designFraction !== undefined && <small>{t('verifyDesign3d')} · {percent(designFraction)}% · {t('threshold')} {fixed(verification!.threshold, 2)}</small>)}
+        designFraction !== undefined && <small>{t('verifyDesign3d')} · {percent(designFraction)}% · {t(thresholdLabel)} {fixed(verification!.threshold, 2)}</small>)}
       {row(t('currentMass3d'), 'hint3dVerifiedMass', <>{significant(result.mass)} {t('g')}</>)}
       {row(t('verifyResidual3d'), 'hint3dVerifyResidual', significant(result.relativeResidual, 3),
         <small>{number(result.iterations)} {t('verifyIterations3d')} · {t(result.engine === 'wasm' ? 'wasmEngine3d' : 'jsEngine3d')}</small>)}

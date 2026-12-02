@@ -3,7 +3,7 @@ import type { PassiveMasks } from '../solver/types'
 import type { elementSurface3D } from '../solver3d/mesh3d'
 import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
 import type { SurfaceValidity3D } from '../solver3d/surfaceValidation3d'
-import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D } from '../solver3d/types3d'
+import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D, StressConstraintParams3D } from '../solver3d/types3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import type { VerificationResult3D } from '../solver3d/verify3d'
 import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from '../solver3d/implicitSdf'
@@ -23,6 +23,11 @@ export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?:
   | { type: 'pause' | 'reset' }
   | { type: 'refine'; threshold?: number }
   | { type: 'verify'; requestId: number; threshold: number }
+  /** Continue a paused or finished SIMP run in place from its current design with a new stress limit
+   * (none: compliance only) and at least `extraIterations` (default 80) further iterations. Replies with a
+   * status frame of the current design (`done: false`) and stays idle until 'start' or 'step'; a coarse sequencing stage, a level-set run or a running solve is rejected
+   * as a recoverable `settings3dError`, so the UI restarts instead. */
+  | { type: 'continue'; stressConstraint?: StressConstraintParams3D; extraIterations?: number }
 export type WorkerEvent3D = { type: 'frame'; snapshot: TimedSnapshot3D }
   | Preview3D
   | { type: 'engine'; engine: SolverEngine3D }
