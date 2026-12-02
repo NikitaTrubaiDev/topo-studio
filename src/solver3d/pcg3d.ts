@@ -73,8 +73,10 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
     const { fixed, rhs, residual, direction, product, trial, preconditioned } = this
     const { inverseDiagonal } = this.stiffness
     let multigrid = this.multigrid
+    let adaptive = 'precondition' in this.stiffness ? this.stiffness as UnstructuredStiffness3D : undefined
     const precondition = () => {
       if (multigrid) multigrid.apply(residual, preconditioned)
+      else if (adaptive) adaptive.precondition(residual, preconditioned)
       else for (let j = 0; j < u.length; j++) preconditioned[j] = inverseDiagonal[j] * residual[j]
       projectDirections3D(preconditioned, this.constrained)
       return dot(residual, preconditioned)
@@ -157,6 +159,7 @@ export class Pcg3D<S extends Stiffness3D | UnstructuredStiffness3D = Stiffness3D
       if (breakdown || errorSquared <= target || (stalled && restarts < maxRestarts)) {
         if (restarts >= maxRestarts || iterations >= maxIterations) break
         if (breakdown || stalled) multigrid = undefined
+        if (breakdown) adaptive = undefined
         bestError = errorSquared = restart()
         lastProgress = iterations
         restarts++

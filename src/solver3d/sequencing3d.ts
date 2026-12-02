@@ -67,6 +67,7 @@ export class SequencedSimp3D {
   }
 
   get engine() { return this.solver.engine }
+  get activeProblem() { return this.solver.problem }
 
   setBackend(backend?: WasmBackend3D) {
     this.backend = backend

@@ -5,6 +5,7 @@ import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
 import type { SurfaceValidity3D } from '../solver3d/surfaceValidation3d'
 import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D } from '../solver3d/types3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
+import type { VerificationResult3D } from '../solver3d/verify3d'
 import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from '../solver3d/implicitSdf'
 import type { ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
 import type { LevelSetSettings3D, LevelSetSnapshot3D } from '../solver3d/levelSet3d'
@@ -21,12 +22,14 @@ export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?:
   | { type: 'start' | 'step'; display?: boolean }
   | { type: 'pause' | 'reset' }
   | { type: 'refine'; threshold?: number }
+  | { type: 'verify'; requestId: number; threshold: number }
 export type WorkerEvent3D = { type: 'frame'; snapshot: TimedSnapshot3D }
   | Preview3D
   | { type: 'engine'; engine: SolverEngine3D }
   | { type: 'refined'; mesh: AdaptiveMesh3D; snapshot: TimedSnapshot3D }
+  | { type: 'verified'; requestId: number; result: VerificationResult3D }
   | { type: 'paused' } | { type: 'done' }
-  | { type: 'error'; issue: WorkerIssue3D; relativeResidual?: number; recoverable?: boolean }
+  | { type: 'error'; issue: WorkerIssue3D; relativeResidual?: number; recoverable?: boolean; requestId?: number }
 
 type WorkerIssue3D = ProblemIssue3D | 'workerError'
 

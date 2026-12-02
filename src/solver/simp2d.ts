@@ -3,7 +3,8 @@ import { attachmentError, isValidForce, MAX_NODAL_FORCE, supportError } from './
 import { densitySum, ManufacturingDensity } from './manufacturing'
 import { Multigrid2D } from './multigrid'
 import { elementDofs, Stiffness2D } from './stiffness'
-import { elementStiffness, planeStressD, strainDisplacement } from './elementQ4'
+import { incompatibleStrainDisplacementQ4, planeStressD, q4Qm6Template, strainDisplacement } from './elementQ4'
+import { stressDisplacement } from './qm6'
 import { pcg, PcgWorkspace } from './pcg'
 import type { IterationSnapshot, SimpProblem } from './types'
 
@@ -31,8 +32,8 @@ export class Simp2D {
   private readonly volumeGradient: Float64Array
   private readonly fixedVolume: number
   private readonly ke: Float64Array
-  private readonly stressD: Float64Array
-  private readonly centerB: Float64Array
+  private readonly cornerStress: Float64Array[]
+  private readonly nearBoundary: Uint8Array
   private readonly design: Float64Array
   private readonly density: Float64Array
   private readonly modulus: Float64Array
@@ -77,9 +78,14 @@ export class Simp2D {
     const nodes = (nelx + 1) * (nely + 1)
     const thickness = grid.thicknessMm ?? 1
     if (!Number.isFinite(thickness) || thickness <= 0) throw new DiagnosticError({ code: 'partThickness' })
-    this.ke = elementStiffness(thickness, material.nu, 1, cellHeight / cellSize)
-    this.centerB = strainDisplacement(0, 0, 1, cellHeight / cellSize)
-    this.stressD = planeStressD(1 / cellSize, material.nu)
+    const { Ke, recovery } = q4Qm6Template(thickness, material.nu, 1, cellHeight / cellSize)
+    this.ke = Ke
+    const D = planeStressD(1, material.nu)
+    this.cornerStress = []
+    for (const xi of [-1, 1]) for (const eta of [-1, 1]) {
+      this.cornerStress.push(stressDisplacement(D, strainDisplacement(xi, eta, cellSize, cellHeight),
+        incompatibleStrainDisplacementQ4(xi, eta, cellSize, cellHeight), recovery))
+    }
     this.dofs = elementDofs(grid)
     this.fixed = new Uint8Array(nodes * 2)
     const issue = supportError(grid, supports)
@@ -108,6 +114,11 @@ export class Simp2D {
       }
       return vector
     })
+    const boundaryDofs = this.fixed.map((fixed, d) => Number(fixed || this.forces.some(force => force[d] !== 0)))
+    this.nearBoundary = new Uint8Array(elements)
+    for (let i = 0; i < this.dofs.length; i++) {
+      if (boundaryDofs[this.dofs[i]]) this.nearBoundary[Math.floor(i / 8)] = 1
+    }
 
     this.manufacturing = new ManufacturingDensity(problem)
     const detached = attachmentError(problem, this.manufacturing.passive?.void)
@@ -146,7 +157,7 @@ export class Simp2D {
   private analyze(density: Float64Array) {
     const { E0, Emin } = this.problem.material
     const { penal } = this.problem.params
-    const { dofs, ke, fixed, stressD, modulus, stiffness, physicalGradient, vonMises } = this
+    const { dofs, ke, fixed, modulus, stiffness, physicalGradient, vonMises } = this
     for (let e = 0; e < modulus.length; e++) modulus[e] = Emin + (E0 - Emin) * density[e] ** penal
     stiffness.assemble(modulus, ke)
     const precondition = this.multigrid?.prepare()
@@ -181,14 +192,14 @@ export class Simp2D {
           }
           physicalGradient[e] -= penal * (E0 - Emin) * density[e] ** (penal - 1) * Math.max(0, energy)
         }
-        const ex = dotElement(this.centerB, 0, u, dofs, start)
-        const ey = dotElement(this.centerB, 8, u, dofs, start)
-        const gamma = dotElement(this.centerB, 16, u, dofs, start)
-        const sx = modulus[e] * (stressD[0] * ex + stressD[1] * ey)
-        const sy = modulus[e] * (stressD[3] * ex + stressD[4] * ey)
-        const shear = modulus[e] * stressD[8] * gamma
-        // This form of von Mises avoids explicitly squaring tiny stress components.
-        const stress = Math.hypot((sx + sy) / 2, Math.sqrt(3) * (sx - sy) / 2, Math.sqrt(3) * shear)
+        let stress = 0
+        for (let c = 0; c < this.cornerStress.length; c++) {
+          const S = this.cornerStress[c]
+          const sx = modulus[e] * dotElement(S, 0, u, dofs, start)
+          const sy = modulus[e] * dotElement(S, 8, u, dofs, start)
+          const shear = modulus[e] * dotElement(S, 16, u, dofs, start)
+          stress = Math.max(stress, Math.hypot((sx + sy) / 2, Math.sqrt(3) * (sx - sy) / 2, Math.sqrt(3) * shear))
+        }
         const storedStress = Math.fround(stress)
         if (!Number.isFinite(storedStress)) {
           throw new DiagnosticError({ code: 'stressOverflow', params: { case: caseIndex + 1 } })
@@ -294,6 +305,14 @@ export class Simp2D {
     const stressSample = this.vonMises.filter((_, e) => physical[e] > 0.2)
     stressSample.sort()
     const p95VonMises = stressSample[Math.ceil(0.95 * stressSample.length) - 1]
+    let interiorMaxVonMises: number | undefined
+    let peakNearBoundary = false
+    for (let e = 0; e < this.vonMises.length; e++) {
+      if (this.mask[e] === -1) continue
+      const stress = this.vonMises[e]
+      if (!this.nearBoundary[e]) interiorMaxVonMises = Math.max(interiorMaxVonMises ?? 0, stress)
+      else if (stress > 0 && stress === analysis.maxVonMises) peakNearBoundary = true
+    }
     this.iteration++
     this.advanceBeta = !!params.heaviside && this.beta < 16
       && (this.iteration - this.betaSince >= 20 || (change <= params.changeTol && (!attempted || continued)))
@@ -309,6 +328,8 @@ export class Simp2D {
       volFrac: densitySum(physical) / physical.length,
       change,
       maxVonMises: analysis.maxVonMises,
+      metrics: { interiorMaxVonMises, peakNearBoundary,
+        interiorSafetyFactor: interiorMaxVonMises ? this.problem.material.yieldMPa / interiorMaxVonMises : undefined },
       done: this.done,
       beta: params.heaviside ? this.beta : undefined,
     }

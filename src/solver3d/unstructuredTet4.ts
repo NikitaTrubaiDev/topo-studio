@@ -5,6 +5,7 @@ import { elasticity3D } from './elementH8'
 import { tet4Stiffness } from './elementT4'
 import { cellSize, foldsXZDiagonal3D, ProblemError3D, type SimpProblem3D } from './types3d'
 import { WasmFilter3D, type WasmBackend3D } from './wasmBackend'
+import { AdaptiveCoarse3D, adaptiveTransfer3D } from './adaptiveCoarse3d'
 
 export function unstructuredTet4Element(positions: Float64Array, ids: ArrayLike<number>, E: number, nu: number) {
   const { rows, det } = tetCoordinates3D(positions, ids)
@@ -51,6 +52,9 @@ export class UnstructuredStiffness3D {
   private readonly values: Float64Array
   private readonly slots: Int32Array
   private readonly diagonal: Int32Array
+  private readonly lower: Float64Array
+  private readonly work: Float64Array
+  private readonly coarse?: AdaptiveCoarse3D
 
   constructor(readonly mesh: AdaptiveMesh3D, nu: number, readonly fixed: Uint8Array,
     geometry = adaptiveElementTemplates3D(mesh, nu)) {
@@ -61,6 +65,10 @@ export class UnstructuredStiffness3D {
     this.matrices = geometry.matrices
     this.strains = geometry.strains
     this.inverseDiagonal = new Float64Array(fixed.length)
+    this.lower = new Float64Array(nodes * 6)
+    this.work = new Float64Array(fixed.length)
+    const transfer = adaptiveTransfer3D(mesh)
+    if (transfer) this.coarse = new AdaptiveCoarse3D(transfer)
     this.starts = new Int32Array(nodes + 1)
     this.diagonal = new Int32Array(nodes)
     this.slots = new Int32Array(count * 16)
@@ -75,7 +83,7 @@ export class UnstructuredStiffness3D {
     const columns: number[] = []
     for (let i = 0; i < nodes; i++) {
       this.starts[i] = columns.length
-      for (const j of adjacency[i].keys()) {
+      for (const j of [...adjacency[i].keys()].sort((a, b) => a - b)) {
         if (j === i) this.diagonal[i] = 9 * columns.length
         adjacency[i].set(j, 9 * columns.length)
         columns.push(3 * j)
@@ -106,12 +114,46 @@ export class UnstructuredStiffness3D {
         }
       }
     }
-    for (let d = 0; d < fixed.length; d++) inverseDiagonal[d] = fixed[d] ? 0 : 1 / values[diagonal[Math.floor(d / 3)] + 4 * (d % 3)]
+    for (let n = 0; n < diagonal.length; n++) {
+      const k = diagonal[n], d = 3 * n, l = 6 * n
+      const a = values[k], b = values[k + 4], c = values[k + 8]
+      inverseDiagonal[d] = a > 0 ? 1 / a : 0
+      inverseDiagonal[d + 1] = b > 0 ? 1 / b : 0
+      inverseDiagonal[d + 2] = c > 0 ? 1 / c : 0
+      // Cholesky of the active 3×3 nodal block. Eliminated axes have zero couplings.
+      const x = Math.sqrt(inverseDiagonal[d]), xy = values[k + 3] * x, xz = values[k + 6] * x
+      const y = b > 0 ? 1 / Math.sqrt(b - xy * xy) : 0
+      const yz = (values[k + 7] - xy * xz) * y
+      const z = c > 0 ? 1 / Math.sqrt(c - xz * xz - yz * yz) : 0
+      this.lower[l] = x
+      this.lower[l + 1] = xy
+      this.lower[l + 2] = y
+      this.lower[l + 3] = xz
+      this.lower[l + 4] = yz
+      this.lower[l + 5] = z
+    }
+    this.coarse?.prepare(this.starts, this.columns, values)
   }
 
   apply(input: Float64Array, output: Float64Array) {
-    const { columns, starts, values } = this
-    for (let i = 0; i < starts.length - 1; i++) {
+    this.sweep(input, output)
+  }
+
+  precondition(rhs: Float64Array, output: Float64Array) {
+    output.fill(0)
+    this.sweep(output, rhs, 1)
+    if (this.coarse) {
+      this.apply(output, this.work)
+      for (let d = 0; d < rhs.length; d++) this.work[d] = rhs[d] - this.work[d]
+      this.coarse.correct(this.work, output, this.fixed)
+    }
+    this.sweep(output, rhs, -1)
+  }
+
+  private sweep(input: Float64Array, output: Float64Array, step?: 1 | -1) {
+    const { columns, starts, values, lower } = this
+    const nodes = starts.length - 1
+    for (let i = step === -1 ? nodes - 1 : 0; i >= 0 && i < nodes; i += step ?? 1) {
       let x = 0, y = 0, z = 0
       for (let n = starts[i], k = 9 * n; n < starts[i + 1]; n++, k += 9) {
         const d = columns[n], a = input[d], b = input[d + 1], c = input[d + 2]
@@ -119,9 +161,21 @@ export class UnstructuredStiffness3D {
         y += values[k + 3] * a + values[k + 4] * b + values[k + 5] * c
         z += values[k + 6] * a + values[k + 7] * b + values[k + 8] * c
       }
-      output[3 * i] = x
-      output[3 * i + 1] = y
-      output[3 * i + 2] = z
+      const d = 3 * i
+      if (!step) {
+        output[d] = x
+        output[d + 1] = y
+        output[d + 2] = z
+      } else {
+        const l = 6 * i
+        const a = (output[d] - x) * lower[l]
+        const b = (output[d + 1] - y - lower[l + 1] * a) * lower[l + 2]
+        const c = (output[d + 2] - z - lower[l + 3] * a - lower[l + 4] * b) * lower[l + 5]
+        const dz = c * lower[l + 5], dy = (b - lower[l + 4] * dz) * lower[l + 2]
+        input[d] += (a - lower[l + 1] * dy - lower[l + 3] * dz) * lower[l]
+        input[d + 1] += dy
+        input[d + 2] += dz
+      }
     }
   }
 }
@@ -148,7 +202,8 @@ export function preflightAdaptiveSolver3D(problem: SimpProblem3D, mesh: Adaptive
   // Worst-case CSR blocks and unique local Jacobians, plus mesh, solver,
   // transfer, analysis, and snapshot arrays, including per-case DOF storage.
   const bytes = elements * (16 * 76 + (144 + 72) * 8 + 256)
-    + nodes * (256 + 3 * 8 * 4 * problem.loadCases.length)
+    + nodes * (304 + 3 * 8 * 4 * problem.loadCases.length)
+    + (nodes > 512 ? 96 * nodes + 8 * (600 ** 2 + 600) : 0)
     + mesh.owners.byteLength + mesh.leafOffsets.byteLength
   if (elements > maxAdaptiveTetrahedra3D || bytes + retainedBytes > maxAdaptiveBytes) {
     throw new ProblemError3D('adaptiveBudget3dError')

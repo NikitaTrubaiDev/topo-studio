@@ -295,7 +295,7 @@ export function rigidComponents3D(voidMask: Uint8Array, nodes: number,
     }
     count++
   }
-  return { count, firstBody, joints }
+  return { count, firstBody, joints, components }
 }
 
 /** Sparse elimination of the support and shared-point displacement constraints.

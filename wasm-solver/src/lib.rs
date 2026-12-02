@@ -1,3 +1,4 @@
+mod adaptive_coarse;
 mod cholesky;
 mod elements;
 mod filter;
@@ -162,7 +163,11 @@ impl Solver {
 
     fn precondition(&mut self, multigrid: &mut bool) -> f64 {
         if *multigrid {
-            self.mg.as_mut().unwrap().apply(&self.residual, &mut self.z);
+            if let Some(adaptive) = &mut self.adaptive {
+                adaptive.precondition(&self.residual, &mut self.z, &mut self.product, &self.fixed);
+            } else {
+                self.mg.as_mut().unwrap().apply(&self.residual, &mut self.z);
+            }
             let energy = dot(&self.residual, &self.z);
             if energy > 0. && energy.is_finite() { return energy; }
             *multigrid = false;
@@ -201,7 +206,7 @@ impl Solver {
         }
         let norm = dot(&self.rhs, &self.rhs);
         let target = norm * tolerance * tolerance;
-        let mut use_mg = self.mg.is_some();
+        let mut use_mg = self.mg.is_some() || self.adaptive.is_some();
         let mut energy = 0.;
         let mut error = self.restart(target, &mut use_mg, &mut energy);
         if !error.is_finite() {
@@ -283,6 +288,25 @@ fn register_solver(solver: Solver) -> Option<u32> {
     })?;
     SOLVERS.with_borrow_mut(|solvers| solvers.insert(handle, Box::new(solver)));
     Some(handle)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn solver_adaptive_coarse(handle: u32, dofs: usize, columns: *const u32, weights: *const f64) -> i32 {
+    if !(3..=600).contains(&dofs) || dofs % 3 != 0 { return -1; }
+    SOLVERS.with_borrow_mut(|solvers| {
+        let Some(solver) = solvers.get_mut(&handle) else { return -1; };
+        let Some(operator) = &mut solver.adaptive else { return -1; };
+        let count = solver.fixed.len() / 3 * 8;
+        ALLOCATIONS.with_borrow(|allocs| {
+            let Some(columns) = (unsafe { abi_slice(allocs, columns, count) }) else { return -1; };
+            let Some(weights) = (unsafe { abi_slice(allocs, weights, count) }) else { return -1; };
+            if columns.iter().any(|&col| col as usize >= dofs || col % 3 != 0)
+                || weights.iter().any(|w| !(0.0..=1.0).contains(w)) { return -1; }
+            operator.coarse = Some(adaptive_coarse::AdaptiveCoarse::new(dofs, columns, weights));
+            solver.prepared = false;
+            0
+        })
+    })
 }
 
 #[unsafe(no_mangle)]

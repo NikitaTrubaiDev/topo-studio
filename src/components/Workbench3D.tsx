@@ -536,7 +536,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           if (snapshot.done) setState('complete')
         } else if (data.type === 'paused') setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
         else if (data.type === 'done') setState('complete')
-        else {
+        else if (data.type === 'error') {
           setError(data)
           setState(data.recoverable ? 'paused' : 'error')
         }

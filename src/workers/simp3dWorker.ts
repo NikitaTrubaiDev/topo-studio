@@ -8,6 +8,7 @@ import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetS
 import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
 import { loadWasmBackend3D, type SolverEngine3D, type WasmBackend3D } from '../solver3d/wasmBackend'
+import { verifyDesign3D } from '../solver3d/verify3d'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
@@ -20,6 +21,7 @@ let engineRequest = 0
 let backend: WasmBackend3D | undefined
 let previewNeedsProjection = false
 let latest: Pick<TimedSnapshot3D, 'density' | 'vonMises' | 'iteration'> | undefined
+let verificationDensity: Float64Array | undefined
 let displayRun = false
 
 function send(event: WorkerEvent3D, transfer: Transferable[] = []) {
@@ -42,6 +44,7 @@ function reset() {
   problem = undefined
   finished = false
   latest = undefined
+  verificationDensity = undefined
   displayRun = false
   previous?.setBackend()
 }
@@ -63,9 +66,9 @@ function reportEngineFallback(next: NonNullable<typeof solver>) {
   }
 }
 
-function report(error: unknown, recoverable = false) {
+function report(error: unknown, recoverable = false, requestId?: number) {
   if (!recoverable) reset()
-  const recovery = recoverable ? { recoverable } : {}
+  const recovery = { ...(recoverable && { recoverable }), ...(requestId !== undefined && { requestId }) }
   if (error instanceof ProblemError3D) {
     const { code, relativeResidual } = error
     send({ type: 'error', issue: code, ...recovery, ...(relativeResidual !== undefined && { relativeResidual }) })
@@ -162,14 +165,16 @@ function refine(threshold?: number) {
   solver = next
   problem = next.problem
   latest = { iteration: snapshot.iteration, density: snapshot.density.slice(), vonMises: snapshot.vonMises.slice() }
+  verificationDensity = latest.density
   finished = snapshot.done
   reportEngineFallback(next)
   send({ type: 'refined', mesh, snapshot }, snapshotBuffers(snapshot))
 }
 
 function publishFrame(snapshot: TimedSnapshot3D) {
+  verificationDensity = snapshot.density.slice()
   if (solver?.problem.mesh && snapshot.vonMises.length) {
-    latest = { iteration: snapshot.iteration, density: snapshot.density.slice(), vonMises: snapshot.vonMises.slice() }
+    latest = { iteration: snapshot.iteration, density: verificationDensity, vonMises: snapshot.vonMises.slice() }
   }
   send({ type: 'frame', snapshot }, snapshotBuffers(snapshot))
 }
@@ -243,12 +248,19 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
       case 'refine':
         refine(data.threshold)
         break
+      case 'verify': {
+        if (!solver || !verificationDensity) throw new ProblemError3D('settings3dError')
+        const active = solver instanceof SequencedSimp3D ? solver.activeProblem : solver.problem
+        const result = verifyDesign3D(active, verificationDensity, data.threshold, backend)
+        send({ type: 'verified', requestId: data.requestId, result }, [result.density.buffer, result.vonMises.buffer])
+        break
+      }
       case 'reset':
         reset()
         break
     }
   } catch (error) {
-    report(error, data.type === 'refine')
+    report(error, data.type === 'refine' || data.type === 'verify', data.type === 'verify' ? data.requestId : undefined)
     if (data.type === 'refine' && finished) send({ type: 'done' })
   }
 }

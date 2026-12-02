@@ -1,4 +1,4 @@
-use crate::{cholesky::Cholesky, elements::{CORNERS, Elements, Grid, nodal_product}};
+use crate::{adaptive_coarse::AdaptiveCoarse, cholesky::Cholesky, elements::{CORNERS, Elements, Grid, nodal_product}};
 use core::arch::wasm32::*;
 
 // Adaptive Tet4 uses full-precision blocks with mesh-derived adjacency.
@@ -10,6 +10,8 @@ pub struct NodalBlocks {
     diagonal: Vec<usize>,
     inverse: Vec<f64>,
     active: Vec<[f64; 3]>,
+    lower: Vec<[f64; 6]>,
+    pub coarse: Option<AdaptiveCoarse>,
 }
 
 impl NodalBlocks {
@@ -17,6 +19,7 @@ impl NodalBlocks {
         (self.starts.capacity() + self.columns.capacity() + self.slots.capacity() + self.diagonal.capacity())
             * size_of::<usize>() + self.blocks.capacity() * size_of::<[f64; 9]>()
             + self.active.capacity() * size_of::<[f64; 3]>() + self.inverse.capacity() * size_of::<f64>()
+            + self.lower.capacity() * size_of::<[f64; 6]>() + self.coarse.as_ref().map_or(0, AdaptiveCoarse::bytes)
     }
 
     pub fn adaptive(elements: &Elements, fixed: &[u8]) -> Self {
@@ -53,7 +56,7 @@ impl NodalBlocks {
     fn from_rows(starts: Vec<usize>, columns: Vec<usize>, slots: Vec<usize>, diagonal: Vec<usize>, fixed: &[u8]) -> Self {
         let mut operator = Self {
             starts, blocks: vec![[0.; 9]; columns.len()], columns, slots, diagonal, active: vec![[0.; 3]; fixed.len() / 3],
-            inverse: vec![0.; fixed.len()],
+            inverse: vec![0.; fixed.len()], lower: vec![[0.; 6]; fixed.len() / 3], coarse: None,
         };
         operator.set_fixed(fixed);
         operator
@@ -103,6 +106,19 @@ impl NodalBlocks {
         }
         self.finish_diagonal(0.);
         inverse.copy_from_slice(&self.inverse);
+        for (n, &index) in self.diagonal.iter().enumerate() {
+            let block = &self.blocks[index];
+            let x = self.inverse[3 * n].sqrt();
+            let xy = block[1] * x;
+            let xz = block[6] * x;
+            let y = if block[3] > 0. { (block[3] - xy * xy).sqrt().recip() } else { 0. };
+            let yz = (block[7] - xy * xz) * y;
+            let z = if block[8] > 0. { (block[8] - xz * xz - yz * yz).sqrt().recip() } else { 0. };
+            self.lower[n] = [x, xy, y, xz, yz, z];
+        }
+        if let Some(coarse) = &mut self.coarse {
+            coarse.prepare(&self.starts, &self.columns, &self.blocks);
+        }
     }
 
 
@@ -121,6 +137,32 @@ impl NodalBlocks {
         for (node, value) in output.chunks_exact_mut(3).enumerate() {
             value.copy_from_slice(&self.row(node, input));
         }
+    }
+
+    pub fn precondition(&mut self, rhs: &[f64], output: &mut [f64], work: &mut [f64], fixed: &[u8]) {
+        output.fill(0.);
+        let nodes = self.lower.len();
+        for n in 0..nodes { self.relax(n, rhs, output); }
+        if self.coarse.is_some() {
+            self.apply(output, work);
+            for (r, &f) in work.iter_mut().zip(rhs) { *r = f - *r; }
+            self.coarse.as_mut().unwrap().correct(work, output, fixed);
+        }
+        for n in (0..nodes).rev() { self.relax(n, rhs, output); }
+    }
+
+    fn relax(&self, node: usize, rhs: &[f64], output: &mut [f64]) {
+        let [x, y, z] = self.row(node, output);
+        let [l0, l1, l2, l3, l4, l5] = self.lower[node];
+        let d = 3 * node;
+        let a = (rhs[d] - x) * l0;
+        let b = (rhs[d + 1] - y - l1 * a) * l2;
+        let c = (rhs[d + 2] - z - l3 * a - l4 * b) * l5;
+        let dz = c * l5;
+        let dy = (b - l4 * dz) * l2;
+        output[d] += (a - l1 * dy - l3 * dz) * l0;
+        output[d + 1] += dy;
+        output[d + 2] += dz;
     }
 
     #[inline]

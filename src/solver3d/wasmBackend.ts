@@ -1,6 +1,7 @@
 import wasmUrl from '../wasm/topo_solver.wasm?url&no-inline'
 import { h8Stiffness } from './elementH8'
 import { tetCorners } from './elementT4'
+import type { AdaptiveTransfer3D } from './adaptiveCoarse3d'
 import { cellSize, type ElementType3D, type Grid3D, type SimpProblem3D } from './types3d'
 
 export type SolverEngine3D = 'wasm' | 'js'
@@ -12,6 +13,7 @@ interface SolverExports {
   wasm_dealloc(ptr: number, bytes: number): number
   solver_structured(nx: number, ny: number, nz: number, fixed: number, ke: number, corners: number, coarseKe: number, levels: number): number
   solver_adaptive(dofs: number, fixed: number, count: number, nodes: number, templates: number, packed: number, templateCount: number): number
+  solver_adaptive_coarse(handle: number, dofs: number, columns: number, weights: number): number
   solver_drop(handle: number): number
   solver_buffer(handle: number, field: number): number
   solver_colors(handle: number): number
@@ -189,7 +191,8 @@ export class WasmBackend3D {
     }
   }
 
-  adaptive(fixed: Uint8Array, nodes: Uint32Array, templates: Int32Array, matrices: readonly Float64Array[]) {
+  adaptive(fixed: Uint8Array, nodes: Uint32Array, templates: Int32Array, matrices: readonly Float64Array[],
+    passiveVoid?: Uint8Array, transfer?: AdaptiveTransfer3D) {
     const nodeCount = fixed.length / 3
     if (!Number.isInteger(nodeCount) || !nodeCount || !templates.length || !matrices.length) {
       throw new RangeError('Invalid adaptive WASM mesh dimensions')
@@ -212,7 +215,16 @@ export class WasmBackend3D {
     try {
       const handle = this.abi.solver_adaptive(fixed.length, stage.upload(fixed), templates.length,
         stage.upload(nodes), stage.upload(templates), stage.upload(packed), matrices.length)
-      return new WasmSolver3D(this.abi, handle, templates.length, fixed.length, 12, 1)
+      const solver = new WasmSolver3D(this.abi, handle, templates.length, fixed.length, 12, 1)
+      try {
+        if (transfer && this.abi.solver_adaptive_coarse(handle, transfer.dofs, stage.upload(transfer.columns),
+          stage.upload(transfer.weights)) !== 0) throw new RangeError('WASM solver rejected the adaptive coarse grid')
+        if (passiveVoid) solver.setPassiveVoid(passiveVoid)
+        return solver
+      } catch (error) {
+        solver.dispose()
+        throw error
+      }
     } finally {
       stage.dispose()
     }

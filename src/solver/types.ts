@@ -82,12 +82,18 @@ export interface SimpProblem {
   passive?: PassiveMasks
 }
 
+export interface Metrics2D {
+  interiorMaxVonMises?: number
+  interiorSafetyFactor?: number
+  peakNearBoundary?: boolean
+}
+
 export interface IterationSnapshot {
   iteration: number
   density: Float32Array
-  /** Peak center von Mises stress per element across load cases, in MPa. */
+  /** Peak corner von Mises stress per element across load cases, in MPa. */
   vonMises: Float32Array
-  /** Center von Mises stress (MPa), one element field per load case. */
+  /** Peak corner von Mises stress (MPa), one element field per load case. */
   caseVonMises: Float32Array[]
   /** Interleaved X and Y translations in mm, one vector per load case. */
   displacements: Float64Array[]
@@ -98,6 +104,7 @@ export interface IterationSnapshot {
   maxVonMises: number
   /** 95th percentile of peak element stress among elements with density above 0.2. */
   p95VonMises: number | undefined
+  metrics?: Metrics2D
   beta?: number
   done: boolean
 }

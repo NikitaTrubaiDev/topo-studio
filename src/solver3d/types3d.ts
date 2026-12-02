@@ -136,6 +136,9 @@ export interface Metrics3D {
   maxDeflection: number
   safetyFactor?: number
   p95SafetyFactor?: number
+  interiorMaxVonMises?: number
+  interiorSafetyFactor?: number
+  peakNearBoundary?: boolean
 }
 
 export interface Snapshot3D {

@@ -1,5 +1,6 @@
 /**
  * Integrate and condense Wilson–Taylor quadratic modes for an axis-aligned Q4 or H8.
+ * Requires axis-aligned geometry and isotropic elasticity so Kαα is diagonal.
  * The affine Jacobian is constant, and each incompatible gradient has zero element mean.
  */
 export function condenseQuadraticModes(
@@ -59,4 +60,18 @@ export function condenseQuadraticModes(
     Ke[i * nodalDofs + j] = Ke[j * nodalDofs + i] = value
   }
   return { Ke, recovery }
+}
+
+/** Unit-modulus stress matrix D(Bu + Ba R) at one point, in row-major order. */
+export function stressDisplacement(D: Float64Array, Bu: Float64Array,
+  Ba?: Float64Array, recovery?: Float64Array) {
+  const strains = Math.sqrt(D.length), width = Bu.length / strains
+  const internal = Ba ? Ba.length / strains : 0
+  const stress = new Float64Array(Bu.length)
+  for (let s = 0; s < strains; s++) for (let j = 0; j < width; j++) {
+    let strain = Bu[s * width + j]
+    for (let a = 0; a < internal; a++) strain += Ba![s * internal + a] * recovery![a * width + j]
+    for (let r = 0; r < strains; r++) stress[r * width + j] += D[r * strains + s] * strain
+  }
+  return stress
 }

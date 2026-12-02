@@ -49,6 +49,30 @@ const hexBoundary = [hexFaces.map((corners, i) => ({ corners, offset: hexNeighbo
 
 type ElementFace = { corners: readonly number[]; offset: readonly number[]; other: number }
 
+/** Face neighbors and node IDs in solver element order, including internal faces. */
+export function elementTopology3D(grid: Grid3D, type: ElementType3D, density: Float64Array, mesh?: AdaptiveMesh3D) {
+  const width = type === 'hex8' ? 8 : 4
+  const faceCount = type === 'hex8' ? 6 : 4
+  if (mesh) return { nodes: mesh.tetrahedra, neighbors: mesh.neighbors, width, faceCount }
+  const nodes = new Uint32Array(width * density.length)
+  const neighbors = new Int32Array(faceCount * density.length).fill(-1)
+  const { nelx, nely, nelz } = grid
+  const perBrick = type === 'tet4' ? 5 : 1
+  visitActiveCells3D(grid, type, density, 0.5, (brickNodes, _, corners, e) => {
+    const brick = Math.floor(e / perBrick)
+    const x = brick % nelx, y = Math.floor(brick / nelx) % nely, z = Math.floor(brick / (nelx * nely))
+    const faces = type === 'tet4' ? tetBoundary[(x + y + z) & 1][e % perBrick] : hexBoundary[0]
+    corners.forEach((c, i) => { nodes[width * e + i] = brickNodes[c] })
+    faces.forEach(({ offset: [dx, dy, dz], other }, f) => {
+      const i = x + dx, j = y + dy, k = z + dz
+      if (i >= 0 && i < nelx && j >= 0 && j < nely && k >= 0 && k < nelz) {
+        neighbors[faceCount * e + f] = ((k * nely + j) * nelx + i) * perBrick + other
+      }
+    })
+  })
+  return { nodes, neighbors, width, faceCount }
+}
+
 /** Visit active cells and their oriented boundary faces in solver element order. */
 export function visitActiveCells3D(grid: Grid3D, type: ElementType3D, density: ArrayLike<number>, threshold: number,
   visit: (nodes: ArrayLike<number>, exposed: readonly ElementFace[], corners: readonly number[], element: number) => void,

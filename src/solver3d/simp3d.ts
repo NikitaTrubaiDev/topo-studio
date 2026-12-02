@@ -1,7 +1,10 @@
 import { generateAdaptiveMesh3D } from './adaptiveMesh3d'
+import { adaptiveTransfer3D } from './adaptiveCoarse3d'
 import { adaptiveElementTemplates3D, preflightAdaptiveSolver3D, unstructuredSetup3D, UnstructuredConeFilter3D, UnstructuredStiffness3D } from './unstructuredTet4'
 import { forceMagnitude3D, nodeTouchesMaterial3D, rigidComponents3D, rigidComponentsStable3D, rigidRank3D, validForceMagnitude3D } from './design3d'
-import { elasticity3D, h8Corners, h8Stiffness, strainDisplacementH8, vonMises3D } from './elementH8'
+import { elasticity3D, h8Corners, h8Qm6Template, incompatibleStrainDisplacementH8, strainDisplacementH8, vonMises3D } from './elementH8'
+import { stressDisplacement } from '../solver/qm6'
+import { visitActiveCells3D } from './mesh3d'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
 import { DensityFilter3D, projectDensity3D, volumeThreshold3D } from './filter3d'
 import { LocalVolume3D } from './localVolume3d'
@@ -168,42 +171,40 @@ export class Analysis3D {
   private readonly width: number
   private readonly matrices: readonly Float64Array[]
   private readonly geometry?: ReturnType<typeof adaptiveElementTemplates3D>
-  private readonly B: readonly Float64Array[]
-  private readonly D: Float64Array
+  private readonly stressMatrices: readonly (readonly Float64Array[])[]
   private readonly stress = new Float64Array(6)
-  private readonly strain = new Float64Array(6)
+  private readonly elementDisplacement = new Float64Array(24)
+  private readonly nearBoundary: Uint8Array
   private readonly loadedNodes: Uint8Array
   private readonly displacementNodes: Uint8Array
   private readonly workingForce?: Float64Array
   private readonly hardFixed?: Uint8Array
+  private readonly passiveVoid?: Uint8Array
   readonly displacements: Float64Array[]
   readonly vonMises: Float64Array
   readonly gradient: Float64Array
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
     backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, private readonly gravity?: GravityIntegration3D,
-    private readonly brickVoid?: Uint8Array) {
+    passiveVoid?: Uint8Array) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
     const { nu } = problem.material
-    const templates = elementType === 'tet4' ? tet4Templates(1, nu, ...size)
-      : mesh ? [] : [{ Ke: h8Stiffness(1, nu, ...size), B: strainDisplacementH8(...size) }]
+    const hex = elementType === 'hex8' ? h8Qm6Template(1, nu, ...size) : undefined
+    const templates = elementType === 'tet4' ? tet4Templates(1, nu, ...size) : []
     this.mesh = mesh
     this.width = elementType === 'hex8' ? 24 : 12
     this.geometry = mesh && adaptiveElementTemplates3D(mesh, nu)
-    this.matrices = this.geometry?.matrices ?? templates.map(t => t.Ke)
-    this.B = this.geometry?.strains ?? templates.map(t => t.B)
+    this.matrices = hex ? [hex.Ke] : this.geometry?.matrices ?? templates.map(t => t.Ke)
+    const D = elasticity3D(1, nu)
+    this.stressMatrices = hex ? [h8Corners.map(([x, y, z]) => {
+      const corner = [2 * x - 1, 2 * y - 1, 2 * z - 1] as const
+      return stressDisplacement(D, strainDisplacementH8(...size, ...corner),
+        incompatibleStrainDisplacementH8(...size, ...corner), hex.recovery)
+    })] : (this.geometry?.strains ?? templates.map(t => t.B)).map(B => [stressDisplacement(D, B)])
     this.backend = directions?.size ? undefined : backend
-    if (brickVoid) {
-      const { grid } = problem
-      this.hardFixed = fixed.slice()
-      for (let node = 0; node < fixed.length / 3; node++) {
-        if (!nodeTouchesMaterial3D(grid, node, brickVoid)) this.hardFixed.fill(1, 3 * node, 3 * node + 3)
-      }
-    }
     if (gravity) this.workingForce = new Float64Array(fixed.length)
-    this.D = elasticity3D(1, problem.material.nu)
     this.displacements = forces.map(force => new Float64Array(force.length))
     this.loadedNodes = new Uint8Array(fixed.length / 3)
     for (const force of forces) for (let d = 0; d < force.length; d += 3) {
@@ -212,6 +213,22 @@ export class Analysis3D {
     this.displacementNodes = this.loadedNodes.slice()
     this.vonMises = new Float64Array(mesh?.stats.elements ?? elementCount(problem.grid, elementType))
     this.gradient = new Float64Array(this.vonMises.length)
+    this.nearBoundary = new Uint8Array(this.vonMises.length)
+    const boundary = this.loadedNodes.map((loaded, n) =>
+      Number(loaded || fixed[3 * n] || fixed[3 * n + 1] || fixed[3 * n + 2] || directions?.has(n)))
+    if (passiveVoid) {
+      this.passiveVoid = passiveVoid.length === this.vonMises.length ? passiveVoid
+        : Uint8Array.from(this.vonMises, (_, e) => passiveVoid[Math.floor(e / 5)])
+    }
+    const live = new Uint8Array(boundary.length)
+    visitActiveCells3D(problem.grid, elementType, this.passiveVoid ?? this.vonMises, 0.5, (nodes, _, corners, e) => {
+      for (const c of corners) {
+        const n = nodes[c]
+        live[n] = 1
+        if (boundary[n]) this.nearBoundary[e] = 1
+      }
+    }, false, mesh, true)
+    if (this.passiveVoid) this.hardFixed = fixed.map((value, d) => live[Math.floor(d / 3)] ? value : 1)
   }
 
   get engine(): SolverEngine3D { return this.backend ? 'wasm' : 'js' }
@@ -232,8 +249,8 @@ export class Analysis3D {
         const { grid, elementType = 'hex8', material } = this.problem
         const { fixed, mesh, geometry, matrices } = this
         const wasm = this.wasm ??= mesh && geometry
-          ? this.backend.adaptive(fixed, mesh.tetrahedra, geometry.templateIndex, matrices)
-          : this.backend.structured(grid, fixed, elementType, matrices, material.nu, this.brickVoid)
+          ? this.backend.adaptive(fixed, mesh.tetrahedra, geometry.templateIndex, matrices, this.passiveVoid, adaptiveTransfer3D(mesh))
+          : this.backend.structured(grid, fixed, elementType, matrices, material.nu, this.passiveVoid)
         wasm.prepare(density, material, penal)
         const result = this.analyze(density, penal, tolerance, wasm)
         if (display) this.calculateStress()
@@ -243,16 +260,15 @@ export class Analysis3D {
       }
     }
     const { grid, elementType, material: { nu } } = this.problem
-    const { matrices, mesh, geometry, hardFixed, brickVoid } = this
+    const { matrices, mesh, geometry, hardFixed, passiveVoid } = this
     const fixed = hardFixed ?? this.fixed
     const pcg = this.pcg ??= new Pcg3D(grid, matrices[0], fixed,
       { nu: hardFixed ? undefined : nu, elementType,
         stiffness: mesh && new UnstructuredStiffness3D(mesh, nu, fixed, geometry), matrices, directions: this.directions })
     const { E0, Emin } = this.problem.material
-    if (brickVoid) {
-      const perBrick = elementType === 'tet4' ? 5 : 1
+    if (passiveVoid) {
       for (let e = 0; e < density.length; e++) {
-        pcg.modulus[e] = brickVoid[Math.floor(e / perBrick)] ? 0 : Emin + (E0 - Emin) * density[e] ** penal
+        pcg.modulus[e] = passiveVoid[e] ? 0 : Emin + (E0 - Emin) * density[e] ** penal
       }
       pcg.stiffness.prepare(pcg.modulus)
     } else pcg.prepare(density, E0, Emin, penal)
@@ -262,7 +278,7 @@ export class Analysis3D {
   }
 
   calculateStress() {
-    const { B, D, stress, strain, vonMises, width, wasm, pcg } = this
+    const { stressMatrices, stress, elementDisplacement, vonMises, width, wasm, pcg } = this
     const nodes = wasm?.nodes, dofs = pcg?.dofs
     const templates = wasm?.templates ?? pcg?.stiffness.templateIndex
     const modulus = wasm?.modulus ?? pcg?.modulus
@@ -273,21 +289,47 @@ export class Analysis3D {
       for (let e = 0, offset = 0; e < modulus.length; e++, offset += width) {
         const E = modulus[e]
         if (E === 0) continue
-        const Be = B[templates[e]]
-        strain.fill(0)
-        for (let j = 0; j < width; j++) {
-          const q = u[nodes ? 3 * nodes[e * corners + Math.floor(j / 3)] + j % 3 : dofs![offset + j]]
-          for (let k = 0; k < 6; k++) strain[k] += Be[k * width + j] * q
+        for (let j = 0; j < corners; j++) {
+          const d = nodes ? 3 * nodes[e * corners + j] : dofs![offset + 3 * j]
+          elementDisplacement[3 * j] = u[d]
+          elementDisplacement[3 * j + 1] = u[d + 1]
+          elementDisplacement[3 * j + 2] = u[d + 2]
         }
-        for (let j = 0; j < 6; j++) {
-          let value = 0
-          for (let k = 0; k < 6; k++) value += D[j * 6 + k] * strain[k]
-          stress[j] = E * value
+        const samples = stressMatrices[templates[e]]
+        for (let s = 0; s < samples.length; s++) {
+          const S = samples[s]
+          for (let j = 0; j < 6; j++) {
+            let value = 0
+            for (let k = 0, row = j * width; k < width; k++) value += S[row + k] * elementDisplacement[k]
+            stress[j] = E * value
+          }
+          vonMises[e] = Math.max(vonMises[e], vonMises3D(stress[0], stress[1], stress[2], stress[3], stress[4], stress[5]))
         }
-        vonMises[e] = Math.max(vonMises[e], vonMises3D(stress[0], stress[1], stress[2], stress[3], stress[4], stress[5]))
       }
     }
     if (vonMises.some(value => !Number.isFinite(value))) throw new ProblemError3D('solve3dError')
+  }
+
+  stressSummary(density: Float64Array, voidMask: Uint8Array) {
+    let maxVonMises = 0, peakNearBoundary = false
+    let interiorMaxVonMises: number | undefined
+    const sample: number[] = []
+    for (let e = 0; e < this.vonMises.length; e++) {
+      if (voidMask[e]) continue
+      const stress = this.vonMises[e]
+      if (stress > maxVonMises) peakNearBoundary = false
+      maxVonMises = Math.max(maxVonMises, stress)
+      if (!this.nearBoundary[e]) interiorMaxVonMises = Math.max(interiorMaxVonMises ?? 0, stress)
+      else if (stress > 0 && stress === maxVonMises) peakNearBoundary = true
+      if (density[e] > 0.2) sample.push(stress)
+    }
+    sample.sort((a, b) => a - b)
+    const p95VonMises = sample[Math.ceil(sample.length * 0.95) - 1] ?? 0
+    const { yieldMPa } = this.problem.material
+    return { maxVonMises, p95VonMises, interiorMaxVonMises, peakNearBoundary,
+      safetyFactor: maxVonMises > 0 ? yieldMPa / maxVonMises : undefined,
+      p95SafetyFactor: p95VonMises > 0 ? yieldMPa / p95VonMises : undefined,
+      interiorSafetyFactor: interiorMaxVonMises ? yieldMPa / interiorMaxVonMises : undefined }
   }
 
   private analyze(density: Float64Array, penal: number, tolerance: number, wasm?: WasmSolver3D,
@@ -304,7 +346,7 @@ export class Analysis3D {
         for (let j = 0; j < corners; j++) displacementNodes[nodes ? nodes[e * corners + j] : dofs![offset + 3 * j] / 3] = 1
       }
     }
-    let compliance = 0, maxDeflection = 0
+    let compliance = 0, maxDeflection = 0, relativeResidual = 0, iterations = 0
     gradient.fill(0)
     for (let c = 0; c < this.forces.length; c++) {
       const force = this.workingForce ?? this.forces[c], u = this.displacements[c]
@@ -316,6 +358,8 @@ export class Analysis3D {
       const wasmResult = wasm?.solve(force, u, tolerance)
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
+      relativeResidual = Math.max(relativeResidual, result.relativeResidual)
+      iterations = Math.max(iterations, result.iterations)
       // A solve can grow linear memory, invalidating every existing view.
       if (wasmResult) compliance += wasmResult.compliance
       for (let d = 0; d < u.length; d += 3) {
@@ -342,7 +386,7 @@ export class Analysis3D {
     if (!Number.isFinite(compliance) || !Number.isFinite(maxDeflection)) {
       throw new ProblemError3D('solve3dError')
     }
-    return { compliance, maxDeflection }
+    return { compliance, maxDeflection, relativeResidual, iterations }
   }
 }
 
@@ -869,21 +913,10 @@ export class Simp3D {
   }
 
   private withStress(snapshot: Snapshot3D): Snapshot3D {
-    const { material } = this.problem
     const analysis = this.analysis!
     const { vonMises, displacements } = analysis
-    let maxVonMises = 0
-    const stress: number[] = []
-    for (let e = 0; e < vonMises.length; e++) {
-      if (this.setup.voidMask[e]) continue
-      maxVonMises = Math.max(maxVonMises, vonMises[e])
-      if (this.physical[e] > 0.2) stress.push(vonMises[e])
-    }
-    stress.sort((a, b) => a - b)
-    const p95VonMises = stress[Math.ceil(stress.length * 0.95) - 1] ?? 0
+    const { maxVonMises, p95VonMises, ...metrics } = analysis.stressSummary(this.physical, this.setup.voidMask)
     return { ...snapshot, vonMises: vonMises.slice(), displacements: displacements.map(u => u.slice()),
-      maxVonMises, p95VonMises, metrics: { ...snapshot.metrics,
-        safetyFactor: maxVonMises > 0 ? material.yieldMPa / maxVonMises : undefined,
-        p95SafetyFactor: p95VonMises > 0 ? material.yieldMPa / p95VonMises : undefined } }
+      maxVonMises, p95VonMises, metrics: { ...snapshot.metrics, ...metrics } }
   }
 }

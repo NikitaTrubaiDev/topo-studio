@@ -246,7 +246,7 @@ it.each(['js', 'wasm'] as const)('matches H8-QM6 SIMP compliance gradients to ce
   }
 })
 
-it.each(['js', 'wasm'] as const)('preserves D4 densities and centroid stresses under symmetric loads in %s', engine => {
+it.each(['js', 'wasm'] as const)('preserves D4 densities and corner stresses under symmetric loads in %s', engine => {
   const grid = { nelx: 8, nely: 4, nelz: 8, widthMm: 16, heightMm: 12, depthMm: 16 }
   const supports = []
   for (let z = 0; z <= grid.nelz; z++) for (let x = 0; x <= grid.nelx; x++) {
