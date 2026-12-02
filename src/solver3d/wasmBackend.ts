@@ -264,7 +264,10 @@ export class WasmSolver3D {
   }
 
   get stats() {
-    const [mgLevels, bytes, coarsestDofs, scheme] = this.memory.f64(this.abi.solver_stats_ex(this.handle) >>> 0, 4)
+    const pointer = this.abi.solver_stats_ex(this.handle) >>> 0
+    // A stale or invalid handle yields a NULL pointer: report zeros instead of reading address 0.
+    if (!pointer) return { mgLevels: 0, bytes: 0, coarsestDofs: 0, galerkin: false }
+    const [mgLevels, bytes, coarsestDofs, scheme] = this.memory.f64(pointer, 4)
     return { mgLevels, bytes, coarsestDofs, galerkin: scheme === 1 }
   }
 

@@ -7,7 +7,7 @@ import { BufferGeometry } from 'three'
 import { materials } from '../../solver/presets'
 import { defaultImplicitSettings } from '../../solver3d/implicitSdf'
 import { defaultParams3D, makePreset3D, presetGrid3D, resolutions3D } from '../../solver3d/presets3d'
-import { draftPixelBudget3D, studioIdleMs3D, studioPixelBudget3D, Viewport3D, viewportPixelRatio3D } from '../Viewport3D'
+import { createGpuTimer, draftPixelBudget3D, studioIdleMs3D, studioPixelBudget3D, Viewport3D, viewportPixelRatio3D } from '../Viewport3D'
 
 const disposeRenderer = vi.hoisted(() => vi.fn())
 const rendererCalls = vi.hoisted(() => ({ ratios: [] as number[], renders: 0 }))
@@ -127,6 +127,78 @@ it('budgets implicit pixels: full studio frames at rest, 0.35 MP drafts while th
     mount.remove()
     vi.useRealTimers()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+function fakeTimerContext(state: { lost: boolean, available: boolean | null, disjoint: boolean | null }) {
+  const extension = { TIME_ELAPSED_EXT: 1, GPU_DISJOINT_EXT: 2 }
+  const gl = {
+    QUERY_RESULT_AVAILABLE: 10, QUERY_RESULT: 11,
+    getExtension: () => extension,
+    isContextLost: () => state.lost,
+    createQuery: () => ({}),
+    beginQuery() {}, endQuery() {},
+    deleteQuery: vi.fn(),
+    getQueryParameter: (_query: unknown, name: number) => name === 10 ? state.available : 5e6,
+    getParameter: () => state.disjoint,
+  }
+  return gl
+}
+
+it('stops polling the GPU timer on context loss and caps pending polls so idle viewports never spin RAF', () => {
+  const frames: FrameRequestCallback[] = []
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback))
+  vi.stubGlobal('cancelAnimationFrame', () => {})
+  try {
+    // Context lost after the query was issued: no further frames, query released.
+    const state = { lost: false, available: false as boolean | null, disjoint: false as boolean | null }
+    const gl = fakeTimerContext(state)
+    const timer = createGpuTimer({ getContext: () => gl as unknown as WebGL2RenderingContext })
+    const done = vi.fn()
+    timer.measure(() => {}, done)
+    expect(frames).toHaveLength(1)
+    state.lost = true
+    state.available = null
+    state.disjoint = null
+    frames.splice(0).forEach(frame => frame(0))
+    expect(frames).toHaveLength(0)
+    expect(gl.deleteQuery).toHaveBeenCalledOnce()
+    expect(done).not.toHaveBeenCalled()
+
+    // Null query answers without an explicit loss flag also abort.
+    const nullState = { lost: false, available: null as boolean | null, disjoint: null as boolean | null }
+    const nullGl = fakeTimerContext(nullState)
+    const nullTimer = createGpuTimer({ getContext: () => nullGl as unknown as WebGL2RenderingContext })
+    nullTimer.measure(() => {}, done)
+    frames.splice(0).forEach(frame => frame(0))
+    expect(frames).toHaveLength(0)
+    expect(nullGl.deleteQuery).toHaveBeenCalledOnce()
+
+    // A result that never becomes available is abandoned after 30 polls.
+    const slowState = { lost: false, available: false as boolean | null, disjoint: false as boolean | null }
+    const slowGl = fakeTimerContext(slowState)
+    const slow = createGpuTimer({ getContext: () => slowGl as unknown as WebGL2RenderingContext })
+    slow.measure(() => {}, done)
+    let polls = 0
+    while (frames.length && polls < 200) { frames.splice(0).forEach(frame => frame(0)); polls++ }
+    expect(polls).toBe(30)
+    expect(frames).toHaveLength(0)
+    expect(slowGl.deleteQuery).toHaveBeenCalledOnce()
+    expect(done).not.toHaveBeenCalled()
+
+    // A normal result is still reported, and dispose releases a pending query.
+    const okState = { lost: false, available: true as boolean | null, disjoint: false as boolean | null }
+    const okGl = fakeTimerContext(okState)
+    const ok = createGpuTimer({ getContext: () => okGl as unknown as WebGL2RenderingContext })
+    ok.measure(() => {}, done)
+    frames.splice(0).forEach(frame => frame(0))
+    expect(done).toHaveBeenCalledWith(5)
+    okState.available = false
+    ok.measure(() => {}, done)
+    ok.dispose()
+    expect(okGl.deleteQuery).toHaveBeenCalledTimes(2)
+  } finally {
     vi.unstubAllGlobals()
   }
 })

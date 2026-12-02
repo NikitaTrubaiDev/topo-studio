@@ -221,7 +221,7 @@ it('exports the organic level set directly and cancels superseded export resolut
   expect(mount.querySelector('dialog h2')?.textContent).toContain('Liquid Level-Set')
   const first = ManualWorker.instances.at(-1)!
   expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
-    settings: expect.objectContaining({ style: 'organicBionic', blendMm: 1 }) }))
+    settings: expect.objectContaining({ style: 'organicBionic', blendMm: 2.5 }) }))
   select('#implicit-export-resolution-3d', '128')
   const latest = ManualWorker.instances.at(-1)!
   expect(first.terminate).toHaveBeenCalled()

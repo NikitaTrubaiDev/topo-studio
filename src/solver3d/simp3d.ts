@@ -823,11 +823,9 @@ export class Simp3D {
       (penalStart === params.penal || this.iteration >= 20)
     const verify = advance && !final && canConverge && params.solveTolerance === 'adaptive'
     const before = verify ? this.design.slice() : undefined
-    const eta = this.eta
     let change = advance ? this.update(analysis.gradient, volume) : 0
     if (before && change <= params.changeTol && (this.branching?.feasible ?? true)) {
       this.design.set(before)
-      this.eta = eta
       // The update uses the projection derivative of the analyzed field.
       this.density(this.design, this.physical)
       result = analysis.solve(this.physical, penal, 1e-6, false)

@@ -11,7 +11,8 @@ export const implicitColorModes: readonly ImplicitColorMode[] = ['titanium', 'bl
 /** Draft is used while the camera moves; studio adds soft shadows, 6-tap AO and the full ground shadow. */
 export type ImplicitRenderQuality = 'draft' | 'studio'
 export const softShadowSteps = 48
-export const groundShadowSteps = { draft: 16, studio: 48 } as const
+/** Draft (orbiting) frames skip the ground shadow trace; only the two contact taps remain. */
+export const groundShadowSteps = { draft: 0, studio: 48 } as const
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
 const marchSteps = 768
 const analyticalCapacity = 16
@@ -531,9 +532,13 @@ void main() {
   float enter = max(0.0, max(enters.x, max(enters.y, enters.z)));
   float leave = min(leaves.x, min(leaves.y, leaves.z));
   float visibility = 1.0;
-  if (leave > enter) {
+  // Draft frames (groundSteps = 0) skip the trace for fast orbiting on weak GPUs.
+  if (groundSteps > 0 && leave > enter) {
     float t = enter;
-    float minStep = (leave - enter) / (2.0 * float(groundSteps));
+    // Every step advances at least span / steps, so the trace always reaches
+    // the exit: a long grazing path cannot run out of steps before the solid
+    // it passes through (which left a speckled band under flat top webs).
+    float minStep = (leave - enter) / float(groundSteps);
     for (int i = 0; i < ${groundShadowSteps.studio}; ++i) {
       if (i >= groundSteps || t >= leave) break;
       float h = sceneSdf(origin + l * t);
@@ -541,6 +546,8 @@ void main() {
       if (visibility <= 0.0) break;
       t += clamp(h, minStep, 0.25 * (leave - enter));
     }
+    // Material flush with the exit face (a web on the domain top) always shades.
+    if (visibility > 0.0) visibility = min(visibility, 10.0 * sceneSdf(origin + l * (leave - 0.25 * minStep)) / leave);
     visibility = clamp(visibility, 0.0, 1.0);
     visibility = visibility * visibility * (3.0 - 2.0 * visibility);
   }
@@ -705,7 +712,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
   return {
     mesh,
     ground,
-    /** Draft frames drop soft shadows, use 3 AO taps and a short ground trace. */
+    /** Draft frames drop soft shadows, use 3 AO taps and skip the ground shadow trace. */
     setQuality(quality: ImplicitRenderQuality, shadows = true) {
       uniforms.studio.value = quality === 'studio'
       uniforms.softShadows.value = shadows

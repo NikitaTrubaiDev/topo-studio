@@ -21,7 +21,7 @@ import { defaultAdaptiveOptions3D, type AdaptiveMesh3D, type AdaptiveOptions3D }
 import { adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D,
   makePreset3D, presetAdaptiveOptions3D, presetCoarseSequencingGrid3D, presetLoadCaseCount3D, presets3D, presetSize3D,
   presetStudioGrid3D, presetSymmetry3D, presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D,
-  skeletalFilterRadius3D, skeletalParams3D, type Preset3D } from '../solver3d/presets3d'
+  skeletalFilterRadius3D, skeletalParams3D, studioTier3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
 import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
@@ -29,6 +29,7 @@ import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D
 import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
 import type { ImplicitExportRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
 import { estimateStructuredBytes, type SolverEngine3D } from '../solver3d/wasmBackend'
+import { prolongDesign3D } from '../solver3d/sequencing3d'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
 import { LengthInput } from './LengthInput'
 import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
@@ -104,26 +105,9 @@ export function formatEta3D(ms: number) {
   return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`
 }
 
-/** Trilinear cell-centre prolongation of a coarse sequencing-stage density onto the fine grid (display only). */
-export function prolongDisplayDensity3D(coarse: Grid3D, fine: Grid3D, density: ArrayLike<number>) {
-  const axis = (source: number, destination: number) => Array.from({ length: destination }, (_, i) => {
-    const position = Math.min(source - 1, Math.max(0, (i + 0.5) * source / destination - 0.5))
-    const lo = Math.floor(position)
-    return { lo, hi: Math.min(lo + 1, source - 1), t: position - lo }
-  })
-  const xs = axis(coarse.nelx, fine.nelx), ys = axis(coarse.nely, fine.nely), zs = axis(coarse.nelz, fine.nelz)
-  const at = (x: number, y: number, z: number) => density[(z * coarse.nely + y) * coarse.nelx + x]
-  const lerp = (a: number, b: number, t: number) => a + t * (b - a)
-  const output = new Float64Array(fine.nelx * fine.nely * fine.nelz)
-  let e = 0
-  for (const z of zs) for (const y of ys) for (const x of xs) {
-    const row = (zz: number, yy: number) => lerp(at(x.lo, yy, zz), at(x.hi, yy, zz), x.t)
-    const near = lerp(row(z.lo, y.lo), row(z.lo, y.hi), y.t)
-    const far = lerp(row(z.hi, y.lo), row(z.hi, y.hi), y.t)
-    output[e++] = lerp(near, far, z.t)
-  }
-  return output
-}
+/** Trilinear cell-centre prolongation of a coarse sequencing-stage density onto the fine grid (display only);
+ * shares the solver's `prolongDesign3D` so the preview can never diverge from the run. */
+export const prolongDisplayDensity3D = prolongDesign3D
 
 export type BranchingControlProps = {
   enabled: boolean
@@ -788,7 +772,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     importWorker.current = null
     setImportStatus('cadReading')
     const adaptive = nextElement === 'adaptiveTet4'
-    const tier = (adaptive ? adaptiveResolutions3D : resolutions3D)[nextResolution]
+    // Studio (index 4) is implicit-only; CAD voxelization has just the four structured tiers.
+    const tiers = adaptive ? adaptiveResolutions3D : resolutions3D
+    const level = Math.max(0, Math.min(nextResolution, tiers.length - 1))
+    const tier = tiers[level]
     try {
       const job = new Worker(new URL('../workers/cadImport3dWorker.ts', import.meta.url), { type: 'module' })
       importWorker.current = job
@@ -814,7 +801,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         }
         if (result.mask) setMaskMode(result.mask.mode)
         setImported(result)
-        setResolution(nextResolution)
+        setResolution(level)
         setElementType(nextElement)
         setImportStatus(undefined)
       }
@@ -913,6 +900,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const filterRadiusMm = solverParams.rmin * Math.min(...cellSize(grid))
   const studioGrid = useMemo(() => presetStudioGrid3D(preset, size), [preset, size])
   const studio = useMemo(() => studioMemoryGate3D(studioGrid, elementType), [studioGrid, elementType])
+  // A preset, size or element-type change can push an already selected Studio tier over the memory budget:
+  // step back to Ultra so an over-budget run can never start.
+  useEffect(() => {
+    if (resolution !== studioTier3D || studio.allowed || imported) return
+    clearRun()
+    remeshPreset(size, studioTier3D - 1, elementType)
+    setResolution(studioTier3D - 1)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studio.allowed, resolution])
   const branchingControl: BranchingControlProps = { enabled: branchingOn, strength: branchingStrength,
     change: changeBranching, unavailable: !branchingAllowed && !ImplicitSetup }
   // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.

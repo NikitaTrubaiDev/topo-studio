@@ -19,12 +19,15 @@ export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16], [
 // Symmetry-conforming faces around dense fixture interfaces can use
 // 24 tetrahedra per fine brick. These budgets leave room for their faces.
 const adaptiveEngineeringResolutions3D = [[24, 12, 8], [28, 14, 10], [30, 16, 10], [34, 16, 12]] as const
-// Steel mass is volFrac x the box volume x 7.85 g/cm3. The drone's 0.052 keeps
-// the frame at 1.26 kg (220 x 64 x 220 mm box) and leaves room for web members.
+// Steel mass is volFrac x the box volume x 7.85 g/cm3. The drone's 0.082 keeps
+// the frame at 2.0 kg (220 x 64 x 220 mm box) and leaves every Balanced and
+// High diagonal truss member at least two cells thick: at 0.052 they thinned
+// to corner-touching single-cell chains that pinched apart into floating beads
+// in the SDF. The aero bracket's 0.12 keeps its legs in one connected piece.
 const engineeringPresets = {
-  droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.052 },
+  droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.082 },
   suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 48, defaultVolFrac: 0.14 },
-  aeroBracket: { widthMm: 140, heightMm: 96, depthMm: 92, defaultVolFrac: 0.10 },
+  aeroBracket: { widthMm: 140, heightMm: 96, depthMm: 92, defaultVolFrac: 0.12 },
 } as const
 type EngineeringPreset3D = keyof typeof engineeringPresets
 export const presets3D = ['cantilever3d', 'boltBracket3d', 'archBridge3d', 'lBracket3d',

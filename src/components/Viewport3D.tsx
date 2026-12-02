@@ -179,7 +179,7 @@ function createViewportBackend(canvas: HTMLCanvasElement) {
 // Times GPU work when EXT_disjoint_timer_query_webgl2 is available. Results
 // are polled for a few frames only while a query is pending, so an idle
 // viewport schedules no animation frames.
-function createGpuTimer(renderer: WebGLRenderer | undefined) {
+export function createGpuTimer(renderer: Pick<WebGLRenderer, 'getContext'> | undefined) {
   let gl: WebGL2RenderingContext | undefined
   let extension: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null
   try {
@@ -190,27 +190,40 @@ function createGpuTimer(renderer: WebGLRenderer | undefined) {
   }
   let pending: { query: WebGLQuery; done: (ms: number) => void } | undefined
   let poll = 0
+  let polls = 0
+  const maxPolls = 30
+  function abandon() {
+    if (pending && gl) {
+      try { gl.deleteQuery(pending.query) } catch { /* context already gone */ }
+    }
+    pending = undefined
+    polls = 0
+  }
   function check() {
     poll = 0
     if (!gl || !extension || !pending) return
-    const available = gl.getQueryParameter(pending.query, gl.QUERY_RESULT_AVAILABLE) as boolean
-    const disjoint = gl.getParameter(extension.GPU_DISJOINT_EXT) as boolean
+    // A lost context answers every query with null; stop instead of spinning RAF.
+    if (gl.isContextLost()) { abandon(); return }
+    const available = gl.getQueryParameter(pending.query, gl.QUERY_RESULT_AVAILABLE) as boolean | null
+    const disjoint = gl.getParameter(extension.GPU_DISJOINT_EXT) as boolean | null
+    if (available === null || disjoint === null) { abandon(); return }
     if (!available && !disjoint) {
+      if (++polls >= maxPolls) { abandon(); return }
       poll = requestAnimationFrame(check)
       return
     }
     if (available && !disjoint) pending.done(Number(gl.getQueryParameter(pending.query, gl.QUERY_RESULT)) / 1e6)
-    gl.deleteQuery(pending.query)
-    pending = undefined
+    abandon()
   }
   return {
     measure(draw: () => void, done: (ms: number) => void) {
-      if (!gl || !extension || pending) { draw(); return }
+      if (!gl || !extension || pending || gl.isContextLost()) { draw(); return }
       const query = gl.createQuery()
       if (!query) { draw(); return }
       gl.beginQuery(extension.TIME_ELAPSED_EXT, query)
       try { draw() } finally { gl.endQuery(extension.TIME_ELAPSED_EXT) }
       pending = { query, done }
+      polls = 0
       poll = requestAnimationFrame(check)
     },
     dispose() {

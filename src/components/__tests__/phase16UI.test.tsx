@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import { dictionaries, languages, type Message } from '../../i18n/dictionaries'
 import { cellSize, elementCount, type Grid3D } from '../../solver3d/types3d'
-import { presetLoadCaseCount3D, presetStudioGrid3D, skeletalMinFilterMm3D } from '../../solver3d/presets3d'
+import { presets3D, presetLoadCaseCount3D, presetStudioGrid3D, resolutions3D, skeletalMinFilterMm3D, studioTier3D } from '../../solver3d/presets3d'
 import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D, { branchingAlphaMax3D, estimateEtaMs, formatEta3D, prolongDisplayDensity3D, studioMemoryGate3D } from '../Workbench3D'
 import * as implicitWorker from '../implicitWorker3D'
@@ -261,4 +261,41 @@ it.each(languages)('translates every Phase 16 key with a distinct %s tooltip', l
   for (const key of ['studioNote3d', 'studioBlocked3d'] as const) for (const token of ['{need}', '{budget}']) expect(messages[key]).toContain(token)
   expect(messages.studioBlocked3d).toContain('{ram}')
   expect(messages.strutBelowPrintable3d).toContain('{min}')
+})
+
+it('imports CAD at the Ultra grid instead of an undefined tier while Studio is selected', () => {
+  setDeviceMemory(16)
+  mountImplicit()
+  select('#implicit-quality-3d', String(studioTier3D))
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-quality-3d')!.value).toBe(String(studioTier3D))
+  const input = mount.querySelector<HTMLInputElement>('input[type="file"]')!
+  const file = new File(['solid x\nendsolid x'], 'part.stl')
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  const before = ManualWorker.instances.length
+  act(() => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+  const importer = ManualWorker.instances.slice(before).at(-1)!
+  const request = importer.postMessage.mock.calls[0][0] as unknown as { tier: unknown, adaptive: boolean }
+  expect(request.adaptive).toBe(false)
+  expect(request.tier).toBeDefined()
+  expect(request.tier).toBe(resolutions3D[resolutions3D.length - 1])
+  expect(mount.querySelector('[role="alert"]')).toBeNull()
+})
+
+it('steps a selected Studio tier down to Ultra when a preset change pushes it over the memory budget', () => {
+  const need = (preset: typeof presets3D[number]) => studioMemoryGate3D(presetStudioGrid3D(preset), 'hex8', 4).needMb
+  const sorted = [...presets3D].sort((a, b) => need(a) - need(b))
+  const small = sorted[0], large = sorted.at(-1)!
+  expect(need(small)).toBeLessThan(need(large))
+  // Budget (35 % of the RAM) lies between the two presets' estimates.
+  setDeviceMemory((need(small) + need(large)) / 2 / 1024 / 0.35)
+  mountImplicit()
+  select('#implicit-preset-3d', small)
+  select('#implicit-quality-3d', String(studioTier3D))
+  const tier = () => mount.querySelector<HTMLSelectElement>('#implicit-quality-3d')!
+  expect(tier().value).toBe(String(studioTier3D))
+  expect(tier().options[studioTier3D].disabled).toBe(false)
+  select('#implicit-preset-3d', large)
+  expect(tier().options[studioTier3D].disabled).toBe(true)
+  expect(tier().value).toBe(String(studioTier3D - 1))
+  expect(mount.querySelector('#implicit-studio-note-3d')?.textContent).toContain('Studio is unavailable')
 })
