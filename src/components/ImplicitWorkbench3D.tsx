@@ -4,7 +4,7 @@ import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
 import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalMinFilterMm3D, studioTier3D,
   type Preset3D } from '../solver3d/presets3d'
-import { isSolidImplicit, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { isSolidImplicit, shellInfillLimits, shellInfillWalls, usesSkeletalSolver, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
 import Workbench3D, { BoneBranching3D, implicitFinishes3D, implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
   renderQualities3D, StressLimit3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
@@ -15,7 +15,9 @@ const styles = [
   ['skeletalBionic', 'hint3dSkeletalBionic'],
   ['organicBionic', 'hint3dLiquidLevelSet'],
   ['tpmsLattice', 'hint3dImplicitType'],
+  ['shellInfill', 'hint3dShellInfill'],
 ] as const
+const latticeOptions = [['gyroid', 'gyroid3d'], ['diamond', 'diamond3d'], ['schwarzP', 'schwarzP3d'], ['lidinoid', 'lidinoid3d']] as const
 
 export default function ImplicitWorkbench3D(props: WorkbenchProps) {
   return <Workbench3D {...props} implicitSetup={ImplicitSetup3D} />
@@ -27,8 +29,10 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
   branching, stressLimit, fill, frame, threshold, setThreshold, status,
   geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
   const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
-  const organic = isSolidImplicit(settings.style)
-  const skeletal = settings.style === 'skeletalBionic'
+  // Shell + TPMS runs the skeletal solve and shows the solid-style controls, plus its own lattice section.
+  const infill = settings.style === 'shellInfill'
+  const organic = isSolidImplicit(settings.style) || infill
+  const skeletal = usesSkeletalSolver(settings.style)
   const liquid = settings.style === 'organicBionic'
   const filterMm = filterRadius * Math.min(...cellSize(grid))
   // The cone radius is the thinnest member the filter can produce; warn below 1.2 x the smallest printable strut.
@@ -40,7 +44,9 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
   const size = [grid.widthMm, grid.heightMm, grid.depthMm]
   const metrics = frame?.metrics
   const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
-  const mass = organic ? metrics?.mass ?? estimate : estimate
+  const mass = organic && !infill ? metrics?.mass ?? estimate : estimate
+  const saved = metrics && mass !== undefined ? metrics.initialMass - mass : undefined
+  const savedPercent = infill ? saved !== undefined && metrics?.initialMass ? 100 * saved / metrics.initialMass : undefined : metrics?.saved
   const safety = metrics?.safetyFactor
   return <>
     <section className="implicit-shape-3d">
@@ -160,14 +166,16 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
     </section>
     {!organic && <ImplicitControls3D settings={settings} change={change}
       span={Math.max(...size)} fill={fill} threshold={threshold} setThreshold={setThreshold} />}
+    {infill && <ShellInfillControls3D settings={settings} change={change} />}
     <section className="implicit-engineering-3d">
         <h3>{t('engineering')}</h3>
         <dl>
-          <div><dt><Tooltip message={organic ? 'hint3dOrganicMass' : 'hint3dImplicitMass'} info={t('currentMass3d')}>{t('currentMass3d')}</Tooltip></dt>
+          <div><dt><Tooltip message={infill ? 'hint3dShellInfillMass' : organic ? 'hint3dOrganicMass' : 'hint3dImplicitMass'}
+            info={t('currentMass3d')}>{t('currentMass3d')}</Tooltip></dt>
             <dd>{significant(mass)} {t('g')}</dd></div>
           {organic && <>
             <div><dt><Tooltip message="tipMass" info={t('mass')}>{t('mass')}</Tooltip></dt>
-              <dd>{significant(metrics && metrics.initialMass - metrics.mass)} {t('g')} · {fixed(metrics?.saved, 1)}%</dd></div>
+              <dd>{significant(saved)} {t('g')} · {fixed(savedPercent, 1)}%</dd></div>
             <div><dt><Tooltip message="tipVolume" info={t('volume')}>{t('volume')}</Tooltip></dt>
               <dd>{fixed(fill === undefined ? undefined : fill * 100, 1)}%</dd></div>
             <div><dt><Tooltip message="tipCompliance" info={t('compliance')}>{t('compliance')}</Tooltip></dt>
@@ -183,6 +191,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
           {organic && <div><dt><Tooltip message="hint3dOrganicP95" info={t('p95Safety')}>{t('p95Safety')}</Tooltip></dt>
             <dd>{significant(metrics?.p95SafetyFactor)}</dd></div>}
         </dl>
+        {infill && <p className="hint" id="shell-infill-note-3d">{t('shellInfillNote3d')}</p>}
         {metrics?.peakNearBoundary && <PeakBoundaryBadge />}
         <StressConstraintStatus status={frame?.stressConstraint} />
         {status}
@@ -247,5 +256,62 @@ function ImplicitControls3D({ settings, change, span, fill, threshold, setThresh
         style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1,
       }).format(fill)}</output>
     </div>
+  </section>
+}
+
+/** Shell + TPMS controls: skin thickness, lattice type, cell size, grading and baseline infill density. */
+function ShellInfillControls3D({ settings, change }: { settings: ImplicitSettings; change: (settings: ImplicitSettings) => void }) {
+  const { t, number, length, lengthLabel, lengthUnit } = useTranslation()
+  const walls = shellInfillWalls(settings)
+  const percent = Math.round(100 * walls.baseFraction)
+  const lengths = [
+    ['shellThicknessMm', 'shellThickness3d', 'hint3dShellThickness', ...shellInfillLimits.skinMm],
+    ['cellSizeMm', 'implicitCell3d', 'hint3dImplicitCell', shellInfillLimits.cellMm[0], shellInfillLimits.cellMm[1]],
+  ] as const
+  const slider = ([key, label, hint, low, high]: typeof lengths[number]) => {
+    const min = Math.min(low, settings[key]), max = Math.max(high, settings[key])
+    return <div key={key} className="field-3d">
+      <div className="parameter-label">
+        <Tooltip message={hint} info={t(label)}><label htmlFor={`shell-infill-${key}-3d`}>{t(label)}</label></Tooltip>
+        <output>{length(settings[key])} {lengthLabel}</output>
+      </div>
+      <input id={`shell-infill-${key}-3d`} type="range" min={fromMillimeters(min, lengthUnit)} max={fromMillimeters(max, lengthUnit)} step="any"
+        value={fromMillimeters(settings[key], lengthUnit)} aria-valuetext={`${length(settings[key])} ${lengthLabel}`}
+        onChange={event => {
+          const value = toMillimeters(event.target.valueAsNumber, lengthUnit)
+          if (Number.isFinite(value)) change({ ...settings, [key]: Math.min(max, Math.max(min, value)) })
+        }} />
+    </div>
+  }
+  return <section className="implicit-controls-3d shell-infill-3d" aria-labelledby="shell-infill-title-3d">
+    <h3 id="shell-infill-title-3d">{t('shellInfillControls3d')}</h3>
+    {slider(lengths[0])}
+    <LabeledControl id="shell-infill-lattice-3d" name={t('implicitType3d')} tip="hint3dImplicitType">
+      <select id="shell-infill-lattice-3d" value={settings.lattice}
+        onChange={event => change({ ...settings, lattice: event.target.value as ImplicitSettings['lattice'] })}>
+        {latticeOptions.map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
+      </select>
+    </LabeledControl>
+    {slider(lengths[1])}
+    <LabeledControl id="shell-infill-grading-3d" name={t('infillGrading3d')} tip="hint3dInfillGrading">
+      <select id="shell-infill-grading-3d" value={settings.driver === 'stress' ? 'stress' : 'uniform'}
+        onChange={event => change({ ...settings, driver: event.target.value === 'stress' ? 'stress' : 'uniform' })}>
+        <option value="stress">{t('infillStressDriven3d')}</option>
+        <option value="uniform">{t('uniform3d')}</option>
+      </select>
+    </LabeledControl>
+    <div className="field-3d">
+      <div className="parameter-label">
+        <Tooltip message="hint3dInfillDensity" info={t('infillDensity3d')}><label htmlFor="shell-infill-density-3d">{t('infillDensity3d')}</label></Tooltip>
+        <output>{number(percent)}%</output>
+      </div>
+      <input id="shell-infill-density-3d" type="range" min={100 * shellInfillLimits.infill[0]} max={100 * shellInfillLimits.infill[1]} step={1}
+        value={percent} aria-valuetext={`${number(percent)}%`}
+        onChange={event => change({ ...settings, infillDensity: event.target.valueAsNumber / 100 })} />
+    </div>
+    <Tooltip message="hint3dInfillWalls">
+      <output className="hint shell-infill-walls-3d" aria-live="polite">{t('infillWalls3d')
+        .replace('{min}', length(walls.minWallMm)).replace('{max}', length(walls.maxWallMm)).replace('{unit}', lengthLabel)}</output>
+    </Tooltip>
   </section>
 }

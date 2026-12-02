@@ -12,8 +12,8 @@ import {
 } from '../solver3d/design3d'
 import { export3mf3D, exportObj3D, exportStl3D } from '../solver3d/export3d'
 import { implicitExportResolutions, type ImplicitExportFormat, type ImplicitExportResolution, type ImplicitExportResult } from '../solver3d/implicitExport'
-import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, isSolidImplicit, skeletalImplicitThreshold,
-  type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, isSolidImplicit, shellInfillDefaults, skeletalImplicitThreshold,
+  usesSkeletalSolver, type ImplicitFieldInput, type ImplicitSettings, type ImplicitStyle } from '../solver3d/implicitSdf'
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
 import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
@@ -53,8 +53,10 @@ export const symmetryLabels3D = {
   xzDiag: 'mirrorXZDiag3d',
 } as const
 export const implicitStyleLabels3D = {
-  skeletalBionic: 'skeletalBionic3d', organicBionic: 'organicBionic3d', tpmsLattice: 'tpmsLattice3d',
-} as const
+  skeletalBionic: 'skeletalBionic3d', organicBionic: 'organicBionic3d', tpmsLattice: 'tpmsLattice3d', shellInfill: 'shellInfill3d',
+} as const satisfies Record<ImplicitStyle, string>
+/** Lattice fields shared by the TPMS and Shell + TPMS styles; each style remembers its own values. */
+const latticeFields3D = ['lattice', 'driver', 'cellSizeMm', 'shellThicknessMm', 'infillDensity'] as const
 export const materialIds = Object.keys(materials) as MaterialId[]
 export const implicitFinishes3D = [
   ['titanium', 'liquidTitanium3d'], ['blastedTitanium', 'blastedTitanium3d'], ['aluminum', 'aluminum3d'],
@@ -348,8 +350,9 @@ function ExportDialog3D(props: ExportDialogProps) {
     <p className="contour-summary" aria-live="polite">{status}</p>
     {(surface || assets) && !triangles && <p className="hint">{t('noMaterial')} {!implicit && t('helpThreshold')}</p>}
     {(exportError || issue || (triangles > 0 && (!valid?.obj || !valid?.stl))) &&
-      <p className="error" role="alert">{t(issue && issue.reason === 'triangle-budget' ?
-        implicit ? 'implicitBudget3dError' : 'cadBudget3dError' : implicit ? 'implicitMeshError3d' : 'meshError3d')}</p>}
+      <p className="error" role="alert">{t(issue && issue.reason === 'triangle-budget' ? implicit
+        ? props.style === 'shellInfill' ? 'shellInfillBudget3dError' : 'implicitBudget3dError' : 'cadBudget3dError'
+        : implicit ? 'implicitMeshError3d' : 'meshError3d')}</p>}
     <div className="action-row export-actions">
       <Tooltip message="hint3dStl"><button type="button" className="tool-button" disabled={!canStl} onClick={() => save('stl')}>{t('download').replace('{format}', '.STL')}</button></Tooltip>
       <Tooltip message="hint3dObj"><button type="button" className="tool-button" disabled={!canObj} onClick={() => save('obj')}>{t('download').replace('{format}', '.OBJ')}</button></Tooltip>
@@ -397,6 +400,8 @@ export type ImplicitSetupProps = {
   status: ReactNode
 }
 
+const initialImplicitSettings3D: ImplicitSettings = { ...defaultImplicitSettings, style: 'skeletalBionic', composition: 'carvedLattice' }
+
 export default function Workbench3D({ active, header, solverBlocked, onSolverBusyChange, implicitSetup: ImplicitSetup }: WorkbenchProps & {
   implicitSetup?: ComponentType<ImplicitSetupProps>
 }) {
@@ -443,9 +448,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [error, setError] = useState<{ issue: ProblemIssue3D | 'workerError'; relativeResidual?: number; recoverable?: boolean }>()
   const [mode, setMode] = useState<ViewMode3D>('auto')
   const [exportOpen, setExportOpen] = useState(false)
-  const [implicitSettings, setImplicitSettings] = useState<ImplicitSettings>({
-    ...defaultImplicitSettings, style: 'skeletalBionic', composition: 'carvedLattice',
-  })
+  const [implicitSettings, setImplicitSettings] = useState<ImplicitSettings>(initialImplicitSettings3D)
+  const latticeMemory = useRef<Partial<Record<ImplicitStyle, Partial<ImplicitSettings>>>>({})
   const [surfaceTension, setSurfaceTension] = useState(defaultSurfaceTension3D)
   const [implicitColor, setImplicitColor] = useState<ImplicitColorMode>('titanium')
   const [renderQuality, setRenderQuality] = useState<RenderQuality3D>('auto')
@@ -468,6 +472,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const stateRef = useRef<RunState>('ready')
   const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
   const [sections, setSections] = useState([1, 1, 1])
+  // Half height crosses the aerospace bracket's paired ribs. Half depth runs between them.
+  const cutawaySections = !imported && preset === 'aeroBracket' ? [1, 0.5, 1] : [1, 1, 0.5]
+  const cutaway = sections.every((value, axis) => value === cutawaySections[axis])
   const [settings, setSettings] = useState<SurfaceSettings>({ threshold: ImplicitSetup ? defaultImplicitThreshold : 0.5, smoothing: 4 })
   const worker = useRef<Worker | null>(null)
   const previewRequest = useRef(0)
@@ -493,7 +500,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     ? domainDensity.reduce((total, bit) => total + bit, 0) / domainDensity.length : 1, [domainDensity])
   const showImportedDomain = !!imported && (tool !== 'orbit' || (!frame && (!!ImplicitSetup || mode === 'auto')))
   const organic = !!ImplicitSetup && isSolidImplicit(implicitSettings.style)
-  const skeletal = !!ImplicitSetup && implicitSettings.style === 'skeletalBionic'
+  // Skeletal Bionic and Shell + TPMS share the skeletal SIMP solve and its field.
+  const skeletal = !!ImplicitSetup && usesSkeletalSolver(implicitSettings.style)
   const liquid = !!ImplicitSetup && implicitSettings.style === 'organicBionic'
   const levelSet = useMemo(() => liquid ? { surfaceTension } : undefined, [liquid, surfaceTension])
   const mountingFace = !imported && preset === 'boltBracket3d'
@@ -985,9 +993,19 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }
   function changeMaterial(value: MaterialId) { clearRun(); setMaterial(value) }
   function changeImplicit(next: ImplicitSettings) {
-    if (next.style !== implicitSettings.style) {
+    const previous = implicitSettings.style
+    if (next.style !== previous) {
+      // The TPMS and Shell + TPMS styles keep their own lattice, cell, grading and shell values.
+      const latticeOf = (source: ImplicitSettings) =>
+        Object.fromEntries(latticeFields3D.map(key => [key, source[key]])) as Partial<ImplicitSettings>
+      if (previous) latticeMemory.current[previous] = latticeOf(implicitSettings)
+      const remembered = next.style && latticeMemory.current[next.style]
+      next = { ...next, ...(remembered ?? (next.style === 'shellInfill' ? shellInfillDefaults : latticeOf(initialImplicitSettings3D))) }
+    }
+    // Skeletal Bionic <-> Shell + TPMS: the same solve and field, so the run (frame, stress, density) is kept.
+    if (next.style !== previous && !(usesSkeletalSolver(previous) && usesSkeletalSolver(next.style))) {
       clearRun()
-      const useSimp = next.style === 'skeletalBionic'
+      const useSimp = usesSkeletalSolver(next.style)
       setRminManual(false)
       // Bone branching and the stress limit exist only for skeletal runs; leaving them must not leave either switch armed.
       if (!useSimp) {
@@ -1050,8 +1068,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     }
   }
 
-  // Verify the part the user sees: the skeletal SDF iso-level, the liquid zero level set (0.5),
-  // or the FEM/TPMS density threshold (A2 review F6).
+  // Re-FEA uses the solver's solid topology for both skeletal styles, at their shared iso-level.
   const verifyThreshold = !ImplicitSetup ? settings.threshold : skeletal ? skeletalImplicitThreshold : liquid ? 0.5 : settings.threshold
   const canVerify = !!frame && (state === 'paused' || state === 'complete') && !verifying && !solverBlocked
   function verify() {
@@ -1220,7 +1237,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             importControls={importControls} importedName={imported?.source.name} importing={importing}
             surfaceTension={surfaceTension} changeSurfaceTension={value => { reset(); setSurfaceTension(value) }} />
           <section>
-            <h3>{t('sections3d')}</h3>
+            <div className="section-header-3d">
+              <h3>{t('sections3d')}</h3>
+              <Tooltip message="hint3dSectionCutaway"><button type="button" className="tool-button section-cutaway-3d"
+                aria-pressed={cutaway} onClick={() => setSections(cutaway ? [1, 1, 1] : cutawaySections)}>
+                {t('sectionCutaway3d')}</button></Tooltip>
+            </div>
             <SectionPlanes3D sections={sections} setSections={setSections} grid={grid} />
           </section>
         </> : <>

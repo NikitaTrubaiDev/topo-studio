@@ -2,7 +2,8 @@
   BackSide, BoxGeometry, Color, Data3DTexture, FloatType, FrontSide, GLSL3, MathUtils, Matrix4, Mesh, PlaneGeometry,
   RedFormat, RGBAFormat, ShaderMaterial, Vector2, Vector3, Vector4, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
-import { createImplicitEvaluator, implicitSkinThickness, isSolidImplicit, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { createImplicitEvaluator, implicitSkinThickness, isSolidImplicit, shellInfillWalls, tpmsCurvature, tpmsGradientFloor, tpmsTypes,
+  type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { studioLightingGlsl } from './studioLighting'
 
 /** Surface finish of the implicit view. Titanium, bone and stress keep their Phase 15 meaning. */
@@ -17,7 +18,8 @@ export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568'
 const marchSteps = 768
 const analyticalCapacity = 16
 const hitEpsilon = (field: ImplicitField, settings: ImplicitSettings) =>
-  Math.min(isSolidImplicit(settings.style) ? Infinity : settings.minWallMm * 0.025,
+  Math.min(isSolidImplicit(settings.style) ? Infinity
+    : (settings.style === 'shellInfill' ? shellInfillWalls(settings).minWallMm : settings.minWallMm) * 0.025,
     Math.max(...field.size) * 0.000045, field.analyticalFeatures?.length ? 0.002 : Infinity)
 
 const vertexShader = `
@@ -64,6 +66,7 @@ uniform bool usesTopology;
 uniform bool hasSolid;
 uniform bool hasVoid;
 uniform bool organicBionic;
+uniform bool shellInfill;
 uniform float organicPitch;
 uniform vec3 stressPalette[5];
 uniform int featureCount;
@@ -115,6 +118,13 @@ float composeAnalytical(vec3 p, float phi) {
   return max(smin(phi, distance.x, blendMm), -distance.y);
 }
 
+// Shell + TPMS: passive bosses, analytical solids and bores, voxel cutouts. Monotone in the material.
+float infillFinish(float material, vec2 hardware, float boss, float cutout) {
+  if (hasSolid) material = smin(material, boss, blendMm);
+  material = max(smin(material, hardware.x, blendMm), -hardware.y);
+  return hasVoid ? max(material, cutout) : material;
+}
+
 vec4 tpms(vec3 p) {
   vec3 s = sin(p);
   vec3 c = cos(p);
@@ -163,11 +173,13 @@ vec4 sampleField(highp sampler3D textureData, FieldTaps taps) {
   return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
 }
 
-float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps) {
+// bounds: Shell + TPMS lower (body replaced by the topology) and upper (body replaced by +1e20) bounds.
+float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float norm, out vec3 caps, out vec2 bounds) {
   FieldTaps taps = fieldTaps(p);
-  vec4 field = (organicBionic || driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
+  vec4 field = (organicBionic || shellInfill || driver != 2 || usesTopology || hasSolid) ? sampleField(fieldTexture, taps) : vec4(0.0);
   float cutout = hasVoid ? -sampleField(voidTexture, taps).r : 0.0;
   caps = vec3(field.a, cutout, field.b);
+  bounds = vec2(0.0);
   distance = 0.0;
   norm = 1.0;
   float phi = field.a;
@@ -176,12 +188,24 @@ float materialSdf(vec3 p, float domain, vec4 raw, out float distance, out float 
     norm = max(length(raw.yzw), ${tpmsGradientFloor});
     distance = abs(raw.x) / (wave * norm);
     phi = distance - 0.5 * mix(minWall, maxWall, grade);
-    if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
-    if (usesTopology) phi = max(phi, field.a);
+    if (shellInfill) {
+      // Skin of the outer boundary (topology, box, bores, cutouts) filleted onto the stress-graded sheet,
+      // inside the topology (createShellInfillEvaluator).
+      vec2 hardware = analyticalDistances(p);
+      float outer = max(max(field.a, domain), max(-hardware.y, hasVoid ? cutout : -1e20));
+      phi = max(field.a, smin(-outer - skinMm, phi, blendMm));
+      bounds = vec2(infillFinish(field.a, hardware, field.b, cutout), infillFinish(1e20, hardware, field.b, cutout));
+      phi = infillFinish(phi, hardware, field.b, cutout);
+    } else {
+      if (skinMm > 0.0) phi = smin(phi, -(usesTopology ? max(field.a, domain) : domain) - skinMm, blendMm);
+      if (usesTopology) phi = max(phi, field.a);
+    }
   }
-  if (hasSolid) phi = smin(phi, field.b, blendMm);
-  phi = composeAnalytical(p, phi);
-  if (hasVoid) phi = organicBionic ? max(phi, cutout) : smax(phi, cutout, blendMm);
+  if (!shellInfill) {
+    if (hasSolid) phi = smin(phi, field.b, blendMm);
+    phi = composeAnalytical(p, phi);
+    if (hasVoid) phi = organicBionic ? max(phi, cutout) : smax(phi, cutout, blendMm);
+  }
   return phi;
 }
 
@@ -189,7 +213,8 @@ float sceneSdf(vec3 p) {
   float domain = sdBox(p, vec3(0.0), domainSize);
   float distance, norm;
   vec3 caps;
-  return max(domain, materialSdf(p, domain, implicitRaw(p), distance, norm, caps));
+  vec2 bounds;
+  return max(domain, materialSdf(p, domain, implicitRaw(p), distance, norm, caps, bounds));
 }
 
 float boxInterior(vec3 p) {
@@ -200,7 +225,8 @@ float boxInterior(vec3 p) {
 float refineMaterial(vec3 p) {
   float distance, norm;
   vec3 caps;
-  return materialSdf(p, boxInterior(p), implicitRaw(p), distance, norm, caps);
+  vec2 bounds;
+  return materialSdf(p, boxInterior(p), implicitRaw(p), distance, norm, caps, bounds);
 }
 
 vec3 calcNormal(vec3 p) {
@@ -212,6 +238,9 @@ vec3 calcNormal(vec3 p) {
   // Half a texel of the current field hides trilinear facets without smearing fillets.
   float e = organicBionic && min(hardware.x, hardware.y) > 0.2 * organicPitch
     ? max(2.0 * epsilon, 0.5 * organicPitch) : 2.0 * epsilon;
+  // Shell + TPMS: only the outer skin face is smoothed this way; lattice sheets keep a sharp normal.
+  if (shellInfill && min(hardware.x, hardware.y) > 0.2 * organicPitch && sampleField(fieldTexture, fieldTaps(p)).a > -0.5 * skinMm)
+    e = max(e, min(0.5 * organicPitch, 0.25 * skinMm));
   return a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
     + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d);
 }
@@ -403,7 +432,8 @@ void main() {
     vec4 raw = implicitRaw(at);
     float distance, norm;
     vec3 caps;
-    float phi = materialSdf(at, boxInterior(at), raw, distance, norm, caps);
+    vec2 bounds;
+    float phi = materialSdf(at, boxInterior(at), raw, distance, norm, caps, bounds);
     bool inside = phi < 0.0;
     // Filtering and shader arithmetic have finite precision. Recover a
     // bracket if quantization moves the sampled value across the zero set.
@@ -446,7 +476,9 @@ void main() {
       clear = max(clear, min(outside, awayFromBoss));
     }
     if (!organicBionic && hasVoid) clear = max(clear, caps.y / max(voidSlope, 1e-20));
-    if (featureCount == 0 && !organicBionic && hasSolid && phi < 0.0) {
+    // Shell + TPMS: the hardware composition of the topology bounds the material below, that of +1e20 above.
+    if (shellInfill) clear = max(clear, (phi > 0.0 ? bounds.x : -bounds.y) / max(otherSlope, 1e-20));
+    if (featureCount == 0 && !organicBionic && !shellInfill && hasSolid && phi < 0.0) {
       float margin = hasVoid ? 0.25 * blendMm : 0.0;
       float bossStep = (-caps.z - margin) / max(solidSlope, 1e-20);
       float cutStep = hasVoid ? (-caps.y - margin) / max(voidSlope, 1e-20) : 1e30;
@@ -653,7 +685,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     skinMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
     usesTopology: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
     stressPalette: { value: implicitStressPalette },
-    organicBionic: { value: false }, organicPitch: { value: 0 },
+    organicBionic: { value: false }, shellInfill: { value: false }, organicPitch: { value: 0 },
     featureCount: { value: 0 }, finish: { value: 0 }, studio: { value: true }, softShadows: { value: true }, pixelAngle: { value: 0 },
     featureA: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
     featureB: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
@@ -749,9 +781,10 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
       uniforms.wave.value = 2 * Math.PI / settings.cellSizeMm
       uniforms.curvature.value = tpmsCurvature[settings.lattice] * uniforms.wave.value
       uniforms.cellSizeMm.value = settings.cellSizeMm
-      uniforms.minWall.value = settings.minWallMm
-      uniforms.maxWall.value = settings.maxWallMm
       const organic = isSolidImplicit(settings.style)
+      const infill = settings.style === 'shellInfill' ? shellInfillWalls(settings) : undefined
+      uniforms.minWall.value = infill?.minWallMm ?? settings.minWallMm
+      uniforms.maxWall.value = infill?.maxWallMm ?? settings.maxWallMm
       const features = next.analyticalFeatures ?? []
       if (features.length > analyticalCapacity) throw new RangeError('Analytical feature budget exceeded')
       uniforms.featureCount.value = features.length
@@ -766,20 +799,22 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
         }
       })
       uniforms.organicBionic.value = organic
+      uniforms.shellInfill.value = !!infill
       uniforms.organicPitch.value = Math.min(...next.size.map((span, axis) => span / next.dimensions[axis]))
-      uniforms.skinMm.value = organic ? 0 : implicitSkinThickness(settings)
+      uniforms.skinMm.value = organic ? 0 : infill ? infill.skinMm : implicitSkinThickness(settings)
       uniforms.blendMm.value = settings.blendMm
       uniforms.epsilon.value = hitEpsilon(next, settings)
       uniforms.lattice.value = tpmsTypes.indexOf(settings.lattice)
-      const usesTopology = organic || settings.composition !== 'gradedLattice'
-      const wallRange = 0.5 * (settings.maxWallMm - settings.minWallMm)
-      const driver = wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
+      const usesTopology = organic || (!infill && settings.composition !== 'gradedLattice')
+      const wallRange = 0.5 * (uniforms.maxWall.value - uniforms.minWall.value)
+      const driver = infill ? (infill.graded ? 1 : 2)
+        : wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
       uniforms.driver.value = driver
       uniforms.usesTopology.value = usesTopology
       uniforms.finish.value = Math.max(0, implicitColorModes.indexOf(color))
       uniforms.gradeSlopes.value.set(...(driver < 2 ? next.slopes[driver] : next.slopes[0])).multiplyScalar(driver < 2 ? wallRange : 0)
       uniforms.solidSlopes.value.set(...next.slopes[2]).multiplyScalar(Number(next.hasSolid))
-      uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(usesTopology))
+      uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(usesTopology || !!infill))
       uniforms.voidSlopes.value.set(...next.slopes[4])
     },
   }

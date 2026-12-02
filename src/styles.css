@@ -500,3 +500,13 @@ output { color: var(--accent); font: 11px var(--mono); white-space: nowrap; }
 .stress-continue-3d p { margin: 0; font-size: 11px; }
 .continue-stress-3d { justify-self: start; border-color: #4a857e; color: var(--accent); background: #1c3439; }
 .continue-stress-3d:disabled { opacity: 0.5; }
+
+/* Phase 18: four topology styles in a 2 x 2 grid, the one-click section cutaway and the Shell + TPMS panel. */
+.implicit-style-3d { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.section-header-3d { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; }
+.section-header-3d .section-cutaway-3d { padding: 4px 8px; font-size: 12px; white-space: normal; }
+.section-cutaway-3d[aria-pressed="true"] { background: #263941; border-color: #3d5960; color: var(--accent); }
+.shell-infill-walls-3d { display: block; font-variant-numeric: tabular-nums; }
+@media (min-width: 1025px) and (max-width: 1360px) {
+  .app-header { column-gap: 10px; }
+}

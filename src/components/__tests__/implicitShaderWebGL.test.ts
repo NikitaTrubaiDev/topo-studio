@@ -4,7 +4,8 @@ import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Matrix4, Plane, Raycaster, Vector3, type Vector4 } from 'three'
 import { expect, it } from 'vitest'
-import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, sdBox, tpmsTypes, type Point3 } from '../../solver3d/implicitSdf'
+import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, sdBox, shellInfillDefaults, tpmsTypes, type ImplicitSettings,
+  type Point3 } from '../../solver3d/implicitSdf'
 import { elementIndex, type AnalyticalFeature3D } from '../../solver3d/types3d'
 import { implicitColorModes, makeImplicitPicker, makeImplicitRaymarch } from '../implicitShader'
 
@@ -56,7 +57,7 @@ type ShaderRay = {
 }
 
 // Serialized into the local browser fixture. It deliberately uses only browser globals.
-function renderRays(fragment: string, production: string, rays: ShaderRay[], dimensions: Point3, rgba: number[], cutouts: number[]) {
+function renderRays(fragment: string, production: string | null, rays: ShaderRay[], dimensions: Point3, rgba: number[], cutouts: number[]) {
   const output = document.querySelector('#result')!
   try {
     const canvas = document.createElement('canvas')
@@ -83,10 +84,12 @@ function renderRays(fragment: string, production: string, rays: ShaderRay[], dim
       if (log || !gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(log || 'Shader linking failed')
       return program
     }
-    gl.deleteProgram(link(production))
+    if (production) gl.deleteProgram(link(production))
     const program = link(fragment)
     gl.useProgram(program)
     gl.disable(gl.DITHER)
+    // A discarded ray reads as NaN rather than a valid float of zero.
+    gl.clearColor(0, 0, 192 / 255, 127 / 255)
     const uniform = (name: string) => gl.getUniformLocation(program, name)
     for (const [unit, name, internal, format, data] of [
       [0, 'fieldTexture', gl.RGBA16F, gl.RGBA, rgba], [1, 'voidTexture', gl.R16F, gl.RED, cutouts],
@@ -100,7 +103,7 @@ function renderRays(fragment: string, production: string, rays: ShaderRay[], dim
         gl.texParameteri(gl.TEXTURE_3D, wrap, gl.CLAMP_TO_EDGE)
       gl.uniform1i(uniform(name), unit)
     }
-    const bytes = new Uint8Array(4)
+    const bytes = new Uint8Array(4), value = new DataView(bytes.buffer)
     const hits = rays.map(({ origin, target, section, viewForward: [x, y, z], floats, ints, vectors, featureUniforms }) => {
       for (const [name, value] of floats) gl.uniform1f(uniform(name), value)
       for (const [name, value] of ints) gl.uniform1i(uniform(name), value)
@@ -116,7 +119,7 @@ function renderRays(fragment: string, production: string, rays: ShaderRay[], dim
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
       const error = gl.getError()
       if (error) throw Error('GL error ' + error)
-      return new DataView(bytes.buffer).getFloat32(0, true) || null
+      return value.getFloat32(0, true)
     })
     output.textContent = JSON.stringify({ hits })
   } catch (error) { output.textContent = String(error) }
@@ -131,11 +134,33 @@ const browser = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/ch
 const backends: [string, string[]][] = [['SwiftShader', ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']]]
 if (process.platform === 'win32') backends.push(['Direct3D 11', ['--enable-gpu', '--use-angle=d3d11', '--ignore-gpu-blocklist']])
 
-const shaderModes = backends.flatMap(([backend, flags]) => ['carved', 'organic', 'analytical'].map(mode =>
+const shaderModes = backends.flatMap(([backend, flags]) => ['carved', 'organic', 'analytical', 'shellInfill'].map(mode =>
   [backend, mode, flags] as const))
 
+// Shell + TPMS: a converged skeletal beam (radius 17 mm along x) with a passive end block, a voxel cutout,
+// an analytical boss and bore, and a von Mises stress rising along x.
+const infillGrid = { nelx: 8, nely: 8, nelz: 8, widthMm: 48, heightMm: 48, depthMm: 48 }
+const infillSolid = new Uint8Array(512), infillVoid = new Uint8Array(512)
+for (let y = 2; y < 6; y++) for (let z = 2; z < 6; z++) infillSolid[elementIndex(infillGrid, 7, y, z)] = 1
+for (let x = 3; x < 5; x++) infillVoid[elementIndex(infillGrid, x, 6, 4)] = 1
+const infillDensity = Float64Array.from({ length: 512 }, (_, i) =>
+  Math.hypot((Math.floor(i / 8) % 8 + 0.5) * 6 - 24, (Math.floor(i / 64) + 0.5) * 6 - 24) < 17 ? 1 : 0)
+const infillField = buildImplicitField({ grid: infillGrid, elementType: 'hex8', density: infillDensity, threshold: 0.5,
+  skeletalIteration: 40, passive: { solid: infillSolid, void: infillVoid },
+  stress: Float64Array.from(infillDensity, (value, i) => value * (i % 8) / 7), stressReference: 1,
+  analyticalFeatures: [
+    { kind: 'cylinder', role: 'solid', axis: 'z', center: [9, 24, 24], radius: 8, halfLength: 22 },
+    { kind: 'cylinder', role: 'void', axis: 'z', center: [9, 24, 24], radius: 3.5, halfLength: 30 },
+  ] })
+const infillSettings: ImplicitSettings[] = tpmsTypes.flatMap(lattice => [
+  { ...defaultImplicitSettings, ...shellInfillDefaults, style: 'shellInfill', lattice, cellSizeMm: 9 },
+  { ...defaultImplicitSettings, ...shellInfillDefaults, style: 'shellInfill', lattice, cellSizeMm: 11, driver: 'uniform',
+    shellThicknessMm: 1.5, blendMm: 0, infillDensity: 0.45 },
+])
+
 it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (_backend, mode, flags) => {
-  const organic = mode !== 'carved'
+  const infill = mode === 'shellInfill'
+  const organic = mode === 'organic' || mode === 'analytical'
   const exact = mode === 'analytical'
   const analyticalFeatures: AnalyticalFeature3D[] = [
     { kind: 'cylinder', role: 'solid', axis: 'x', center: [8, 24, 24], radius: 11, halfLength: 8 },
@@ -143,7 +168,7 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
     { kind: 'box', role: 'solid', min: [9, 15, 20], max: [28, 33, 35] },
     { kind: 'box', role: 'void', min: [16, 20, 12], max: [30, 28, 39] },
   ]
-  const testField = exact ? buildImplicitField({ ...input, density: new Float64Array(64), passive: undefined,
+  const testField = infill ? infillField : exact ? buildImplicitField({ ...input, density: new Float64Array(64), passive: undefined,
     skeletalIteration: 65, analyticalFeatures }) : organic ? buildImplicitField({ ...input, phi: Float64Array.from(density, (value, i) =>
     solid[i] ? 1 : voidMask[i] ? -1 : 2 * value - 1 + 0.2 * Math.sin(i)) }) : field
   const preview = makeImplicitRaymarch(testField, [])
@@ -155,7 +180,30 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
   const production = header + fragmentShader.replace(/^\s*#include <.*>$/gm, '')
   const fragment = header + fragmentShader.split('  vec3 p = origin + t * ray;')[0] +
     'uint bits = floatBitsToUint(t); fragColor = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0; }'
-  const rays: { origin: Point3; delta: Point3; cut?: number; axis?: number; near?: number; far?: number }[] = exact ? [
+  const rays: { origin: Point3; delta: Point3; cut?: number; axis?: number; near?: number; far?: number }[] = infill ? [
+    // Exterior: the skin, grazing the skin, the boss and its bore, the passive block, the cutout, a corner.
+    { origin: [-12, 24, 24], delta: [1, 0, 0] },
+    { origin: [-12, 24, 41.5], delta: [1, 0.002, -0.001] },
+    { origin: [-12, 24, 27], delta: [1, 0.03, -0.02] },
+    { origin: [9, 24, 70], delta: [0, 0, -1] },
+    { origin: [9, 27.1, 70], delta: [0.01, 0, -1] },
+    { origin: [60, 25, 23], delta: [-1, 0.04, 0.03] },
+    { origin: [26, 62, 27], delta: [0, -1, 0.02] },
+    { origin: [-20, -20, -20], delta: [1, 1, 1] },
+    { origin: [30, 24, 70], delta: [-0.3, 0.05, -1] },
+    // Section cutaways through the core, the skin and the boss, on each axis, straight and oblique.
+    { origin: [62, 24, 24], delta: [-1, 0, 0], cut: 24 },
+    { origin: [62, 30.5, 19], delta: [-1, 0.12, 0.07], cut: 30 },
+    { origin: [26, 62, 25], delta: [0.05, -1, 0], cut: 24, axis: 1 },
+    { origin: [31, 62, 18], delta: [-0.2, -1, 0.15], cut: 27, axis: 1 },
+    { origin: [27, 23, 62], delta: [0, 0.05, -1], cut: 24, axis: 2 },
+    { origin: [9, 24, 62], delta: [0, 0, -1], cut: 30, axis: 2 },
+    { origin: [20, 31, 62], delta: [0.3, -0.25, -1], cut: 26, axis: 2 },
+    // Camera inside the core, inside the boss and inside the bore.
+    { origin: [30, 24, 24], delta: [-0.2, 1, 0.1], near: 0.2 },
+    { origin: [9, 30, 24], delta: [1, 0, 0], near: 0.15 },
+    { origin: [9, 24, 10], delta: [0, 0, 1], near: 0.25 },
+  ] : exact ? [
     { origin: [-6, 24, 24], delta: [1, 0, 0] },
     { origin: [-6, 19.8, 19.8], delta: [1, 0, 0] },
     { origin: [6, 24, 24], delta: [0, 1, 1] },
@@ -179,14 +227,14 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
     { origin: [12, 18, 30], delta: [1, 0, 0], near: 0.25 }, // camera inside a bore
     { origin: [-0.1, 18, 18], delta: [1, 0.05, 0.02], near: 0.3 }, // near plane clips the entry face
   ]
-  const settingsList = organic ? [0, 1.5].map(blendMm => ({ ...carved, style: exact ? 'skeletalBionic' as const : 'organicBionic' as const, blendMm }))
+  const settingsList = infill ? infillSettings : organic ? [0, 1.5].map(blendMm => ({ ...carved, style: exact ? 'skeletalBionic' as const : 'organicBionic' as const, blendMm }))
     : tpmsTypes.flatMap(lattice => styles.map(style => ({ ...carved, lattice, ...style })))
   const cases = settingsList.flatMap(settings => {
     preview.update(testField, settings, 'titanium')
     const floats = ['wave', 'curvature', 'minWall', 'maxWall', 'skinMm', 'blendMm', 'epsilon']
-    const ints = ['lattice', 'driver', 'usesTopology', 'hasSolid', 'hasVoid', 'organicBionic', 'featureCount']
+    const ints = ['lattice', 'driver', 'usesTopology', 'hasSolid', 'hasVoid', 'organicBionic', 'shellInfill', 'featureCount']
     const vectors = ['domainSize', 'fieldDimensions', 'gradeSlopes', 'solidSlopes', 'topologySlopes', 'voidSlopes']
-    const featureUniforms: ShaderRay['featureUniforms'] = exact ? [
+    const featureUniforms: ShaderRay['featureUniforms'] = exact || infill ? [
       ['featureA[0]', uniforms.featureA.value.flatMap((vector: Vector4) => vector.toArray())],
       ['featureB[0]', uniforms.featureB.value.flatMap((vector: Vector4) => vector.toArray())],
     ] : undefined
@@ -204,8 +252,47 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
         expected: pick(new Raycaster(new Vector3(...origin), direction, near / forward, far / forward))?.distance ?? null }
     })
   })
+  // Shell + TPMS: the GLSL material classifies every point along the exterior and cutaway rays like the CPU.
+  const probes = infill ? settingsList.flatMap((settings, s) => {
+    const sdf = createImplicitEvaluator(testField, settings).ray(1, 0, 0)
+    const state = { phi: 0, step: 0 }
+    return rays.flatMap(({ origin, delta, cut, axis = 0 }, r) => {
+      const { floats, ints, vectors, featureUniforms } = cases[s * rays.length + r]
+      const direction = new Vector3(...delta).normalize()
+      const section: Point3 = [48, 48, 48]
+      if (cut) section[axis] = cut
+      return Array.from({ length: 48 }, (_, k) => new Vector3(...origin).addScaledVector(direction, 2 + 1.37 * k))
+        .filter(point => point.toArray().every((value, d) => value > 0.05 && value < section[d] - 0.05))
+        .map((point): ShaderRay & { expected: number } => {
+          sdf(point.x, point.y, point.z, state)
+          return { origin: point.toArray(), target: point.toArray(), section, viewForward: [0, 0, 1], floats, ints, vectors,
+            featureUniforms, expected: state.phi }
+        })
+    })
+  }) : []
   geometry.dispose()
   material.dispose()
+  if (infill) {
+    const classify = header + fragmentShader.split('\nvoid main() {')[0] + '\nvoid main() { float phi = refineMaterial(worldPoint);' +
+      ' uint bits = floatBitsToUint(phi); fragColor = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0; }'
+    const args = [classify, null, probes, testField.dimensions, [...testField.rgba], [...testField.voidSdf!]].map(value => JSON.stringify(value))
+    const result = runFixture('implicit-classify-', '(' + renderRays.toString() + ')(' + args.join(',') + ')', flags)
+    expect(result).toMatch(/^\{"hits":/)
+    const { hits } = JSON.parse(result!) as { hits: (number | null)[] }
+    expect(hits).toHaveLength(probes.length)
+    expect(probes.length).toBeGreaterThan(2000)
+    let inside = 0
+    probes.forEach(({ expected }, i) => {
+      expect(hits[i], 'probe ' + i).not.toBeNull()
+      const found = hits[i]!
+      expect(Math.abs(found - expected), 'probe ' + i).toBeLessThan(0.004)
+      if (Math.abs(expected) > 0.004) expect(found < 0, 'probe ' + i).toBe(expected < 0)
+      inside += Number(expected < 0)
+    })
+    // Both the solid skin, bosses and lattice walls and the open pores are sampled.
+    expect(inside).toBeGreaterThan(0.2 * probes.length)
+    expect(inside).toBeLessThan(0.8 * probes.length)
+  }
   const cache = resolve('.vite')
   mkdirSync(cache, { recursive: true })
   const directory = mkdtempSync(join(cache, 'implicit-webgl-'))
@@ -214,7 +301,7 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
     const args = [fragment, production, cases, testField.dimensions, [...testField.rgba], testField.voidSdf ? [...testField.voidSdf] :
       Array.from({ length: testField.rgba.length / 4 }, () => 0)].map(value => JSON.stringify(value))
     writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>(' + renderRays.toString() + ')(' + args.join(',') + ')</script>')
-    const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+    const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run', '--disable-extensions', '--disable-default-apps',
       ...flags, '--user-data-dir=' + join(directory, 'profile'),
       '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 25000, windowsHide: true })
     const result = output.match(/<pre id="result">([^<]*)<\/pre>/)?.[1]
@@ -320,9 +407,9 @@ function runFixture(directoryPrefix: string, script: string, flags: string[]) {
   try {
     const fixture = join(directory, 'index.html')
     writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>' + script + '</script>')
-    const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+    const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run', '--disable-extensions', '--disable-default-apps',
       ...flags, '--user-data-dir=' + join(directory, 'profile'),
-      '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 25000, windowsHide: true })
+      '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 25000, maxBuffer: 16 * 1024 * 1024, windowsHide: true })
     return output.match(/<pre id="result">([^<]*)<\/pre>/)?.[1]
   } finally {
     if (dirname(directory) === cache) rmSync(directory, { recursive: true, force: true, maxRetries: 5 })

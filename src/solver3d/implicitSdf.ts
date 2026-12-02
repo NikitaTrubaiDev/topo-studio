@@ -7,16 +7,24 @@ export const tpmsTypes = ['gyroid', 'schwarzP', 'diamond', 'lidinoid'] as const
 export type TpmsType = typeof tpmsTypes[number]
 export type Point3 = [number, number, number]
 
+export const implicitStyles = ['skeletalBionic', 'organicBionic', 'tpmsLattice', 'shellInfill'] as const
+/** `shellInfill` reuses the converged skeletal SIMP field: a closed bionic skin around a stress-graded TPMS core. */
+export type ImplicitStyle = typeof implicitStyles[number]
+
 export interface ImplicitSettings {
-  style?: 'skeletalBionic' | 'organicBionic' | 'tpmsLattice'
+  style?: ImplicitStyle
   lattice: TpmsType
   composition: 'gradedLattice' | 'hybridCore' | 'carvedLattice'
+  /** Shell + TPMS reads `stress` as stress-graded infill and anything else as uniform infill. */
   driver: 'density' | 'stress' | 'uniform'
   cellSizeMm: number
   minWallMm: number
   maxWallMm: number
+  /** TPMS lattice: rim inside the silhouette (0 = open). Shell + TPMS: skin thickness, 0.8–6 mm. */
   shellThicknessMm: number
   blendMm: number
+  /** Shell + TPMS: baseline solid fraction of the lattice core, 0.15–0.65 (default 0.30). */
+  infillDensity?: number
 }
 
 export interface ImplicitField {
@@ -78,6 +86,70 @@ export const defaultImplicitSettings: ImplicitSettings = {
 export const defaultImplicitThreshold = 0.35
 export const skeletalImplicitThreshold = 0.5
 export const isSolidImplicit = (style: ImplicitSettings['style']) => style === 'skeletalBionic' || style === 'organicBionic'
+/** Styles driven by the skeletal SIMP solve. Switching between them keeps the solved field. */
+export const usesSkeletalSolver = (style: ImplicitSettings['style']) => style === 'skeletalBionic' || style === 'shellInfill'
+
+/** Shell + TPMS defaults: a 2.2 mm skin around a 30 % gyroid core of 10 mm cells, graded by von Mises stress. */
+export const shellInfillDefaults = {
+  lattice: 'gyroid', driver: 'stress', cellSizeMm: 10, shellThicknessMm: 2.2, infillDensity: 0.3,
+} as const satisfies Partial<ImplicitSettings>
+/** Settings ranges: skin 0.8–6 mm, baseline infill 15–65 %. */
+export const shellInfillLimits = { skinMm: [0.8, 6], infill: [0.15, 0.65], cellMm: [6, 24] } as const
+/** Stress grading spans 0.6× (unloaded) to 2× (at the reference stress) the baseline solid fraction, within
+ * [5 %, 72 %], so the core never vanishes and its pores never close. */
+export const shellInfillGrading = { low: 0.6, high: 2, floor: 0.05, ceiling: 0.72, minWallMm: 0.3 } as const
+
+// Normalized sheet distance |f| / (2π max(|∇f|, floor)) at 32³ cell centres of one period, sorted, per type.
+const sheetQuantiles = new Map<TpmsType, Float64Array>()
+function sheetDistances(type: TpmsType) {
+  let sorted = sheetQuantiles.get(type)
+  if (sorted) return sorted
+  const n = 32, values = new Float64Array(n * n * n), out = new Float64Array(4)
+  for (let z = 0, i = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++, i++) {
+    const scale = 2 * Math.PI / n
+    tpmsValueGradient(type, (x + 0.5) * scale, (y + 0.5) * scale, (z + 0.5) * scale, out)
+    values[i] = Math.abs(out[0]) / (2 * Math.PI * Math.max(Math.hypot(out[1], out[2], out[3]), tpmsGradientFloor))
+  }
+  sorted = values.sort()
+  sheetQuantiles.set(type, sorted)
+  return sorted
+}
+
+/** Sheet half-thickness, in cell sizes, whose solid fraction of the unit cell is `fraction` (0 < fraction < 1). */
+export function tpmsHalfWallForFraction(type: TpmsType, fraction: number) {
+  const sorted = sheetDistances(type)
+  const at = Math.min(sorted.length - 1, Math.max(0, fraction * sorted.length - 0.5))
+  const lo = Math.floor(at), hi = Math.min(sorted.length - 1, lo + 1)
+  return mix(sorted[lo], sorted[hi], at - lo)
+}
+
+/** Solid fraction of the unit cell for a sheet half-thickness in cell sizes (the inverse of `tpmsHalfWallForFraction`). */
+export function tpmsFractionForHalfWall(type: TpmsType, halfWall: number) {
+  const sorted = sheetDistances(type)
+  let lo = 0, hi = sorted.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (sorted[mid] < halfWall) lo = mid + 1
+    else hi = mid
+  }
+  return lo / sorted.length
+}
+
+/** Derived geometry of the Shell + TPMS style. Walls are full sheet thicknesses in mm at zero and at the
+ * reference stress; `graded` is false for uniform infill (equal walls). */
+export function shellInfillWalls(settings: ImplicitSettings) {
+  const { lattice, cellSizeMm, shellThicknessMm } = settings
+  const base = Math.min(shellInfillLimits.infill[1], Math.max(shellInfillLimits.infill[0],
+    settings.infillDensity ?? shellInfillDefaults.infillDensity))
+  const graded = settings.driver === 'stress'
+  const { low, high, floor, ceiling, minWallMm } = shellInfillGrading
+  const clampFraction = (value: number) => Math.min(ceiling, Math.max(floor, value))
+  const wall = (fraction: number) => Math.max(minWallMm, 2 * cellSizeMm * tpmsHalfWallForFraction(lattice, clampFraction(fraction)))
+  const minWall = wall(graded ? low * base : base)
+  const maxWall = Math.max(minWall, wall(graded ? high * base : base))
+  const skinMm = Math.min(shellInfillLimits.skinMm[1], Math.max(shellInfillLimits.skinMm[0], shellThicknessMm))
+  return { minWallMm: minWall, maxWallMm: maxWall, skinMm, graded: graded && maxWall > minWall, baseFraction: base }
+}
 
 export function implicitSkinThickness({ composition, shellThicknessMm, minWallMm }: ImplicitSettings) {
   return composition === 'hybridCore' && shellThicknessMm === 0 ? minWallMm : shellThicknessMm
@@ -122,6 +194,19 @@ function composeAnalytical(features: readonly AnalyticalFeature3D[], phi: number
   }
   // The cut stays sharp at the nominal radius through the boss fillet.
   return Math.max(smin(phi, solid, blendMm), -cut)
+}
+
+/** Nearest solid and cut analytical feature distances (Infinity when absent), in `out[0]` and `out[1]`. */
+function analyticalPair(features: readonly AnalyticalFeature3D[], x: number, y: number, z: number, out: Float64Array) {
+  let solid = Infinity, cut = Infinity
+  for (const feature of features) {
+    const distance = analyticalFeatureDistance(feature, x, y, z)
+    if (feature.role === 'solid') solid = Math.min(solid, distance)
+    else cut = Math.min(cut, distance)
+  }
+  out[0] = solid
+  out[1] = cut
+  return out
 }
 
 /** Evaluate the dimensionless function and its derivatives in phase coordinates. */
@@ -198,6 +283,7 @@ function trilinear(a: Float32Array, i: number, dx: number, dy: number, dz: numbe
 /** Compile the field and controls into an allocation-free loop for meshing and picking. */
 export function createImplicitEvaluator(field: ImplicitField, settings: ImplicitSettings) {
   if (isSolidImplicit(settings.style)) return createOrganicEvaluator(field, settings.blendMm)
+  if (settings.style === 'shellInfill') return createShellInfillEvaluator(field, settings)
   const wave = 2 * Math.PI / settings.cellSizeMm
   const { lattice, driver, minWallMm, maxWallMm, composition, shellThicknessMm, blendMm } = settings
   if (!Number.isFinite(wave) || wave <= 0 || ![minWallMm, maxWallMm, shellThicknessMm, blendMm].every(Number.isFinite) ||
@@ -340,6 +426,127 @@ function createOrganicEvaluator(field: ImplicitField, blendMm: number) {
     },
     grid([xs, ys, zs]: readonly Float64Array[]) {
       return (x: number, y: number, z: number) => evaluate(xs[x], ys[y], zs[z])
+    },
+  })
+}
+
+/**
+ * Shell + TPMS infill on the skeletal field. With φ the bionic topology SDF (`field.a`, negative inside),
+ * s the stress-graded sheet SDF, t the skin and Ω = max(φ, d, −cut, cutout) the outer boundary of the
+ * finished part (d the box interior, cut the analytical bores, cutout the voxel cutouts):
+ *
+ *   body = max(φ, smin(−Ω − t, s, blend))
+ *
+ * which is min(skin, core) with skin = max(φ, −Ω − t) and core = max(φ, s), the union filleted by the
+ * smooth minimum. body ≥ φ, so the silhouette is exactly that of the skeletal part, and every point within
+ * t of the outer surface, a domain face, a bore or a cutout is solid. Passive bosses (`field.b`) and
+ * analytical solids are then blended in, and analytical bores and cutouts are subtracted with hard maxima,
+ * so hardware stays solid and bores keep their nominal radius inside a closed wall. The GLSL `materialSdf`
+ * evaluates the identical expression.
+ */
+function createShellInfillEvaluator(field: ImplicitField, settings: ImplicitSettings) {
+  const wave = 2 * Math.PI / settings.cellSizeMm
+  const { lattice, blendMm } = settings
+  const { minWallMm, maxWallMm, skinMm, graded } = shellInfillWalls(settings)
+  if (!Number.isFinite(wave) || wave <= 0 || ![minWallMm, maxWallMm, skinMm, blendMm].every(Number.isFinite)
+    || minWallMm <= 0 || maxWallMm < minWallMm || skinMm <= 0 || blendMm < 0) {
+    throw new RangeError('Invalid shell infill settings')
+  }
+  const sample = new Float64Array(5), tpms = new Float64Array(4), hardware = new Float64Array(2)
+  const features = field.analyticalFeatures ?? []
+  let distance = 0, norm = 1
+  /** Sheet SDF in mm from `tpms` and the normalized stress in `sample[1]`. */
+  function sheet() {
+    const gx = tpms[1], gy = tpms[2], gz = tpms[3]
+    norm = Math.max(Math.sqrt(gx * gx + gy * gy + gz * gz), tpmsGradientFloor)
+    distance = Math.abs(tpms[0]) / (wave * norm)
+    return distance - 0.5 * mix(minWallMm, maxWallMm, graded ? sample[1] : 0.5)
+  }
+  /** Needs the analytical distances in `hardware`. */
+  function body(domain: number) {
+    const topology = sample[3]
+    let outer = Math.max(topology, domain, -hardware[1])
+    if (field.voidSdf) outer = Math.max(outer, -sample[4])
+    return Math.max(topology, smin(-outer - skinMm, sheet(), blendMm))
+  }
+  /** Passive bosses, analytical hardware (distances in `hardware`) and voxel cutouts around a material value.
+   * Monotone in `material` and 1-Lipschitz in the sup norm of all its inputs. */
+  function finish(material: number) {
+    if (field.hasSolid) material = smin(material, sample[2], blendMm)
+    material = Math.max(smin(material, hardware[0], blendMm), -hardware[1])
+    return field.voidSdf ? Math.max(material, -sample[4]) : material
+  }
+  function evaluate(x: number, y: number, z: number) {
+    sampleImplicitField(field, x, y, z, sample)
+    tpmsValueGradient(lattice, wave * x, wave * y, wave * z, tpms)
+    analyticalPair(features, x, y, z, hardware)
+    const domain = sdBox(x, y, z, field.size)
+    return Math.max(domain, finish(body(domain)))
+  }
+  return Object.assign(evaluate, {
+    /** Certified march step along a unit direction; `state.phi` excludes the box, which the march interval clips. */
+    ray(dx: number, dy: number, dz: number) {
+      const absX = Math.abs(dx), absY = Math.abs(dy), absZ = Math.abs(dz)
+      const slope = ([x, y, z]: Point3) => x * absX + y * absY + z * absZ
+      const gradeSlope = graded ? 0.5 * (maxWallMm - minWallMm) * slope(field.slopes[1]) : 0
+      const voidSlope = field.voidSdf ? slope(field.slopes[4]) : 0
+      // Every input except the sheet: topology, Chebyshev box, bosses, analytical features and cutouts.
+      const otherSlope = Math.max(slope(field.slopes[3]), Math.max(absX, absY, absZ), field.hasSolid ? slope(field.slopes[2]) : 0,
+        voidSlope, features.length ? Math.hypot(dx, dy, dz) : 0)
+      const curvature = tpmsCurvature[lattice] * wave
+      return (x: number, y: number, z: number, state: { phi: number; step: number }) => {
+        sampleImplicitField(field, x, y, z, sample)
+        tpmsValueGradient(lattice, wave * x, wave * y, wave * z, tpms)
+        analyticalPair(features, x, y, z, hardware)
+        const domain = Math.max(-x, x - field.size[0], -y, y - field.size[1], -z, z - field.size[2])
+        const phi = finish(body(domain))
+        const margin = Math.abs(phi)
+        // The sheet's one-sided Taylor bound (see the TPMS evaluator); finish ∘ body is monotone in the sheet.
+        const b = Math.abs(tpms[1] * dx + tpms[2] * dy + tpms[3] * dz) + curvature * Math.max(0, distance - phi) + gradeSlope * norm
+        const c = margin * norm
+        const twiceA = curvature * (phi > 0 ? 1 + 2 * gradeSlope : 1)
+        const sheetStep = c === 0 ? 0 : 2 * c / (b + Math.sqrt(b * b + 2 * twiceA * c))
+        let step = Math.min(sheetStep, margin / otherSlope)
+        if (phi > 0) {
+          // body ≥ φ: the composition with the topology in place of the body bounds the material from below.
+          step = Math.max(step, finish(sample[3]) / otherSlope)
+          if (field.voidSdf && sample[4] < 0) step = Math.max(step, -sample[4] / Math.max(voidSlope, 1e-20))
+        } else {
+          // body ≤ 1e20: solid hardware alone bounds the material from above.
+          step = Math.max(step, -finish(1e20) / otherSlope)
+        }
+        state.phi = phi
+        state.step = step * 0.98
+      }
+    },
+    grid(coordinates: readonly Float64Array[]) {
+      const [nx, ny] = field.dimensions
+      const strides = [1, nx, nx * ny]
+      const [tx, ty, tz] = coordinates.map((points, axis) => {
+        const n = field.dimensions[axis], stride = strides[axis], size = field.size[axis]
+        return Array.from(points, mm => {
+          const coord = Math.max(0, Math.min(n - 1, mm * n / size - 0.5))
+          const lo = Math.floor(coord)
+          return { sin: Math.sin(wave * mm), cos: Math.cos(wave * mm), lo: lo * stride,
+            step: lo < n - 1 ? stride : 0, fraction: coord - lo }
+        })
+      })
+      const [xs, ys, zs] = coordinates
+      return (x: number, y: number, z: number) => {
+        const px = xs[x], py = ys[y], pz = zs[z], a = tx[x], b = ty[y], c = tz[z]
+        const lo = a.lo + b.lo + c.lo
+        const dx = a.step, dy = b.step, dz = c.step
+        const fx = a.fraction, fy = b.fraction, fz = c.fraction
+        for (let channel = graded ? 1 : 2; channel < 4; channel++) {
+          if (channel === 2 && !field.hasSolid) continue
+          sample[channel] = trilinear(field.rgba, 4 * lo + channel, 4 * dx, 4 * dy, 4 * dz, fx, fy, fz)
+        }
+        if (field.voidSdf) sample[4] = trilinear(field.voidSdf, lo, dx, dy, dz, fx, fy, fz)
+        tpmsFromTrig(lattice, a.sin, b.sin, c.sin, a.cos, b.cos, c.cos, tpms)
+        analyticalPair(features, px, py, pz, hardware)
+        const domain = sdBox(px, py, pz, field.size)
+        return Math.max(domain, finish(body(domain)))
+      }
     },
   })
 }
