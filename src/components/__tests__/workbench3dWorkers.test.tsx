@@ -246,7 +246,7 @@ it('defaults to the balanced skeletal bracket and keeps explicitly selected latt
   expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.value).toBe('0.18')
   expect(mount.querySelector<HTMLInputElement>('#implicit-volfrac-3d')?.min).toBe('0.08')
   expect(button('Skeletal Bionic (SIMP → SDF)').getAttribute('aria-pressed')).toBe('true')
-  expect(mount.querySelector<HTMLSelectElement>('#implicit-finish-3d')?.selectedOptions[0].text).toBe('Liquid Titanium')
+  expect(mount.querySelector<HTMLSelectElement>('#implicit-finish-3d')?.selectedOptions[0].text).toBe('Machined Titanium')
   expect(mount.querySelector('#implicit-surface-tension-3d')).toBeNull()
   expect(mount.querySelector('#implicit-filter-radius-3d')).not.toBeNull()
   expect(mount.querySelector('#widthMm-implicit-3d')).not.toBeNull()

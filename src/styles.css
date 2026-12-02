@@ -446,3 +446,16 @@ output { color: var(--accent); font: 11px var(--mono); white-space: nowrap; }
 .load-list-3d li { padding: 4px 2px 6px; border-bottom: 1px solid var(--border); }
 .load-row-3d { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-bottom: 3px; font-size: 0.75rem; }
 .viewport-field-3d canvas:is([data-tool="load"], [data-tool="support"], [data-tool="keepIn"]):not([data-drag]) { cursor: crosshair; }
+
+/* Phase 16 W7: perf HUD, printable-strut warning, Studio gate note and bone branching */
+.perf-hud-3d { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin: 0; padding: 3px 9px; min-width: 0;
+  border: 1px solid var(--border); border-radius: 99px; font: 11px var(--mono); color: var(--muted); }
+.perf-hud-3d div { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.perf-hud-3d dt { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.perf-hud-3d dd { margin: 0; color: #d5e0e6; font-variant-numeric: tabular-nums; }
+.perf-hud-3d .perf-final dd { color: var(--accent); }
+.printable-warning-3d { display: inline-block; align-self: flex-start; padding: 2px 8px; border: 1px solid #6e5a35; border-radius: 99px;
+  background: rgba(255, 196, 120, 0.08); color: #ffc478; font-size: 11px; line-height: 1.35; }
+.studio-blocked-3d { color: #ffc478; }
+.bone-branching-3d { display: grid; gap: 6px; }
+.bone-branching-3d input[type="range"] { margin: 0; }

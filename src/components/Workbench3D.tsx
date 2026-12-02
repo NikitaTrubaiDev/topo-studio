@@ -19,22 +19,23 @@ import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordin
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
 import { defaultAdaptiveOptions3D, type AdaptiveMesh3D, type AdaptiveOptions3D } from '../solver3d/adaptiveMesh3d'
 import { adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D,
-  makePreset3D, presetAdaptiveOptions3D, presets3D, presetSize3D, presetSymmetry3D, presetVolumeFraction3D,
-  qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalParams3D, type Preset3D } from '../solver3d/presets3d'
+  makePreset3D, presetAdaptiveOptions3D, presetCoarseSequencingGrid3D, presetLoadCaseCount3D, presets3D, presetSize3D,
+  presetStudioGrid3D, presetSymmetry3D, presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D,
+  skeletalFilterRadius3D, skeletalParams3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
 import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
   type SupportRegion3D, type Symmetry3D, type Vector3D } from '../solver3d/types3d'
 import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
 import type { ImplicitExportRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
-import type { SolverEngine3D } from '../solver3d/wasmBackend'
+import { estimateStructuredBytes, type SolverEngine3D } from '../solver3d/wasmBackend'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
 import { LengthInput } from './LengthInput'
 import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
   type BoundaryDraft3D, type BoundaryEntry3D } from './LoadsConstraints3D'
 import { download } from './ExportDialog'
 import { Tooltip, type TooltipMessage } from './Tooltip'
-import { SectionPlanes3D, Viewport3D, type ViewMode3D } from './Viewport3D'
+import { SectionPlanes3D, Viewport3D, type RenderQuality3D, type ViewMode3D } from './Viewport3D'
 import type { ImplicitColorMode } from './implicitShader'
 import { requestImplicit3D, useImplicitField3D } from './implicitWorker3D'
 
@@ -52,6 +53,111 @@ export const implicitStyleLabels3D = {
   skeletalBionic: 'skeletalBionic3d', organicBionic: 'organicBionic3d', tpmsLattice: 'tpmsLattice3d',
 } as const
 export const materialIds = Object.keys(materials) as MaterialId[]
+export const implicitFinishes3D = [
+  ['titanium', 'liquidTitanium3d'], ['blastedTitanium', 'blastedTitanium3d'], ['aluminum', 'aluminum3d'],
+  ['bone', 'organicBone3d'], ['stress', 'stressMap3d'],
+] as const satisfies readonly (readonly [ImplicitColorMode, string])[]
+export const renderQualities3D = [
+  ['auto', 'renderQualityAuto3d'], ['draft', 'renderQualityDraft3d'], ['studio', 'renderQualityStudio3d'],
+] as const satisfies readonly (readonly [RenderQuality3D, string])[]
+/** Studio may use at most this share of the device memory for solver-owned buffers. */
+export const studioMemoryShare3D = 0.35
+const fallbackDeviceMemoryGb = 4
+const MiB = 2 ** 20
+
+export function deviceMemoryGb3D(): number {
+  const memory = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+  return typeof memory === 'number' && Number.isFinite(memory) && memory > 0 ? memory : fallbackDeviceMemoryGb
+}
+
+/** Studio gate: the WASM solver's estimated bytes must fit in 35 % of `navigator.deviceMemory` (4 GB when unknown). */
+export function studioMemoryGate3D(grid: Grid3D, elementType: ElementType3D, ramGb = deviceMemoryGb3D()) {
+  let bytes = Infinity
+  try { bytes = estimateStructuredBytes(grid, elementType) } catch { /* oversized grids are never allowed */ }
+  const budget = ramGb * 2 ** 30 * studioMemoryShare3D
+  return { needMb: bytes / MiB, budgetMb: budget / MiB, ramGb, allowed: bytes <= budget }
+}
+
+/** Bone-branching strength 0..1 maps to the local volume cap alphaMax 0.75 (gentle) .. 0.45 (strong). */
+export function branchingAlphaMax3D(strength: number) {
+  return 0.75 - 0.30 * Math.min(1, Math.max(0, strength))
+}
+
+/** Upper bound of the remaining wall time from the recent iteration time. During the coarse grid-sequencing stage
+ * the fine iterations are scaled by the element-count ratio. */
+export function estimateEtaMs({ iteration, maxIter, iterMs, stage, sequencing, fineRatio = 1 }: {
+  iteration: number; maxIter: number; iterMs?: number; stage?: 'coarse' | 'fine'
+  sequencing?: { iterations: number }; fineRatio?: number
+}) {
+  if (iterMs === undefined || !Number.isFinite(iterMs) || iterMs < 0) return undefined
+  if (stage === 'coarse' && sequencing) {
+    const coarseLeft = Math.max(0, sequencing.iterations - iteration)
+    return (coarseLeft + Math.max(0, maxIter - Math.max(iteration, sequencing.iterations)) * fineRatio) * iterMs
+  }
+  return Math.max(0, maxIter - iteration) * iterMs
+}
+
+export function formatEta3D(ms: number) {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), sec = seconds % 60
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`
+}
+
+/** Trilinear cell-centre prolongation of a coarse sequencing-stage density onto the fine grid (display only). */
+export function prolongDisplayDensity3D(coarse: Grid3D, fine: Grid3D, density: ArrayLike<number>) {
+  const axis = (source: number, destination: number) => Array.from({ length: destination }, (_, i) => {
+    const position = Math.min(source - 1, Math.max(0, (i + 0.5) * source / destination - 0.5))
+    const lo = Math.floor(position)
+    return { lo, hi: Math.min(lo + 1, source - 1), t: position - lo }
+  })
+  const xs = axis(coarse.nelx, fine.nelx), ys = axis(coarse.nely, fine.nely), zs = axis(coarse.nelz, fine.nelz)
+  const at = (x: number, y: number, z: number) => density[(z * coarse.nely + y) * coarse.nelx + x]
+  const lerp = (a: number, b: number, t: number) => a + t * (b - a)
+  const output = new Float64Array(fine.nelx * fine.nely * fine.nelz)
+  let e = 0
+  for (const z of zs) for (const y of ys) for (const x of xs) {
+    const row = (zz: number, yy: number) => lerp(at(x.lo, yy, zz), at(x.hi, yy, zz), x.t)
+    const near = lerp(row(z.lo, y.lo), row(z.lo, y.hi), y.t)
+    const far = lerp(row(z.hi, y.lo), row(z.hi, y.hi), y.t)
+    output[e++] = lerp(near, far, z.t)
+  }
+  return output
+}
+
+export type BranchingControlProps = {
+  enabled: boolean
+  strength: number
+  change: (enabled: boolean, strength: number) => void
+  /** Adaptive Tet4 has no structured grid for the local-volume window. */
+  unavailable: boolean
+}
+
+/** Opt-in bone branching (Wu local volume + MMA): switch plus strength slider. */
+export function BoneBranching3D({ id, enabled, strength, change, unavailable }: BranchingControlProps & { id: string }) {
+  const { t, number } = useTranslation()
+  const alpha = branchingAlphaMax3D(strength)
+  const on = enabled && !unavailable
+  return <div className="bone-branching-3d">
+    <Tooltip message={unavailable ? 'hint3dBoneBranchingAdaptive' : 'hint3dBoneBranching'} info={t('boneBranching3d')}>
+      <label className="check-field">
+        <input id={`${id}-toggle`} type="checkbox" checked={on} disabled={unavailable}
+          onChange={event => change(event.target.checked, strength)} />
+        {t('boneBranching3d')}
+      </label>
+    </Tooltip>
+    {on && <>
+      <div className="parameter-label">
+        <Tooltip message="hint3dBoneBranchingStrength" info={t('boneBranchingStrength3d')}>
+          <label htmlFor={`${id}-strength`}>{t('boneBranchingStrength3d')}</label>
+        </Tooltip>
+        <output>{number(Math.round(alpha * 100))}%</output>
+      </div>
+      <input id={`${id}-strength`} type="range" min={0} max={1} step={0.05} value={strength}
+        aria-valuetext={`${number(Math.round(alpha * 100))}%`} onChange={event => change(true, event.target.valueAsNumber)} />
+    </>}
+  </div>
+}
 const sliders = [
   ['volFrac', 'volumeFraction', 'tipVolumeFraction', 0.02, 1, 0.01],
   ['rmin', 'radius', 'hint3dRadius', 1, 4, 0.1],
@@ -184,10 +290,16 @@ export type ImplicitSetupProps = {
   changeSymmetry: (symmetry: Symmetry3D) => void
   resolution: number
   changeResolution: (resolution: number) => void
+  /** Memory gate of the opt-in Studio tier for the current preset. */
+  studio: ReturnType<typeof studioMemoryGate3D>
+  studioGrid: Grid3D
   settings: ImplicitSettings
   change: (settings: ImplicitSettings) => void
   color: ImplicitColorMode
   changeColor: (color: ImplicitColorMode) => void
+  renderQuality: RenderQuality3D
+  changeRenderQuality: (quality: RenderQuality3D) => void
+  branching: BranchingControlProps
   fill?: number
   frame?: TimedSnapshot3D
   geometry: ReactNode
@@ -252,6 +364,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   })
   const [surfaceTension, setSurfaceTension] = useState(defaultSurfaceTension3D)
   const [implicitColor, setImplicitColor] = useState<ImplicitColorMode>('titanium')
+  const [renderQuality, setRenderQuality] = useState<RenderQuality3D>('auto')
+  const [branchingOn, setBranchingOn] = useState(false)
+  const [branchingStrength, setBranchingStrength] = useState(0.5)
+  // Until the user drags the slider, the skeletal filter follows the tier (mm floor included).
+  const [rminManual, setRminManual] = useState(false)
+  // Lite frames carry no stress; keep the newest full frame for the stress map and safety metrics.
+  const [stressFrame, setStressFrame] = useState<TimedSnapshot3D>()
+  const [perf, setPerf] = useState<{ iteration: number; iterMs: number; ema: number }>()
+  const stateRef = useRef<RunState>('ready')
   const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
   const [implicitResult, setImplicitResult] = useState<{ request: ImplicitExportRequest3D; event: ImplicitWorkerEvent3D }>()
   const [sections, setSections] = useState([1, 1, 1])
@@ -280,11 +401,26 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const liquid = !!ImplicitSetup && implicitSettings.style === 'organicBionic'
   const levelSet = useMemo(() => liquid ? { surfaceTension } : undefined, [liquid, surfaceTension])
   const mountingFace = !imported && preset === 'boltBracket3d'
+  // Phase 16 solver options derived from the UI state: the tier-aware skeletal filter (mm floor), grid
+  // sequencing for the fine tiers, and the opt-in local-volume branching (not available on Adaptive Tet4).
+  const branchingAllowed = !isAdaptive && (!ImplicitSetup || skeletal)
+  const solverParams = useMemo<SimpParams3D>(() => {
+    let next = params
+    if (skeletal && !rminManual) next = { ...next, rmin: skeletalFilterRadius3D(grid) }
+    if (skeletal && !imported && !isAdaptive) {
+      const sequencing = presetCoarseSequencingGrid3D(preset, grid)
+      if (sequencing) next = { ...next, sequencing }
+    }
+    if (branchingOn && branchingAllowed) {
+      next = { ...next, branching: { radiusMm: 3 * next.rmin * Math.min(...cellSize(grid)), alphaMax: branchingAlphaMax3D(branchingStrength) } }
+    }
+    return next
+  }, [params, skeletal, rminManual, grid, imported, isAdaptive, preset, branchingOn, branchingAllowed, branchingStrength])
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
-    grid, elementType, material: materials[material], params: { ...params, volFrac: params.volFrac * domainFraction, symmetry: 'none' },
+    grid, elementType, material: materials[material], params: { ...solverParams, volFrac: solverParams.volFrac * domainFraction, symmetry: 'none' },
     supports: [], loadCases: [{ id: 'case-1', forces: [] }], passive: { void: imported.passiveVoid },
-  } : makePreset3D(preset, grid, params, materials[material], elementType),
-  [preset, grid, params, material, elementType, imported, domainFraction])
+  } : makePreset3D(preset, grid, solverParams, materials[material], elementType),
+  [preset, grid, solverParams, material, elementType, imported, domainFraction])
   const design = history?.present ?? presetProblem
   const problem = useMemo(() => ({ ...presetProblem, supports: design.supports, supportRegions: design.supportRegions,
     keepInRegions: design.keepInRegions, loadCases: design.loadCases,
@@ -296,7 +432,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const preview = currentPreview?.preview
   const pendingPreview = !currentPreview
   const waitingForEngine = !!ImplicitSetup && !engine && !error && !currentPreview?.failed
-  const density = frame?.density ?? preview?.density ?? domainDensity
+  // Coarse grid-sequencing frames live on a coarser grid: prolong them for display instead of
+  // handing a mismatched array to the viewport, SDF builder or surface worker.
+  const frameDensity = useMemo(() => {
+    if (!frame) return undefined
+    const frameGrid = frame.grid
+    if (!frameGrid || (frameGrid.nelx === grid.nelx && frameGrid.nely === grid.nely && frameGrid.nelz === grid.nelz)) return frame.density
+    return frame.density.length === elementCount(frameGrid) ? prolongDisplayDensity3D(frameGrid, grid, frame.density) : undefined
+  }, [frame, grid])
+  const density = frameDensity ?? preview?.density ?? domainDensity
   const mesh = refinedMesh ?? preview?.mesh
   const boundaryPassive = problem.passive
   const boundarySymmetry = problem.params.symmetry
@@ -322,13 +466,17 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const passive = preview?.passive
   const implicitPassive = passive ?? problem.passive
   const phi = frame?.phi ?? preview?.phi
+  // Only a full display frame of the current (fine) grid carries a usable stress field.
+  const stressSource = stressFrame && stressFrame.vonMises.length === elementCount(grid) ? stressFrame : undefined
   const implicitInput = useMemo<ImplicitFieldInput | undefined>(() =>
     active && ImplicitSetup && density && (!liquid || phi) ? {
       density, grid, elementType, passive: implicitPassive, threshold: skeletal ? skeletalImplicitThreshold : settings.threshold,
       phi: liquid ? phi : undefined, analyticalFeatures, skeletalIteration: skeletal ? frame?.iteration ?? 0 : undefined,
-      stress: frame?.vonMises, stressReference: frame?.p95VonMises || frame?.maxVonMises,
-    } : undefined, [active, ImplicitSetup, density, grid, elementType, implicitPassive, settings.threshold, frame, liquid, phi, skeletal, analyticalFeatures])
-  const implicit = useImplicitField3D(implicitInput)
+      stress: stressSource?.vonMises, stressReference: stressSource?.p95VonMises || stressSource?.maxVonMises,
+    } : undefined, [active, ImplicitSetup, density, grid, elementType, implicitPassive, settings.threshold, frame, liquid, phi, skeletal,
+    analyticalFeatures, stressSource])
+  // Pause/done settle the field: W3 then builds the 3-4x final-quality SDF immediately instead of waiting for idle.
+  const implicit = useImplicitField3D(implicitInput, state === 'paused' || state === 'complete')
   const implicitFill = useMemo(() => organic && frame ? frame.volFrac / domainFraction
     : implicit.field && estimateImplicitFill(implicit.field, implicitSettings, 4096),
   [organic, frame, domainFraction, implicit.field, implicitSettings])
@@ -381,13 +529,19 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         } else if (data.type === 'refined') {
           setRefinedMesh(data.mesh)
           setFrame(data.snapshot)
+          if (data.snapshot.vonMises.length) setStressFrame(data.snapshot)
           setSamples(values => [...values.slice(0, -1), { iteration: data.snapshot.iteration,
             compliance: data.snapshot.compliance, volFrac: data.snapshot.volFrac / domainFraction }])
           setState(data.snapshot.done ? 'complete' : 'paused')
         } else if (data.type === 'frame') {
           const { snapshot } = data
           setFrame(snapshot)
-          setSamples(values => [...values, { iteration: snapshot.iteration, compliance: snapshot.compliance, volFrac: snapshot.volFrac / domainFraction }])
+          if (snapshot.vonMises.length) setStressFrame(snapshot)
+          // A display frame repeats the iteration of the lite frame it upgrades: keep that frame's iteration time.
+          setPerf(prior => prior?.iteration === snapshot.iteration ? prior : { iteration: snapshot.iteration,
+            iterMs: snapshot.iterMs, ema: prior ? 0.7 * prior.ema + 0.3 * snapshot.iterMs : snapshot.iterMs })
+          const sample = { iteration: snapshot.iteration, compliance: snapshot.compliance, volFrac: snapshot.volFrac / domainFraction }
+          setSamples(values => values.at(-1)?.iteration === sample.iteration ? [...values.slice(0, -1), sample] : [...values, sample])
           if (snapshot.done) setState('complete')
         } else if (data.type === 'paused') setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
         else if (data.type === 'done') setState('complete')
@@ -451,6 +605,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function clearRun() {
     setFrame(undefined)
+    setStressFrame(undefined)
+    setPerf(undefined)
     setRefinedMesh(undefined)
     setSamples([])
     setError(undefined)
@@ -464,7 +620,14 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function setParam(key: keyof SimpParams3D, value: SimpParams3D[keyof SimpParams3D]) {
     clearRun()
+    if (key === 'rmin') setRminManual(true)
     setParams(current => ({ ...current, [key]: value }))
+  }
+
+  function changeBranching(enabled: boolean, strength: number) {
+    clearRun()
+    setBranchingOn(enabled)
+    setBranchingStrength(strength)
   }
 
   function resetBoundaryHistory(caseCount = 1) {
@@ -605,7 +768,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     }
     setImported(undefined)
     clearRun()
-    resetBoundaryHistory(next === 'droneFrame' || next === 'aeroBracket' ? 3 : engineering ? 2 : 1)
+    // Engineering presets ship 3-6 load cases; the next user case continues after them (never a duplicate id).
+    resetBoundaryHistory(presetLoadCaseCount3D(next))
+    setRminManual(false)
     setPreset(next)
     setParams(current => ({
       ...current,
@@ -683,6 +848,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (next.style !== implicitSettings.style) {
       clearRun()
       const useSimp = next.style === 'skeletalBionic'
+      setRminManual(false)
       setParams(current => ({
         ...current, ...(useSimp ? skeletalParams3D : { ...defaultParams3D, heaviside: false, symmetry: current.symmetry }),
         volFrac: useSimp ? presetVolumeFraction3D(preset, true) : defaultLiquidVolume3D,
@@ -698,13 +864,29 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setExportOpen(true)
   }
 
+  // The stress map needs full display frames; lite frames (every iteration except every fifth) defer stress.
+  const wantsDisplay = skeletal && implicitColor === 'stress'
+  const displaySent = useRef(false)
+  useEffect(() => { stateRef.current = state }, [state])
+  useEffect(() => {
+    // Switching to or from the stress map mid-run upgrades or relaxes the frame cadence in place.
+    if (stateRef.current !== 'running' || !worker.current) return
+    displaySent.current = wantsDisplay
+    worker.current.postMessage({ type: 'start', display: wantsDisplay } satisfies WorkerCommand3D)
+  }, [wantsDisplay])
+  // A fresh worker starts with lite cadence.
+  useEffect(() => { displaySent.current = false }, [canPrepare, problem, restart, levelSet])
+
   function send(type: 'start' | 'pause' | 'step' | 'refine') {
     if (!worker.current || (solverBlocked && type !== 'pause')) return
     if (error?.recoverable) setError(undefined)
     try {
       if (type === 'start' || type === 'step') chooseTool('orbit')
       setState(type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping')
-      worker.current.postMessage({ type, ...(type === 'refine' && { threshold: settings.threshold }) } satisfies WorkerCommand3D)
+      // Pause and manual steps always publish a full frame; only the running cadence needs the flag.
+      const display = type === 'start' && (wantsDisplay || displaySent.current) ? { display: wantsDisplay } : undefined
+      if (display) displaySent.current = wantsDisplay
+      worker.current.postMessage({ type, ...(type === 'refine' && { threshold: settings.threshold }), ...display } satisfies WorkerCommand3D)
     } catch {
       setError({ issue: 'workerError' })
       setState('error')
@@ -728,7 +910,26 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const symmetryNote = preset === 'lBracket3d' ? 'lBracketSymmetry3d' : preset === 'aeroBracket' ? 'aeroBracketSymmetry3d' : undefined
   const meshElements = isAdaptive ? meshStats?.elements : elementCount(grid, elementType)
   const meshNodes = isAdaptive ? meshStats?.nodes : nodeCount(grid)
-  const filterRadiusMm = params.rmin * Math.min(...cellSize(grid))
+  const filterRadiusMm = solverParams.rmin * Math.min(...cellSize(grid))
+  const studioGrid = useMemo(() => presetStudioGrid3D(preset, size), [preset, size])
+  const studio = useMemo(() => studioMemoryGate3D(studioGrid, elementType), [studioGrid, elementType])
+  const branchingControl: BranchingControlProps = { enabled: branchingOn, strength: branchingStrength,
+    change: changeBranching, unavailable: !branchingAllowed && !ImplicitSetup }
+  // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.
+  const metricFrame = useMemo(() => frame && stressFrame && !frame.vonMises.length ? { ...frame,
+    maxVonMises: stressFrame.maxVonMises, p95VonMises: stressFrame.p95VonMises,
+    metrics: { ...frame.metrics, safetyFactor: stressFrame.metrics.safetyFactor, p95SafetyFactor: stressFrame.metrics.p95SafetyFactor },
+  } : frame, [frame, stressFrame])
+  // Perf HUD: the stage grid (coarse frames carry their own), a kernel-memory estimate and an ETA upper bound.
+  const stageGrid = frame?.grid ?? grid
+  const kernelMb = useMemo(() => {
+    if (elementType === 'adaptiveTet4') return undefined
+    try { return estimateStructuredBytes(stageGrid, elementType) / MiB } catch { return undefined }
+  }, [stageGrid, elementType])
+  const etaMs = frame && state === 'running' ? estimateEtaMs({
+    iteration: frame.iteration, maxIter: solverParams.maxIter, iterMs: perf?.ema, stage: frame.stage,
+    sequencing: solverParams.sequencing, fineRatio: elementCount(grid) / Math.max(1, elementCount(stageGrid)),
+  }) : undefined
   const metrics = [
     ['elementCount3d', 'hint3dElementCount', number(meshElements), ''],
     ['iteration', 'tipIteration', number(frame?.iteration), ''],
@@ -814,10 +1015,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         {ImplicitSetup ? <>
           <ImplicitSetup grid={grid} preset={preset} selectPreset={selectPreset} material={material} changeMaterial={changeMaterial}
             volFrac={params.volFrac} changeVolume={value => setParam('volFrac', value)} resolution={resolution} changeResolution={changeResolution}
-            filterRadius={params.rmin} changeFilterRadius={value => setParam('rmin', value)}
+            studio={studio} studioGrid={studioGrid}
+            filterRadius={solverParams.rmin} changeFilterRadius={value => setParam('rmin', value)}
             symmetry={params.symmetry ?? 'none'} changeSymmetry={value => setParam('symmetry', value)}
             settings={implicitSettings} change={changeImplicit} color={implicitColor} changeColor={setImplicitColor}
-            fill={implicitFill} frame={frame} threshold={settings.threshold} setThreshold={setThreshold} status={status} geometry={geometry}
+            renderQuality={renderQuality} changeRenderQuality={setRenderQuality} branching={branchingControl}
+            fill={implicitFill} frame={metricFrame} threshold={settings.threshold} setThreshold={setThreshold} status={status} geometry={geometry}
             importControls={importControls} importedName={imported?.source.name} importing={importing}
             surfaceTension={surfaceTension} changeSurfaceTension={value => { reset(); setSurfaceTension(value) }} />
           <section>
@@ -925,6 +1128,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             <input type="checkbox" checked={!!params.heaviside} onChange={event => setParam('heaviside', event.target.checked)} />
             {t('heaviside')}
           </label></Tooltip>
+          <BoneBranching3D id="bone-branching-3d" {...branchingControl} />
           <LabeledControl id="symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
             <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
@@ -940,6 +1144,13 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       <div className="results">
         <div className="result-header">
           <h2>{imported?.source.name ?? t(preset)}</h2>
+          {ImplicitSetup && frame && <Tooltip message="hint3dPerfHud"><dl className="perf-hud-3d" aria-label={t('perfHud3d')}>
+            <div><dt>{t('perfIterMs3d')}</dt><dd>{fixed(perf?.iterMs, 0)} {t('ms')}</dd></div>
+            {kernelMb !== undefined && <div><dt>{t('perfKernel3d')}</dt><dd>≈{number(Math.round(kernelMb))} {t('MB')}</dd></div>}
+            {frame.stage && <div><dt>{t('perfStage3d')}</dt><dd>{t(frame.stage === 'coarse' ? 'perfStageCoarse3d' : 'perfStageFine3d')}</dd></div>}
+            {etaMs !== undefined && <div><dt>{t('perfEta3d')}</dt><dd>≤{formatEta3D(etaMs)}</dd></div>}
+            {implicit.final && <div className="perf-final"><dd>{t('perfFinalField3d')}</dd></div>}
+          </dl></Tooltip>}
           {!ImplicitSetup && <div className="action-row result-actions">
             {status}
             <Tooltip message="hint3dExport"><button type="button" className="tool-button export-trigger" onClick={openExport}>{t('export')}</button></Tooltip>
@@ -954,6 +1165,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           showMountingFace={mountingFace} mode={mode} setMode={setMode}
           view={!ImplicitSetup && mode === 'auto' && !surface?.triangles.length ? 'voxels' : view}
           surface={surface} frame={view === 'stress' ? display?.frame : frame} renderData={renderData}
+          renderQuality={renderQuality}
           implicit={ImplicitSetup ? { field: implicit.field, settings: implicitSettings, color: implicitColor, sections,
             failed: implicit.failed, pending: pendingPreview || (!!implicitInput && !implicit.field && !implicit.failed) } : undefined}
           editor={{ tool, setTool: chooseTool, force: { fx: draft.force[0], fy: draft.force[1], fz: draft.force[2] }, caseId: activeCase.id,

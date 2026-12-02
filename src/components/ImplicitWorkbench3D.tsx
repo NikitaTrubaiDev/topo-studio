@@ -2,11 +2,12 @@ import type { WorkbenchProps } from '../App'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
 import { materials } from '../solver/presets'
-import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, type Preset3D } from '../solver3d/presets3d'
+import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalMinFilterMm3D, studioTier3D,
+  type Preset3D } from '../solver3d/presets3d'
 import { isSolidImplicit, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
-import Workbench3D, { implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
-  symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
+import Workbench3D, { BoneBranching3D, implicitFinishes3D, implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
+  renderQualities3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
 import { Tooltip } from './Tooltip'
 
 const styles = [
@@ -21,13 +22,20 @@ export default function ImplicitWorkbench3D(props: WorkbenchProps) {
 
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
   filterRadius, changeFilterRadius, symmetry, changeSymmetry,
-  resolution, changeResolution, settings, change, color, changeColor, fill, frame, threshold, setThreshold, status,
+  resolution, changeResolution, studio, studioGrid, settings, change, color, changeColor, renderQuality, changeRenderQuality,
+  branching, fill, frame, threshold, setThreshold, status,
   geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
   const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const organic = isSolidImplicit(settings.style)
   const skeletal = settings.style === 'skeletalBionic'
   const liquid = settings.style === 'organicBionic'
   const filterMm = filterRadius * Math.min(...cellSize(grid))
+  // The cone radius is the thinnest member the filter can produce; warn below 1.2 x the smallest printable strut.
+  const unprintable = skeletal && filterMm < skeletalMinFilterMm3D - 1e-6
+  const studioSelected = resolution === studioTier3D
+  const studioNumbers = { need: number(Math.round(studio.needMb)), budget: number(Math.round(studio.budgetMb)), ram: number(studio.ramGb) }
+  const fill3d = (message: string) => message.replace('{need}', studioNumbers.need).replace('{budget}', studioNumbers.budget)
+    .replace('{ram}', studioNumbers.ram)
   const size = [grid.widthMm, grid.heightMm, grid.depthMm]
   const metrics = frame?.metrics
   const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
@@ -62,8 +70,13 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
             const divisions = importedName ? resolutions3D[i] : [nelx, nely, nelz]
             return <option key={label} value={i}>{t(label)} {divisions.join('×')}</option>
           })}
+          {!importedName && <option value={studioTier3D} disabled={!studio.allowed}>
+            {t('implicitStudio3d')} {[studioGrid.nelx, studioGrid.nely, studioGrid.nelz].join('×')}
+          </option>}
         </select>
       </LabeledControl>
+      {!importedName && (!studio.allowed || studioSelected) && <p id="implicit-studio-note-3d" className={studio.allowed ? 'hint' : 'hint studio-blocked-3d'}
+        role={studio.allowed ? undefined : 'note'}>{fill3d(t(studio.allowed ? 'studioNote3d' : 'studioBlocked3d'))}</p>}
     </section>
     {geometry}
     <section className="implicit-controls-3d">
@@ -90,9 +103,15 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
           </Tooltip>
           <output>{length(filterMm)} {lengthLabel}</output>
         </div>
-        <input id="implicit-filter-radius-3d" type="range" min={1.05} max={3.5} step={0.05} value={filterRadius}
+        <input id="implicit-filter-radius-3d" type="range" min={1.05} max={Math.max(3.5, filterRadius)} step={0.05} value={filterRadius}
           aria-valuetext={`${length(filterMm)} ${lengthLabel}`} onChange={event => changeFilterRadius(event.target.valueAsNumber)} />
+        {unprintable && <Tooltip message="hint3dStrutPrintable">
+          <span className="printable-warning-3d" role="note" id="implicit-strut-warning-3d">
+            {t('strutBelowPrintable3d').replace('{min}', `${length(skeletalMinFilterMm3D)} ${lengthLabel}`)}
+          </span>
+        </Tooltip>}
       </div>}
+      {skeletal && <BoneBranching3D id="implicit-bone-branching-3d" {...branching} />}
       {organic && !importedName && <LabeledControl id="implicit-symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
         <select id="implicit-symmetry-3d" value={symmetry} onChange={event => changeSymmetry(event.target.value as Symmetry3D)}>
           {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value)}>
@@ -128,9 +147,13 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       }
       <LabeledControl id="implicit-finish-3d" name={t('surfaceFinish3d')} tip="hint3dSurfaceFinish">
         <select id="implicit-finish-3d" value={color} onChange={event => changeColor(event.target.value as ImplicitSetupProps['color'])}>
-          <option value="titanium">{t('liquidTitanium3d')}</option>
-          <option value="bone">{t('organicBone3d')}</option>
-          <option value="stress">{t('stressMap3d')}</option>
+          {implicitFinishes3D.map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
+        </select>
+      </LabeledControl>
+      <LabeledControl id="implicit-render-quality-3d" name={t('renderQuality3d')} tip="hint3dRenderQuality">
+        <select id="implicit-render-quality-3d" value={renderQuality}
+          onChange={event => changeRenderQuality(event.target.value as ImplicitSetupProps['renderQuality'])}>
+          {renderQualities3D.map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
         </select>
       </LabeledControl>
     </section>
