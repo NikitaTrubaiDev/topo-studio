@@ -114,7 +114,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       {skeletal && <BoneBranching3D id="implicit-bone-branching-3d" {...branching} />}
       {organic && !importedName && <LabeledControl id="implicit-symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
         <select id="implicit-symmetry-3d" value={symmetry} onChange={event => changeSymmetry(event.target.value as Symmetry3D)}>
-          {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value)}>
+          {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value, grid)}>
             {t(symmetryLabels3D[value])}
           </option>)}
         </select>

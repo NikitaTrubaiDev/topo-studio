@@ -1,4 +1,4 @@
-import { cellSize, elementCount, elementIndex, nodeCount, nodeIndex3D, nodePosition, type BoundaryTarget3D, type Force3D,
+import { cellSize, elementCount, elementIndex, foldsXZDiagonal3D, nodeCount, nodeIndex3D, nodePosition, type BoundaryTarget3D, type Force3D,
   type Grid3D, type SimpProblem3D, type Support3D, type Vector3D } from './types3d'
 import { basis3D, norm3D, unit3D, xyz3D } from './vectors3d'
 
@@ -108,6 +108,12 @@ export function remapBoundary3D(design: Boundary3D, oldGrid: Grid3D, grid: Grid3
   }), ...(design.keepInRegions && { keepInRegions: design.keepInRegions.map(remapRegion) }) }
 }
 
+/** Orbit representative of cell (x, z): fold across the mirror planes, then across the x <-> z diagonal. */
+export function foldXZ3D(x: number, z: number, nelx: number, nelz: number, mirrorX: boolean | undefined, mirrorZ: boolean | undefined, diagonal: boolean) {
+  const fx = mirrorX ? Math.min(x, nelx - 1 - x) : x, fz = mirrorZ ? Math.min(z, nelz - 1 - z) : z
+  return diagonal && fx > fz ? [fz, fx] as const : [fx, fz] as const
+}
+
 /** Brick masks are mirrored across the same representatives used by the optimizer. */
 export function brickMasks3D({ grid, params, passive }: Pick<SimpProblem3D, 'grid' | 'params' | 'passive'>) {
   const { nelx, nely, nelz } = grid
@@ -115,9 +121,10 @@ export function brickMasks3D({ grid, params, passive }: Pick<SimpProblem3D, 'gri
   const representatives = new Int32Array(count)
   const solid = new Uint8Array(count), voidMask = new Uint8Array(count)
   const mirrorX = params.symmetry?.includes('x'), mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
+  const diagonal = foldsXZDiagonal3D(grid, params.symmetry)
   for (let z = 0, e = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, e++) {
-    const rep = elementIndex(grid, mirrorX ? Math.min(x, nelx - 1 - x) : x,
-      mirrorY ? Math.min(y, nely - 1 - y) : y, mirrorZ ? Math.min(z, nelz - 1 - z) : z)
+    const [rx, rz] = foldXZ3D(x, z, nelx, nelz, mirrorX, mirrorZ, diagonal)
+    const rep = elementIndex(grid, rx, mirrorY ? Math.min(y, nely - 1 - y) : y, rz)
     representatives[e] = rep
     if (passive?.solid?.[e]) solid[rep] = 1
     if (passive?.void?.[e]) voidMask[rep] = 1

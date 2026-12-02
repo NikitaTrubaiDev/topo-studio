@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import { dictionaries, languages, type Message } from '../../i18n/dictionaries'
 import { cellSize, elementCount, type Grid3D } from '../../solver3d/types3d'
+import { validateProblem3D } from '../../solver3d/simp3d'
 import { presets3D, presetLoadCaseCount3D, presetStudioGrid3D, resolutions3D, skeletalMinFilterMm3D, studioTier3D } from '../../solver3d/presets3d'
 import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
 import Workbench3D, { branchingAlphaMax3D, estimateEtaMs, formatEta3D, prolongDisplayDensity3D, studioMemoryGate3D } from '../Workbench3D'
@@ -184,17 +185,17 @@ it('disables bone branching with an explanation on Adaptive Tet4', () => {
   expect(toggle().checked).toBe(false)
 })
 
-it('continues after the preset load cases instead of duplicating case-4 on the six-case Drone frame', () => {
+it('continues after the preset load cases instead of duplicating case-4 on the seven-case Drone frame', () => {
   mountFem()
   select('#preset-3d', 'droneFrame')
-  expect(presetLoadCaseCount3D('droneFrame')).toBe(6)
+  expect(presetLoadCaseCount3D('droneFrame')).toBe(7)
   const ids = () => previewCommand().problem.loadCases.map(item => item.id)
-  expect(ids()).toHaveLength(6)
+  expect(ids()).toHaveLength(7)
   act(() => button('Add case').click())
   const after = ids()
-  expect(after).toHaveLength(7)
-  expect(new Set(after).size).toBe(7)
-  expect(after.at(-1)).toBe('case-7')
+  expect(after).toHaveLength(8)
+  expect(new Set(after).size).toBe(8)
+  expect(after.at(-1)).toBe('case-8')
 })
 
 it('settles the implicit field on pause or completion', () => {
@@ -299,3 +300,46 @@ it('steps a selected Studio tier down to Ultra when a preset change pushes it ov
   expect(tier().value).toBe(String(studioTier3D - 1))
   expect(mount.querySelector('#implicit-studio-note-3d')?.textContent).toContain('Studio is unavailable')
 })
+
+const staleSkeletalFields = ['betaMax', 'continuation', 'penalStart', 'solveTolerance', 'liteFrames', 'sequencing', 'branching'] as const
+
+it.each([['Ultra', '3'], ['Studio', '4']])(
+  'switches Skeletal, Liquid and TPMS on the %s drone frame without stale skeletal params or a stuck error', (_, quality) => {
+    setDeviceMemory(16)
+    mountImplicit()
+    select('#implicit-preset-3d', 'droneFrame')
+    select('#implicit-quality-3d', quality)
+    const style = (key: 'skeletalBionic3d' | 'organicBionic3d' | 'tpmsLattice3d') => act(() => button(dictionaries.en[key]).click())
+    expect(previewCommand().problem.params.symmetry).toBe('xzDiag')
+    const branching = () => mount.querySelector<HTMLInputElement>('#implicit-bone-branching-3d-toggle')!
+    const alert = () => mount.querySelector('[role="alert"]')
+
+    // Bone branching and grid sequencing both live on the skeletal run.
+    act(() => branching().click())
+    const skeletal = previewCommand().problem.params
+    expect(skeletal).toMatchObject({ betaMax: 32, continuation: 'adaptive', penalStart: 1.5, solveTolerance: 'adaptive', liteFrames: true })
+    expect(skeletal.branching).toBeDefined()
+    expect(skeletal.sequencing).toBeDefined()
+    expect(() => validateProblem3D(previewCommand().problem)).not.toThrow()
+
+    // A worker error on the skeletal run must not survive a style switch.
+    act(() => ManualWorker.instances.at(-1)!.onmessage?.({ data: { type: 'error', issue: 'settings3dError' } }))
+    expect(alert()).not.toBeNull()
+
+    for (const next of ['organicBionic3d', 'tpmsLattice3d', 'skeletalBionic3d', 'tpmsLattice3d', 'organicBionic3d'] as const) {
+      style(next)
+      const { problem } = previewCommand()
+      expect(alert(), next).toBeNull()
+      expect(() => validateProblem3D(problem), next).not.toThrow()
+      expect(problem.params.symmetry, next).toBe('xzDiag')
+      if (next === 'skeletalBionic3d') {
+        expect(problem.params).toMatchObject({ betaMax: 32, penalStart: 1.5, heaviside: true })
+        expect(problem.params.branching).toBeUndefined()
+        expect(branching().checked).toBe(false)
+      } else {
+        for (const field of staleSkeletalFields) expect(problem.params[field], `${next} ${field}`).toBeUndefined()
+        expect(problem.params).toMatchObject({ heaviside: false, volFrac: 0.26, rmin: 1.8, penal: 3 })
+      }
+    }
+    expect(alert()).toBeNull()
+  }, 60_000)

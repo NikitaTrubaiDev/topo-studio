@@ -3,7 +3,7 @@ import { brickMasks3D, rigidComponents3D, rigidComponentsStable3D, rigidRankAt3D
 import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D } from './loads3d'
 import { elasticity3D } from './elementH8'
 import { tet4Stiffness } from './elementT4'
-import { cellSize, ProblemError3D, type SimpProblem3D } from './types3d'
+import { cellSize, foldsXZDiagonal3D, ProblemError3D, type SimpProblem3D } from './types3d'
 import { WasmFilter3D, type WasmBackend3D } from './wasmBackend'
 
 export function unstructuredTet4Element(positions: Float64Array, ids: ArrayLike<number>, E: number, nu: number) {
@@ -360,6 +360,7 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
   if (!rigidComponentsStable3D(components, supports, span, position, boundary.loaded)) throw new ProblemError3D('componentSupport3dError')
   const representatives = Int32Array.from(mesh.levels, (_, e) => e)
   const mirrors = [0, 1, 2].filter(d => problem.params.symmetry?.includes('xyz'[d]))
+  const diagonal = foldsXZDiagonal3D(problem.grid, problem.params.symmetry)
   if (mirrors.length) {
     const stride = 8
     const dims = mesh.dimensions.map(n => n * stride)
@@ -369,6 +370,7 @@ export function unstructuredSetup3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D
     for (let e = 0; e < elements; e++) {
       const location = coords(e)
       for (const axis of mirrors) location[axis] = Math.min(location[axis], dims[axis] - location[axis])
+      if (diagonal && location[0] > location[2]) [location[0], location[2]] = [location[2], location[0]]
       const rep = byPoint.get(location.join(','))
       if (rep === undefined) throw new Error('Missing mirrored tetrahedron')
       representatives[e] = rep

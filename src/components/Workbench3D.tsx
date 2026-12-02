@@ -23,7 +23,7 @@ import { adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngine
   presetStudioGrid3D, presetSymmetry3D, presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D,
   skeletalFilterRadius3D, skeletalParams3D, studioTier3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
-import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, type BoundaryTarget3D, type ElementType3D,
+import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, squareFootprint3D, type BoundaryTarget3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
   type SupportRegion3D, type Symmetry3D, type Vector3D } from '../solver3d/types3d'
 import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
@@ -49,6 +49,7 @@ type Dimension = 'widthMm' | 'heightMm' | 'depthMm'
 const dimensions = [['widthMm', 'width'], ['heightMm', 'height'], ['depthMm', 'depth3d']] as const
 export const symmetryLabels3D = {
   none: 'none', x: 'mirrorX', y: 'mirrorY', z: 'mirrorZ3d', xz: 'mirrorXZ3d', yz: 'mirrorYZ3d', xyz: 'mirrorXYZ3d',
+  xzDiag: 'mirrorXZDiag3d',
 } as const
 export const implicitStyleLabels3D = {
   skeletalBionic: 'skeletalBionic3d', organicBionic: 'organicBionic3d', tpmsLattice: 'tpmsLattice3d',
@@ -151,9 +152,11 @@ const sliders = [
   ['changeTol', 'changeTol3d', 'hint3dChangeTol', 0, 0.05, 0.001],
 ] as const
 
-export function incompatibleSymmetry(preset: Preset3D, value?: Symmetry3D) {
+/** Whether a symmetry cannot apply to a preset. The 8-way `xzDiag` also needs a footprint that is square in X and Z. */
+export function incompatibleSymmetry(preset: Preset3D, value?: Symmetry3D, grid?: Pick<Grid3D, 'nelx' | 'nelz' | 'widthMm' | 'depthMm'>) {
   const incompatible = { lBracket3d: 'xy', aeroBracket: 'y', droneFrame: 'y', suspensionUpright: 'xy', boltBracket3d: 'x' } as const
   const axes = incompatible[preset as keyof typeof incompatible]
+  if (value === 'xzDiag' && grid && !squareFootprint3D(grid)) return true
   return value !== 'none' && !!axes && Array.from(axes).some(axis => value?.includes(axis))
 }
 
@@ -376,6 +379,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const grid = imported?.grid ?? fitted.grid
   const adaptive = useMemo(() => adaptiveOverride ?? (imported ? defaultAdaptiveOptions3D : presetAdaptiveOptions3D(preset, grid)),
     [adaptiveOverride, imported, preset, grid])
+  // The 8-way diagonal symmetry needs a square X-Z footprint; fall back to the 4-way mirror when the grid stops being square.
+  useEffect(() => {
+    if (params.symmetry === 'xzDiag' && !squareFootprint3D(grid)) setParams(current => ({ ...current, symmetry: 'xz' }))
+  }, [grid, params.symmetry])
   const domainDensity = useMemo(() => imported && Float64Array.from(imported.passiveVoid, bit => Number(!bit)), [imported])
   const domainFraction = useMemo(() => domainDensity
     ? domainDensity.reduce((total, bit) => total + bit, 0) / domainDensity.length : 1, [domainDensity])
@@ -760,7 +767,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       ...current,
       volFrac: ImplicitSetup ? skeletal ? presetVolumeFraction3D(next, true) : defaultLiquidVolume3D
         : engineeringSwitch ? presetVolumeFraction3D(next) : current.volFrac,
-      symmetry: ImplicitSetup || engineering || incompatibleSymmetry(next, current.symmetry)
+      symmetry: ImplicitSetup || engineering || incompatibleSymmetry(next, current.symmetry,
+        resolvePresetGrid3D(next, resolution, isAdaptive, engineeringSwitch || imported ? presetSize3D(next) : size).grid)
         ? presetSymmetry3D(next, !!ImplicitSetup) : current.symmetry,
       preserveBoundaryMaterial: ImplicitSetup && engineeringSwitch ? !(skeletal && engineering) : current.preserveBoundaryMaterial,
     }))
@@ -836,8 +844,14 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       clearRun()
       const useSimp = next.style === 'skeletalBionic'
       setRminManual(false)
+      // Bone branching exists only for skeletal runs; leaving them must not leave the switch armed.
+      if (!useSimp) setBranchingOn(false)
+      // Rebuild from the defaults instead of spreading `current`: the Phase 16 skeletal fields
+      // (betaMax, continuation, penalStart, solveTolerance, liteFrames, sequencing, branching)
+      // would otherwise survive in the liquid and TPMS parameters. Only the symmetry carries over.
       setParams(current => ({
-        ...current, ...(useSimp ? skeletalParams3D : { ...defaultParams3D, heaviside: false, symmetry: current.symmetry }),
+        ...defaultParams3D, ...(useSimp ? skeletalParams3D : { heaviside: false }),
+        symmetry: current.symmetry,
         volFrac: useSimp ? presetVolumeFraction3D(preset, true) : defaultLiquidVolume3D,
         preserveBoundaryMaterial: !useSimp || !!imported || !isEngineeringPreset3D(preset),
       }))
@@ -1129,7 +1143,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
               {(Object.keys(symmetryLabels3D) as Symmetry3D[]).map(value => <option key={value} value={value}
-                disabled={incompatibleSymmetry(preset, value)}>{t(symmetryLabels3D[value])}</option>)}
+                disabled={incompatibleSymmetry(preset, value, grid)}>{t(symmetryLabels3D[value])}</option>)}
             </select>
           </LabeledControl>
           {symmetryNote && <p id="symmetry-note-3d" className="hint">{t(symmetryNote)}</p>}

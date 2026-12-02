@@ -12,8 +12,20 @@ export interface Grid3D {
 
 export type ElementType3D = 'hex8' | 'tet4' | 'adaptiveTet4'
 
-export const symmetries3D = ['none', 'x', 'y', 'z', 'xz', 'yz', 'xyz'] as const
+/** `xzDiag` is the 8-way square symmetry of the X-Z footprint (D4): both mirror planes plus
+ * the x <-> z diagonal. It needs a square footprint and silently acts as `xz` otherwise. */
+export const symmetries3D = ['none', 'x', 'y', 'z', 'xz', 'yz', 'xyz', 'xzDiag'] as const
 export type Symmetry3D = typeof symmetries3D[number]
+
+/** True when the grid is square in X and Z, so the x <-> z diagonal reflection is a lattice symmetry. */
+export function squareFootprint3D({ nelx, nelz, widthMm, depthMm }: Pick<Grid3D, 'nelx' | 'nelz' | 'widthMm' | 'depthMm'>) {
+  return nelx === nelz && Math.abs(widthMm - depthMm) <= 1e-6 * Math.max(widthMm, depthMm)
+}
+
+/** Whether the diagonal fold applies: `xzDiag` on a square footprint. Other grids fall back to `xz`. */
+export function foldsXZDiagonal3D(grid: Pick<Grid3D, 'nelx' | 'nelz' | 'widthMm' | 'depthMm'>, symmetry?: Symmetry3D) {
+  return symmetry === 'xzDiag' && squareFootprint3D(grid)
+}
 
 export interface SimpParams3D {
   /** Power applied to physical density in the stiffness interpolation. */

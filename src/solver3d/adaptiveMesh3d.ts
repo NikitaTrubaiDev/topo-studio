@@ -1,7 +1,7 @@
 import { snapNode3D } from './design3d'
 import { effectiveBrickMasks3D } from './loads3d'
 import { tetFaces } from './elementT4'
-import { cellSize, elementIndex, nodePosition, nodeIndex3D, ProblemError3D, type Grid3D, type SimpProblem3D } from './types3d'
+import { cellSize, elementIndex, nodePosition, nodeIndex3D, ProblemError3D, foldsXZDiagonal3D, type Grid3D, type SimpProblem3D } from './types3d'
 
 export interface AdaptiveOptions3D {
   refineLoads: boolean
@@ -196,6 +196,13 @@ export function generateAdaptiveMesh3D(problem: SimpProblem3D, field?: AdaptiveF
       const offset = Math.floor(i / stride) % dims[axis]
       const reflected = i + (dims[axis] - 1 - 2 * offset) * stride
       targets[i] = targets[reflected] = Math.max(targets[i], targets[reflected])
+    }
+  }
+  if (foldsXZDiagonal3D(grid, params.symmetry)) {
+    // The x <-> z diagonal closes the orbit: dims[0] === dims[2] on a square footprint.
+    for (let k = 0; k < dims[2]; k++) for (let j = 0; j < dims[1]; j++) for (let i = 0; i < k; i++) {
+      const a = ownerIndex(dims, i, j, k), b = ownerIndex(dims, k, j, i)
+      targets[a] = targets[b] = Math.max(targets[a], targets[b])
     }
   }
   let leafCount = leaves.length

@@ -73,7 +73,8 @@ export function presetVolumeFraction3D(id: Preset3D, implicit = false) {
 }
 
 export function presetSymmetry3D(id: Preset3D, implicit = false): Symmetry3D {
-  if (id === 'droneFrame' || id === 'aeroBracket') return 'xz'
+  if (id === 'droneFrame') return 'xzDiag'
+  if (id === 'aeroBracket') return 'xz'
   return id === 'suspensionUpright' || implicit && id !== 'lBracket3d' ? 'z' : 'none'
 }
 
@@ -118,7 +119,7 @@ export function presetCoarseSequencingGrid3D(_id: Preset3D, grid: Grid3D, iterat
 
 /** Number of load cases a preset defines (new user cases continue after it). */
 export function presetLoadCaseCount3D(id: Preset3D) {
-  return { droneFrame: 6, aeroBracket: 6, suspensionUpright: 3 }[id as EngineeringPreset3D] ?? 1
+  return { droneFrame: 7, aeroBracket: 6, suspensionUpright: 3 }[id as EngineeringPreset3D] ?? 1
 }
 
 export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)) {
@@ -314,7 +315,7 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
 
     const motors = [32, 188].flatMap(x => [32, 188].map(z =>
       ({ axis: 1, center: [x, 56, z], radius: 7.5, start: 48, end: 64 }) satisfies Ring3D))
-    const [hover, roll, pitch, sideX, sideZ, landing] = Array.from({ length: 6 }, loadCase)
+    const [hover, roll, pitch, sideX, sideZ, landing, hoverReverse] = Array.from({ length: 7 }, loadCase)
     motors.forEach((motor, i) => {
       hardware.ring(motor, 14)
       hardware.drill({ ...motor, start: -2, end: 66 })
@@ -322,13 +323,18 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
       const mount = hardware.pad(motor, 14, 1), leg = hardware.bore([motor])
       const left = i < 2 ? 1 : -1, front = i % 2 === 0 ? 1 : -1
       const name = `motor-${i + 1}`
-      // Mirror parity under x -> W - x and z -> D - z. Lift, landing and the in-plane
-      // side loads map onto themselves or onto their negatives, which leaves |sigma|
-      // unchanged. Yaw is an axial vector: a reflection reverses it, and the mirrored
-      // motor spins the other way, so counter-rotation keeps the hover case invariant.
-      // Roll and pitch reverse under one reflection only.
+      // The load set is closed under the square's eight symmetries (D4): x -> W - x,
+      // z -> D - z and the diagonal swap x <-> z. Each case maps onto itself or onto
+      // another case, up to sign, which leaves the von Mises envelope unchanged. Lift,
+      // landing and the in-plane side loads map onto themselves or their negatives; roll
+      // swaps with pitch and side-x with side-z under the diagonal. Yaw is an axial
+      // vector: a reflection reverses it. Counter-rotation keeps the hover case invariant
+      // under x and z, but the two diagonal motors map onto themselves under the swap,
+      // so it turns hover into its reversed-yaw twin, the last case.
       hover.push({ id: `${name}-lift`, kind: 'force', target: mount, vector: [0, 25, 0] },
         { id: `${name}-yaw`, kind: 'torque', target: mount, axis: 'y', momentNm: 0.32 * left * front })
+      hoverReverse.push({ id: `${name}-lift-reverse`, kind: 'force', target: mount, vector: [0, 25, 0] },
+        { id: `${name}-yaw-reverse`, kind: 'torque', target: mount, axis: 'y', momentNm: -0.32 * left * front })
       roll.push({ id: `${name}-roll`, kind: 'force', target: mount, vector: [0, 18 * left, 0] })
       pitch.push({ id: `${name}-pitch`, kind: 'force', target: mount, vector: [0, 18 * front, 0] })
       sideX.push({ id: `${name}-side-x`, kind: 'force', target: mount, vector: [15, 0, 0] })

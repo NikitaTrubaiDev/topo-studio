@@ -112,7 +112,7 @@ it.each([
 
 const angled = [118.75 * Math.sin(42 * Math.PI / 180), 118.75 * Math.cos(42 * Math.PI / 180)] as const
 it.each([
-  ['droneFrame', [[0, 100, 0], [0, 0, 0], [0, 0, 0], [60, 0, 0], [0, 0, 60], [0, 120, 0]]],
+  ['droneFrame', [[0, 100, 0], [0, 0, 0], [0, 0, 0], [60, 0, 0], [0, 0, 60], [0, 120, 0], [0, 100, 0]]],
   ['suspensionUpright', [[0, 1800, 0], [-1500, 1350, 0], [0, 0, 1200]]],
   ['aeroBracket', [[0, 100, 0], [106.25, 0, 0], [angled[0], angled[1], 0], [-106.25, 0, 0], [-angled[0], angled[1], 0], [0, 0, 0]]],
 ] as const)('%s transmits the design loads in every case', (preset, resultants) => {
@@ -127,7 +127,7 @@ it.each([
   expect(forces).toHaveLength(presetLoadCaseCount3D(preset))
   const moments = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? [])
     .filter(load => load.kind === 'torque').map(load => load.momentNm))
-  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32], suspensionUpright: [-150], aeroBracket: [] }[preset])
+  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32, -0.32, 0.32, 0.32, -0.32], suspensionUpright: [-150], aeroBracket: [] }[preset])
 })
 
 it.each([['droneFrame', 'xz'], ['aeroBracket', 'xz'], ['suspensionUpright', 'z']] as const)(
@@ -153,6 +153,41 @@ it.each([['droneFrame', 'xz'], ['aeroBracket', 'xz'], ['suspensionUpright', 'z']
       }
     }
   })
+
+it('drone frame load set is closed under the x <-> z diagonal and the full D4 group', () => {
+  // The diagonal swap maps roll to pitch and side-x to side-z. Yaw is axial, so the swap reverses it
+  // on the two diagonal motors: hover maps onto its reversed-yaw twin, never onto itself.
+  const { grid } = resolvePresetGrid3D('droneFrame', 0)
+  const { forces } = validateProblem3D(makePreset3D('droneFrame', grid))
+  const { nelx: nx, nely: ny, nelz: nz } = grid
+  expect(nx).toBe(nz)
+  const node = (x: number, y: number, z: number) => (z * (ny + 1) + y) * (nx + 1) + x
+  const reflect = (rhs: Float64Array, mx: boolean, mz: boolean, swap: boolean) => {
+    const image = new Float64Array(rhs.length)
+    for (let z = 0; z <= nz; z++) for (let y = 0; y <= ny; y++) for (let x = 0; x <= nx; x++) {
+      const from = 3 * node(x, y, z)
+      let [tx, tz] = [mx ? nx - x : x, mz ? nz - z : z]
+      let [fx, fz] = [(mx ? -1 : 1) * rhs[from], (mz ? -1 : 1) * rhs[from + 2]]
+      if (swap) [tx, tz, fx, fz] = [tz, tx, fz, fx]
+      const to = 3 * node(tx, y, tz)
+      image[to] = fx
+      image[to + 1] = rhs[from + 1]
+      image[to + 2] = fz
+    }
+    return image
+  }
+  const matches = (image: Float64Array, scale: number) => forces.findIndex(other =>
+    [1, -1].some(sign => other.every((value, i) => Math.abs(value - sign * image[i]) <= 1e-9 * scale)))
+  for (const [c, rhs] of forces.entries()) {
+    const scale = Math.max(...rhs.map(Math.abs))
+    for (const [mx, mz, swap] of [[true, false, false], [false, true, false], [false, false, true], [true, true, true]] as const) {
+      expect(matches(reflect(rhs, mx, mz, swap), scale), `case ${c + 1} mx=${mx} mz=${mz} swap=${swap}`).toBeGreaterThanOrEqual(0)
+    }
+  }
+  // The pairs the swap exchanges: roll <-> pitch, side-x <-> side-z, hover <-> reversed-yaw hover.
+  const partner = (c: number) => matches(reflect(forces[c], false, false, true), Math.max(...forces[c].map(Math.abs)))
+  expect([0, 1, 2, 3, 4, 5, 6].map(partner)).toEqual([6, 2, 1, 4, 3, 5, 0])
+})
 
 it.each(presets3D)('%s validates with feasible defaults at every quality and element type', preset => {
   for (const elementType of ['hex8', 'tet4', 'adaptiveTet4'] as const) {
@@ -333,15 +368,21 @@ it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP des
       const e = elementIndex(grid, x, y, z)
       const mirroredZ = elementIndex(grid, x, y, nz - z - 1)
       symmetric &&= density[e] === density[mirroredZ]
-      if (params.symmetry === 'xz') {
+      if (params.symmetry === 'xz' || params.symmetry === 'xzDiag') {
         const mirroredX = elementIndex(grid, nx - x - 1, y, z)
         symmetric &&= density[e] === density[mirroredX]
         stressDifference = Math.max(stressDifference, Math.abs(vonMises[e] - vonMises[mirroredX]),
           Math.abs(vonMises[e] - vonMises[mirroredZ]))
       }
+      if (params.symmetry === 'xzDiag') {
+        // The x <-> z diagonal: every orbit of the square has eight members.
+        const swapped = elementIndex(grid, z, y, x)
+        symmetric &&= density[e] === density[swapped]
+        stressDifference = Math.max(stressDifference, Math.abs(vonMises[e] - vonMises[swapped]))
+      }
     }
     expect(symmetric).toBe(true)
-    if (params.symmetry === 'xz') expect(stressDifference / frame.maxVonMises).toBeLessThan(0.003)
+    if (params.symmetry === 'xz' || params.symmetry === 'xzDiag') expect(stressDifference / frame.maxVonMises).toBeLessThan(0.003)
     if (preset === 'aeroBracket') {
       const peak = [0, 0, 0, 0]
       for (let z = 0; z < nz; z++) for (let y = 0; y < ny && (y + 0.5) * 96 / ny < 16; y++) for (let x = 0; x < nx; x++) {

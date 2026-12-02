@@ -12,10 +12,12 @@ import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
 import {
-  cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, symmetries3D,
+  cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
   type SimpProblem3D, type Snapshot3D,
 } from './types3d'
 
+/** Brick corner after the x <-> z diagonal swap: corner bits 0 (x) and 2 (z) trade places. */
+const swapCorners = (corner: number) => (corner & 2) | ((corner & 1) << 2) | ((corner >> 2) & 1)
 const positive = (value: number) => Number.isFinite(value) && value > 0
 const clamp = (x: number, low: number, high: number) => Math.min(high, Math.max(low, x))
 function dot(a: Float64Array, b: Float64Array) {
@@ -77,6 +79,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
   const masks = effectiveBrickMasks3D(problem)
   const { representatives, solid, voidMask } = masks
   const mirrorX = params.symmetry?.includes('x'), mirrorY = params.symmetry?.includes('y'), mirrorZ = params.symmetry?.includes('z')
+  const diagonal = foldsXZDiagonal3D(grid, params.symmetry)
   let solids = 0, allowed = 0
   const nodes = nodeCount(grid)
   for (let e = 0; e < count; e++) {
@@ -128,15 +131,25 @@ export function validateProblem3D(problem: SimpProblem3D) {
   // from the reflected one. Its overlapping tetrahedra must share a single value.
   const tieBrick = (mirrorX && nelx % 2 === 1) || (mirrorY && nely % 2 === 1) || (mirrorZ && nelz % 2 === 1)
   for (let z = 0, brick = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, brick++) {
-    const ry = mirrorY ? Math.min(y, nely - 1 - y) : y, rz = mirrorZ ? Math.min(z, nelz - 1 - z) : z
-    const rx = mirrorX ? Math.min(x, nelx - 1 - x) : x
-    const reflection = (x === rx ? 0 : 1) | (y === ry ? 0 : 2) | (z === rz ? 0 : 4)
+    const ry = mirrorY ? Math.min(y, nely - 1 - y) : y, mz = mirrorZ ? Math.min(z, nelz - 1 - z) : z
+    const mx = mirrorX ? Math.min(x, nelx - 1 - x) : x
+    const reflection = (x === mx ? 0 : 1) | (y === ry ? 0 : 2) | (z === mz ? 0 : 4)
+    // The x <-> z diagonal swaps corner bits 0 and 2. It keeps (x + y + z) parity, so each
+    // five-tetrahedron template maps onto itself and only the corner tetrahedra permute.
+    const swapped = diagonal && mx > mz
+    const [rx, rz] = swapped ? [mz, mx] : [mx, mz]
     const side = tetCorners[(x + y + z) & 1]
     const reflectedSide = tetCorners[(rx + ry + rz) & 1]
     for (let t = 0; t < 5; t++) {
       const e = 5 * brick + t
-      const corner = t && !tieBrick ? side[t][0] ^ reflection : -1
-      const mirrored = corner < 0 ? 0 : reflectedSide.findIndex((nodes, i) => i > 0 && nodes[0] === corner)
+      let corner = t && !tieBrick ? side[t][0] ^ reflection : -1
+      if (swapped && corner >= 0) corner = swapCorners(corner)
+      let mirrored = corner < 0 ? 0 : reflectedSide.findIndex((nodes, i) => i > 0 && nodes[0] === corner)
+      if (diagonal && mirrored && rx === rz) {
+        // A brick on the diagonal maps onto itself, so the swap pairs its corner tetrahedra instead.
+        const partner = swapCorners(reflectedSide[mirrored][0])
+        mirrored = Math.min(mirrored, reflectedSide.findIndex((nodes, i) => i > 0 && nodes[0] === partner))
+      }
       tetRepresentatives[e] = 5 * representatives[brick] + mirrored
       tetSolid[e] = solid[brick]
       tetVoid[e] = voidMask[brick]
