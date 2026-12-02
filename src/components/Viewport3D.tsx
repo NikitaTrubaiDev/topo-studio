@@ -2,8 +2,8 @@
 import {
   ACESFilmicToneMapping, ArrowHelper, BackSide, BoxGeometry, BufferAttribute, BufferGeometry, Color, ConeGeometry, CylinderGeometry,
   DirectionalLight, DoubleSide, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
-  MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Plane, Raycaster, Scene, SphereGeometry,
-  Vector2, Vector3, WebGLRenderer,
+  MathUtils, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, NeutralToneMapping, Object3D, PerspectiveCamera, Plane, Raycaster,
+  Scene, SphereGeometry, Vector2, Vector3, WebGLRenderer, type Texture,
 } from 'three'
 import { useTranslation } from '../i18n'
 import { fromMillimeters } from '../solver/lengthUnits'
@@ -14,7 +14,8 @@ import { cellSize, nodeIndex3D, nodePosition, type BoundaryTarget3D, type Grid3D
 import type { Surface3D, creaseGeometry3D } from '../solver3d/surface3d'
 import { sampleImplicitField, type ImplicitField, type ImplicitSettings, type Point3 } from '../solver3d/implicitSdf'
 import { createCamera3D, isFitShortcut, type CameraMode3D, type QuickView3D } from './camera3d'
-import { canRaymarchImplicit, implicitStressPalette, makeImplicitPicker, makeImplicitRaymarch, type ImplicitColorMode } from './implicitShader'
+import { canRaymarchImplicit, implicitStressPalette, makeImplicitPicker, makeImplicitRaymarch, type ImplicitColorMode, type ImplicitRenderQuality } from './implicitShader'
+import { createStudioEnvironment, studioFillDirection, studioKeyDirection } from './studioLighting'
 import { useImplicitPreview3D } from './implicitWorker3D'
 import { createSoftwareViewport3D } from './softwareViewport3D'
 import { designDomainMesh3D, firstVisibleMeshHit3D, pointVisible3D, snapEditNode3D } from './viewportPicking3d'
@@ -35,6 +36,22 @@ const choices = [
 export type ViewMode3D = typeof choices[number][0]
 
 const refinementPalette = ['#607fa5', '#34c5dd', '#f1ab49']
+
+/** `auto` renders drafts while the camera moves and a studio frame once it rests. */
+export type RenderQuality3D = 'auto' | ImplicitRenderQuality
+/** Pixel budgets of the implicit ray marcher. Studio frames also cap the device pixel ratio at 2. */
+export const draftPixelBudget3D = 350_000
+export const studioPixelBudget3D = 2_000_000
+export const studioIdleMs3D = 150
+const studioTargetMs = 150, studioShadowLimitMs = 250
+
+/** Device pixel ratio for the given canvas size: full in FEM views, budgeted in the implicit view. */
+export function viewportPixelRatio3D(width: number, height: number, devicePixelRatio: number, implicitView: boolean,
+  quality: ImplicitRenderQuality, studioBudget = studioPixelBudget3D) {
+  const dpr = Math.min(2, devicePixelRatio || 1)
+  if (!implicitView || !width || !height) return dpr
+  return Math.min(dpr, Math.sqrt((quality === 'draft' ? draftPixelBudget3D : studioBudget) / (width * height)))
+}
 const axes = ['X', 'Y', 'Z']
 
 function stressColor(color: Color, ratio: number) {
@@ -140,9 +157,68 @@ function createViewportBackend(canvas: HTMLCanvasElement) {
   if (!renderer && !software) throw new Error('No viewport rendering context')
   if (renderer) {
     renderer.toneMapping = ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1
     renderer.localClippingEnabled = true
   }
-  return { renderer, software }
+  let studio: ReturnType<typeof createStudioEnvironment> | null = null
+  return {
+    renderer, software,
+    /** PMREM of the analytic studio, baked once per renderer on first use. */
+    environment(): Texture | undefined {
+      if (studio === null) studio = renderer ? createStudioEnvironment(renderer) : undefined
+      return studio?.texture
+    },
+    dispose() {
+      studio?.dispose()
+      studio = null
+      renderer?.dispose()
+    },
+  }
+}
+
+// Times GPU work when EXT_disjoint_timer_query_webgl2 is available. Results
+// are polled for a few frames only while a query is pending, so an idle
+// viewport schedules no animation frames.
+function createGpuTimer(renderer: WebGLRenderer | undefined) {
+  let gl: WebGL2RenderingContext | undefined
+  let extension: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null
+  try {
+    gl = renderer?.getContext() as WebGL2RenderingContext | undefined
+    extension = gl?.getExtension('EXT_disjoint_timer_query_webgl2') ?? null
+  } catch {
+    extension = null
+  }
+  let pending: { query: WebGLQuery; done: (ms: number) => void } | undefined
+  let poll = 0
+  function check() {
+    poll = 0
+    if (!gl || !extension || !pending) return
+    const available = gl.getQueryParameter(pending.query, gl.QUERY_RESULT_AVAILABLE) as boolean
+    const disjoint = gl.getParameter(extension.GPU_DISJOINT_EXT) as boolean
+    if (!available && !disjoint) {
+      poll = requestAnimationFrame(check)
+      return
+    }
+    if (available && !disjoint) pending.done(Number(gl.getQueryParameter(pending.query, gl.QUERY_RESULT)) / 1e6)
+    gl.deleteQuery(pending.query)
+    pending = undefined
+  }
+  return {
+    measure(draw: () => void, done: (ms: number) => void) {
+      if (!gl || !extension || pending) { draw(); return }
+      const query = gl.createQuery()
+      if (!query) { draw(); return }
+      gl.beginQuery(extension.TIME_ELAPSED_EXT, query)
+      try { draw() } finally { gl.endQuery(extension.TIME_ELAPSED_EXT) }
+      pending = { query, done }
+      poll = requestAnimationFrame(check)
+    },
+    dispose() {
+      cancelAnimationFrame(poll)
+      if (pending) gl?.deleteQuery(pending.query)
+      pending = undefined
+    },
+  }
 }
 
 function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, software }: ReturnType<typeof createViewportBackend>) {
@@ -152,11 +228,14 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   const scene = new Scene()
   scene.background = new Color('#141d27')
   scene.add(new HemisphereLight('#d2e6ff', '#586c74', 2.15))
+  // The key and rim follow the analytic studio so CAD highlights agree with the implicit view.
   const key = new DirectionalLight('#e7efff', 4.1)
-  key.position.set(x * 0.75, y * 2, z * 3)
+  key.position.copy(center).addScaledVector(studioKeyDirection, span * 2)
+  key.target.position.copy(center)
   const rim = new DirectionalLight('#8ce0f4', 3.3)
-  rim.position.set(-x, y, -z * 2)
-  scene.add(key, rim)
+  rim.position.copy(center).addScaledVector(studioFillDirection, span * 2)
+  rim.target.position.copy(center)
+  scene.add(key, rim, key.target, rim.target)
   const ground = new GridHelper(span * 2, 28, '#394955', '#263541')
   ground.position.set(center.x, -0.035 * span, center.z)
   scene.add(ground)
@@ -181,46 +260,104 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   marker.visible = arrow.visible = false
   scene.add(model, implicitLayer, ghost, stock, keepIn, selection, hover, supports, loads, marker, arrow)
   const camera = new PerspectiveCamera(37, 1, span * 0.01, span * 25)
-  let pendingRender = 0, implicitView = false
+  let pendingRender = 0, implicitView = false, idle = 0
+  // Adaptive quality: drafts while the camera moves, then one studio frame once
+  // it rests. Rendering stays on demand, so nothing is drawn while idle.
+  const quality = { requested: 'auto' as RenderQuality3D, interacting: false, budget: studioPixelBudget3D, shadows: true,
+    last: undefined as ImplicitRenderQuality | undefined }
+  const current = (): ImplicitRenderQuality => quality.requested !== 'auto' ? quality.requested : quality.interacting ? 'draft' : 'studio'
+  const timer = createGpuTimer(renderer)
+  const layers = {
+    raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
+    picker: undefined as ReturnType<typeof makeImplicitPicker> | undefined,
+  }
+  const draw = () => {
+    pendingRender = 0
+    const frameQuality = current()
+    resizeBuffer(frameQuality)
+    const { raymarch } = layers
+    // The studio floor replaces the grid under an uncut implicit part.
+    ground.visible = !(implicitView && raymarch?.mesh.visible && !planes.length)
+    raymarch?.setQuality(frameQuality, quality.shadows)
+    if (renderer) {
+      renderer.toneMapping = implicitView ? NeutralToneMapping : ACESFilmicToneMapping
+      timer.measure(() => renderer.render(scene, camera), ms => {
+        canvas.dataset[frameQuality === 'draft' ? 'draftGpuMs' : 'studioGpuMs'] = ms.toFixed(2)
+        if (frameQuality !== 'studio' || !implicitView) return
+        // Keep later studio frames near budget on slow GPUs.
+        if (ms > studioTargetMs) quality.budget = Math.max(draftPixelBudget3D, quality.budget * MathUtils.clamp(studioTargetMs / ms, 0.5, 0.9))
+        if (ms > studioShadowLimitMs) quality.shadows = false
+      })
+      canvas.dataset.renderQuality = frameQuality
+      canvas.dataset.renderPixels = String(canvas.width * canvas.height)
+    } else if (software) software.render(scene, camera)
+    quality.last = frameQuality
+  }
   const render = () => {
     if (pendingRender) return
-    pendingRender = requestAnimationFrame(() => {
-      pendingRender = 0
-      if (renderer) renderer.render(scene, camera)
-      else if (software) software.render(scene, camera)
-    })
+    pendingRender = requestAnimationFrame(draw)
   }
-  const controls = createCamera3D(canvas, camera, center, span, render)
+  function interaction(active: boolean) {
+    clearTimeout(idle)
+    if (active) {
+      quality.interacting = true
+      return
+    }
+    idle = window.setTimeout(() => {
+      quality.interacting = false
+      if (quality.last !== current()) render()
+    }, studioIdleMs3D)
+  }
+  const controls = createCamera3D(canvas, camera, center, span, render, interaction)
   const planes: Plane[] = []
   const sectionPlanes = [new Plane(new Vector3(-1, 0, 0), x), new Plane(new Vector3(0, -1, 0), y),
     new Plane(new Vector3(0, 0, -1), z)]
-  function resizeBuffer() {
+  let bufferKey = ''
+  function resizeBuffer(frameQuality = current(), force = false) {
     const { clientWidth: w, clientHeight: h } = canvas
     if (!w || !h) return
     if (renderer) {
-      const ratio = implicitView ? Math.min(1, Math.sqrt(900_000 / (w * h))) : Math.min(2, window.devicePixelRatio || 1)
+      const ratio = viewportPixelRatio3D(w, h, window.devicePixelRatio, implicitView, frameQuality, quality.budget)
+      // Resizing reallocates and clears the drawing buffer, so skip no-op resizes.
+      const key = `${w}x${h}@${ratio}`
+      if (!force && key === bufferKey) return
+      bufferKey = key
       if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio)
       renderer.setSize(w, h, false)
     } else if (software) software.resize(w, h)
   }
   const resize = () => {
-    resizeBuffer()
+    resizeBuffer(current(), true)
     if (canvas.clientWidth && canvas.clientHeight) controls.resize(canvas.clientWidth / canvas.clientHeight)
   }
   resize()
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
   return { model, implicitLayer, ghost, stock, selection, hover, keepIn, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
-    raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
-    picker: undefined as ReturnType<typeof makeImplicitPicker> | undefined,
+    get raymarch() { return layers.raymarch },
+    set raymarch(value) { layers.raymarch = value },
+    get picker() { return layers.picker },
+    set picker(value) { layers.picker = value },
     setImplicitView(value: boolean) {
       if (implicitView === value) return
       implicitView = value
       resizeBuffer()
       render()
     },
+    setRenderQuality(value: RenderQuality3D) {
+      if (quality.requested === value) return
+      quality.requested = value
+      render()
+    },
+    /** A short interaction such as a hover update: draft now, studio after the idle delay. */
+    nudge() {
+      interaction(true)
+      interaction(false)
+    },
     dispose() {
       cancelAnimationFrame(pendingRender)
+      clearTimeout(idle)
+      timer.dispose()
       observer.disconnect()
       controls.dispose()
       disposeGroup(scene)
@@ -263,7 +400,7 @@ function femMesh(data: FemGeometry3D, wireframe: boolean, planes: Plane[], level
 }
 
 export function surfaceMesh(problem: SimpProblem3D, surface: Surface3D, planes: Plane[], frame?: TimedSnapshot3D,
-  render?: ReturnType<typeof creaseGeometry3D>) {
+  render?: ReturnType<typeof creaseGeometry3D>, environment?: Texture) {
   const { faceElements, triangles, vertices } = surface
   const geometry = new BufferGeometry()
   const stressMaterial = () => new MeshBasicMaterial({ vertexColors: true, toneMapped: false, side: FrontSide, clippingPlanes: planes })
@@ -320,7 +457,12 @@ export function surfaceMesh(problem: SimpProblem3D, surface: Surface3D, planes: 
     geometry.setAttribute('color', new BufferAttribute(colors, 3))
     return new Mesh(geometry, stressMaterial())
   }
-  return new Mesh(geometry, new MeshStandardMaterial({
+  // With the studio PMREM the CAD surface reads as machined metal. Without it
+  // (software or test renderers) it keeps the light-only Phase 15 look.
+  return new Mesh(geometry, environment ? new MeshPhysicalMaterial({
+    color: '#a3afbc', metalness: 0.55, roughness: 0.36, envMap: environment, envMapIntensity: 0.42,
+    side: FrontSide, clippingPlanes: planes,
+  }) : new MeshStandardMaterial({
     color: '#afc3d7', metalness: 0.37, roughness: 0.42, side: FrontSide, clippingPlanes: planes,
   }))
 }
@@ -376,7 +518,7 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
 }
 
 export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit,
-  importedModel, showMountingFace }: {
+  importedModel, showMountingFace, renderQuality = 'auto' }: {
   active: boolean
   problem: SimpProblem3D
   density: Float64Array | undefined
@@ -393,6 +535,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   importedModel?: boolean
   showMountingFace?: boolean
   editor: Editor3D
+  /** `auto` (default) drafts while the camera moves and renders a studio frame 150 ms after it rests. */
+  renderQuality?: RenderQuality3D
 }) {
   const { t, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const hintId = useId()
@@ -479,11 +623,13 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   }, [active, grid])
 
   useEffect(() => () => {
-    backend.current?.renderer?.dispose()
+    backend.current?.dispose()
     backend.current = undefined
   }, [])
 
   useEffect(() => { scene.current?.controls.setMode(cameraMode) }, [active, grid, cameraMode])
+
+  useEffect(() => { scene.current?.setRenderQuality(renderQuality) }, [active, grid, renderQuality])
 
   useEffect(() => {
     scene.current?.controls.setIsoDirection(mountingFace ? new Vector3(-1, 0.55, 0.68) : new Vector3(1, 1, 1))
@@ -499,10 +645,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const supported = implicitField && current.renderer && canRaymarchImplicit(current.renderer, implicitField)
     setFallbackNeeded(!!implicitField && !supported)
     if (current.raymarch && (!implicitView || (implicitField && (!supported || !current.raymarch.matches(implicitField))))) {
-      const { mesh } = current.raymarch
-      mesh.removeFromParent()
-      mesh.geometry.dispose()
-      mesh.material.dispose()
+      current.raymarch.dispose()
       current.raymarch = undefined
     }
     if (supported && implicitSettings && implicitColor) {
@@ -530,7 +673,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     if (!implicitField || !field.size.every((mm, axis) => mm === implicitField.size[axis])) return
     const { implicitLayer, planes } = current
     const matchingSection = fallback.request.type === 'implicit-mesh' && fallback.request.sectionMax === sectionMax
-    const skin = surfaceMesh(problem, surface, sectioned && !matchingSection ? planes : [])
+    const environment = backend.current?.environment()
+    const skin = surfaceMesh(problem, surface, sectioned && !matchingSection ? planes : [], undefined, undefined, environment)
     if (implicitColor === 'stress') {
       const vertices = surface.vertices
       const colors = new Float32Array(vertices.length), sample = new Float64Array(5), color = new Color()
@@ -547,6 +691,12 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         skin.material.metalness = 0
         skin.material.roughness = 0.8
       }
+    } else if (environment && skin.material instanceof MeshStandardMaterial) {
+      // The ray marcher's metal finishes, approximated by the PMREM material.
+      const aluminum = implicitColor === 'aluminum'
+      skin.material.color.set(aluminum ? '#f4f5f6' : '#c4bab0')
+      skin.material.metalness = 1
+      skin.material.roughness = aluminum ? 0.18 : implicitColor === 'blastedTitanium' ? 0.48 : 0.28
     }
     implicitLayer.add(skin)
     current.render()
@@ -602,7 +752,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       ? fem.geometry : undefined
     const solid = implicitView ? undefined : femView
       ? geometry?.triangles.length && femMesh(geometry, showEdges, clipping, refinementView ? problem.mesh?.levels : undefined)
-      : surface?.triangles.length ? surfaceMesh(problem, surface, clipping, view === 'stress' ? frame : undefined, renderData) : undefined
+      : surface?.triangles.length ? surfaceMesh(problem, surface, clipping, view === 'stress' ? frame : undefined, renderData,
+        view === 'stress' ? undefined : backend.current?.environment()) : undefined
     if (solid) {
       model.add(solid)
       const skin = solid instanceof Mesh ? solid : solid.children.find(object => object instanceof Mesh)
@@ -744,6 +895,8 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         arrow.setLength(length, length * .24, length * .13)
         arrow.setColor(new Color(caseColor3D(caseNumber(editor.caseId) - 1)))
       }
+      // Hover markers redraw on every pointer move, so keep those frames cheap.
+      editScene.nudge()
       render()
     }
     function place(event: MouseEvent) {

@@ -4,6 +4,7 @@ import { marchingTetrahedra } from './tetSurface3d'
 import { cadTriangleBudget, CadTriangleBudgetError, signedTriangleVolume6, triangleNormal, type Surface3D } from './surface3d'
 import { cellSize, elementCount, elementIndex, type ElementType3D, type Grid3D } from './types3d'
 import { surfaceValidator3D, validateSurface3D } from './surfaceValidation3d'
+import { extendAcrossMask3D, upsampleMonotone3D } from './implicitSdf'
 import type { PassiveMasks } from '../solver/types'
 
 import type { AdaptiveMesh3D } from './adaptiveMesh3d'
@@ -12,7 +13,10 @@ export { cadTriangleBudget, CadTriangleBudgetError, signedTriangleVolume6, trian
 export { marchingTetrahedra } from './tetSurface3d'
 
 export const maxSmoothingPasses3D = 12
+/** Tet4 bricks refine trilinearly up to this many elements. */
 const cadRefinementBudget = 20_000
+/** Hex8 densities refine 2× by monotone cubic reconstruction up to this many refined samples. */
+export const cadRefinedSampleBudget = 3_000_000
 
 const edges = [
   [0, 1], [1, 3], [3, 2], [2, 0], [4, 5], [5, 7], [7, 6], [6, 4], [0, 4], [1, 5], [3, 7], [2, 6],
@@ -80,7 +84,9 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
   crossing?: (lo: number, hi: number, fraction: number, axis: number) => number,
   prescribed?: Uint8Array, compactQuads = false): Surface3D {
   const area = nx * ny
-  const vertexCache = new Int32Array(field.length * 3).fill(-1)
+  // Edge vertices live in the two layers of the current cube slab; a rolling
+  // pair of layer caches keeps memory independent of the grid depth.
+  const layers = [new Int32Array(3 * area).fill(-1), new Int32Array(3 * area).fill(-1)]
   const vertices: number[] = [], triangles: number[] = []
   const pinned: number[] = []
   const ids = new Int32Array(8), next = new Int8Array(12), cuts = new Int8Array(4)
@@ -91,8 +97,9 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
     const [a, b] = edges[edge]
     const lo = Math.min(ids[a], ids[b]), hi = Math.max(ids[a], ids[b])
     const axis = hi - lo === 1 ? 0 : hi - lo === nx ? 1 : 2
-    const key = lo * 3 + axis
-    if (vertexCache[key] >= 0) return vertexCache[key]
+    const layer = Math.floor(lo / area), cache = layers[layer & 1]
+    const key = (lo - layer * area) * 3 + axis
+    if (cache[key] >= 0) return cache[key]
     const fraction = field[lo] / (field[lo] - field[hi])
     // Keep crossings distinct after rounding to GPU/STL precision.
     const adjusted = crossing?.(lo, hi, fraction, axis) ?? fraction
@@ -102,11 +109,12 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
     vertices.push(coordinate(0, x + p[0] + (axis === 0 ? t : 0)),
       coordinate(1, y + p[1] + (axis === 1 ? t : 0)), coordinate(2, z + p[2] + (axis === 2 ? t : 0)))
     if (prescribed) pinned[index] = prescribed[lo] || prescribed[hi]
-    vertexCache[key] = index
+    cache[key] = index
     return index
   }
 
   for (let z = 0; z < nz - 1; z++) for (let y = 0; y < ny - 1; y++) for (let x = 0; x < nx - 1; x++) {
+    if (x === 0 && y === 0) layers[(z + 1) & 1].fill(-1)
     const base = (z * ny + y) * nx + x
     ids[0] = base; ids[1] = base + 1; ids[2] = base + nx; ids[3] = base + nx + 1
     ids[4] = base + area; ids[5] = base + area + 1; ids[6] = base + area + nx; ids[7] = base + area + nx + 1
@@ -187,11 +195,13 @@ export function marchPaddedScalar3D(field: Float32Array | Float64Array, nx: numb
     ...(prescribed && { pinned: Uint8Array.from(pinned) }) }
 }
 
-/** Extract the cell-centered scalar field, with optional refinement on smaller grids.
- * Tet4 values are restricted by physical volume, independent of brick parity. */
+/** Extract the cell-centered scalar field, refined 2× when the budget allows:
+ * Hex8 by monotone cubic reconstruction up to 3 M refined samples, Tet4
+ * trilinearly on smaller grids. Tet4 values are restricted by physical volume,
+ * independent of brick parity. `refined` reports which path produced the mesh. */
 export function prepareCadSurface3D(density: ArrayLike<number>, grid: Grid3D, threshold: number, passes: number,
   passive?: PassiveMasks, elementType: ElementType3D = 'hex8', mesh?: AdaptiveMesh3D) {
-  if (elementType === 'adaptiveTet4') return prepareSurface3D(density, grid, threshold, passes, passive, elementType, mesh)
+  if (elementType === 'adaptiveTet4') return { ...prepareSurface3D(density, grid, threshold, passes, passive, elementType, mesh), refined: false }
   const { nelx, nely, nelz } = grid
   const count = elementCount(grid)
   if (density.length !== elementCount(grid, elementType)) throw new RangeError('Invalid CAD density input')
@@ -227,18 +237,87 @@ export function prepareCadSurface3D(density: ArrayLike<number>, grid: Grid3D, th
       floor[e] = threshold + Math.min((1 - threshold) * 0.5, 0.025 + 0.1 * (peak[e] - threshold))
     }
   }
-  if (count <= cadRefinementBudget) {
+  const smooth = elementType === 'hex8' ? 8 * count <= cadRefinedSampleBudget : count <= cadRefinementBudget
+  if (smooth) {
     try {
-      const { refined, samples, masks } = refineCadField(brick, floor, grid, passive)
+      const { refined, samples, masks } = elementType === 'hex8'
+        ? reconstructCadField(brick, floor, grid, passive, threshold) : refineCadField(brick, floor, grid, passive)
       const surface = marchCubes(samples, refined, threshold, masks, cadTriangleBudget)
-      return smoothSurface(surface, refined, passes, 0.5, -0.53, 0.35)
+      return { ...smoothSurface(surface, refined, passes, 0.5, -0.53, 0.35), refined: true }
     } catch (error) {
       if (!(error instanceof CadTriangleBudgetError)) throw error
     }
   }
   for (let e = 0; e < count; e++) brick[e] = Math.max(brick[e], floor[e])
   const surface = marchCubes(brick, grid, threshold, passive, cadTriangleBudget)
-  return smoothSurface(surface, grid, passes, 0.5, -0.53, 0.35)
+  return { ...smoothSurface(surface, grid, passes, 0.5, -0.53, 0.35), refined: false }
+}
+
+/** Hex8 densities at twice the resolution. Grey density filter results use
+ * the separable monotone cubic of the implicit view: C1 across cells without
+ * overshoot, so prescribed 0/1 plateaus stay exact. On nearly binary
+ * (projected) designs that cubic would reproduce the voxel staircase, so a C2
+ * cubic B-spline ramps the steps over two cells instead. Passive voids are
+ * first filled from their neighbors so material reaches the exact void faces,
+ * which the masks then cut. */
+function reconstructCadField(brick: Float64Array, floor: Float64Array, grid: Grid3D, passive: PassiveMasks | undefined,
+  threshold: number) {
+  const { nelx, nely, nelz } = grid
+  const refined = { ...grid, nelx: 2 * nelx, nely: 2 * nely, nelz: 2 * nelz }
+  const dimensions: [number, number, number] = [nelx, nely, nelz]
+  const voids = passive?.void?.some(Boolean) ? passive.void : undefined
+  const source = voids ? extendAcrossMask3D(brick, dimensions, voids) : brick
+  const fine = isNearlyBinary(brick, grid, threshold, passive) ? bSpline2x(source, dimensions) : upsampleMonotone3D(source, dimensions, 2)
+  const samples = new Float64Array(fine.length)
+  const masks = passive && { solid: new Uint8Array(samples.length), void: new Uint8Array(samples.length) }
+  for (let z = 0, i = 0; z < refined.nelz; z++) for (let y = 0; y < refined.nely; y++) for (let x = 0; x < refined.nelx; x++, i++) {
+    const owner = elementIndex(grid, x >> 1, y >> 1, z >> 1)
+    if (masks && passive?.void?.[owner]) { masks.void[i] = 1; continue }
+    if (masks && passive?.solid?.[owner]) { masks.solid[i] = 1; samples[i] = 1; continue }
+    samples[i] = Math.max(fine[i], floor[owner])
+  }
+  return { refined, samples, masks }
+}
+
+/** Whether most free cells on the threshold interface are saturated at 0 or 1. */
+function isNearlyBinary(brick: Float64Array, grid: Grid3D, threshold: number, passive?: PassiveMasks) {
+  const { nelx, nely, nelz } = grid, area = nelx * nely
+  let interfaces = 0, saturated = 0
+  for (let z = 0, e = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, e++) {
+    if (passive?.void?.[e] || passive?.solid?.[e]) continue
+    const inside = brick[e] >= threshold
+    const across = (n: number) => (brick[n] >= threshold) !== inside
+    if (!((x > 0 && across(e - 1)) || (x + 1 < nelx && across(e + 1)) || (y > 0 && across(e - nelx))
+      || (y + 1 < nely && across(e + nelx)) || (z > 0 && across(e - area)) || (z + 1 < nelz && across(e + area)))) continue
+    interfaces++
+    if (brick[e] <= 0.05 || brick[e] >= 0.95) saturated++
+  }
+  return interfaces > 0 && saturated >= 0.6 * interfaces
+}
+
+// Uniform cubic B-spline weights at the refined centers ±1/4 cell, offsets -2..+1 and -1..+2.
+const bSplineWeights = [(0.25 ** 3) / 6, 2 / 3 - 0.75 ** 2 + 0.75 ** 3 / 2, 2 / 3 - 0.25 ** 2 + 0.25 ** 3 / 2, (0.75 ** 3) / 6]
+
+/** Separable, clamp-to-edge cubic B-spline approximation at twice the cell-center resolution. */
+function bSpline2x(values: ArrayLike<number>, dimensions: [number, number, number]) {
+  let data = Float64Array.from(values)
+  const sizes = [...dimensions]
+  for (let axis = 0, stride = 1; axis < 3; axis++) {
+    const n = sizes[axis], block = n * stride, fine = new Float64Array(2 * data.length)
+    for (let start = 0; start < data.length; start += block) for (let offset = 0; offset < stride; offset++) {
+      const base = start + offset, at = (k: number) => data[base + Math.max(0, Math.min(n - 1, k)) * stride]
+      for (let m = 0; m < n; m++) {
+        const w = bSplineWeights
+        // Even refined samples sit at m - 1/4 and odd ones at m + 1/4.
+        fine[2 * start + offset + 2 * m * stride] = w[0] * at(m - 2) + w[1] * at(m - 1) + w[2] * at(m) + w[3] * at(m + 1)
+        fine[2 * start + offset + (2 * m + 1) * stride] = w[3] * at(m - 1) + w[2] * at(m) + w[1] * at(m + 1) + w[0] * at(m + 2)
+      }
+    }
+    data = fine
+    sizes[axis] *= 2
+    stride *= sizes[axis]
+  }
+  return data
 }
 
 function refineCadField(brick: Float64Array, floor: Float64Array, grid: Grid3D, passive?: PassiveMasks) {
@@ -419,3 +498,5 @@ export function vertexNormals({ vertices, triangles }: Surface3D) {
   }
   return normals
 }
+
+

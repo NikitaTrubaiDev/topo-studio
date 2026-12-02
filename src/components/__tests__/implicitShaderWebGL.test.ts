@@ -2,11 +2,11 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Plane, Raycaster, Vector3, type Vector4 } from 'three'
+import { Matrix4, Plane, Raycaster, Vector3, type Vector4 } from 'three'
 import { expect, it } from 'vitest'
 import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, sdBox, tpmsTypes, type Point3 } from '../../solver3d/implicitSdf'
 import { elementIndex, type AnalyticalFeature3D } from '../../solver3d/types3d'
-import { makeImplicitPicker, makeImplicitRaymarch } from '../implicitShader'
+import { implicitColorModes, makeImplicitPicker, makeImplicitRaymarch } from '../implicitShader'
 
 const grid = { nelx: 4, nely: 4, nelz: 4, widthMm: 48, heightMm: 48, depthMm: 48 }
 const solid = new Uint8Array(64), voidMask = new Uint8Array(64)
@@ -232,4 +232,159 @@ it.skipIf(!browser).each(shaderModes)('matches CPU and %s WebGL2 %s ray hits', (
   } finally {
     if (dirname(directory) === cache) rmSync(directory, { recursive: true, force: true, maxRetries: 5 })
   }
+}, 30000)
+
+type ShadingDraw = { program: number; target: Point3; camera: Point3; viewForward: Point3; overrides: Record<string, number> }
+
+// Serialized into the local browser fixture. It links each program, sets every
+// active uniform by its reflected type and reads back one shaded pixel per draw.
+function renderShading(sources: string[], values: Record<string, number | number[]>, draws: ShadingDraw[], dimensions: Point3,
+  rgba: number[], cutouts: number[]) {
+  const output = document.querySelector('#result')!
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const gl = canvas.getContext('webgl2')
+    if (!gl) throw Error('WebGL2 unavailable')
+    const vertex = '#version 300 es\nuniform vec3 rayTarget; out vec3 worldPoint; void main() {' +
+      'vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);' +
+      'gl_Position = vec4(p, 0.0, 1.0); worldPoint = rayTarget; }'
+    const programs = sources.map(source => {
+      const program = gl.createProgram()!
+      for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, source]] as const) {
+        const shader = gl.createShader(type)!
+        gl.shaderSource(shader, text)
+        gl.compileShader(shader)
+        const log = gl.getShaderInfoLog(shader)?.trim()
+        if (log || !gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(log || 'Shader compilation failed')
+        gl.attachShader(program, shader)
+        gl.deleteShader(shader)
+      }
+      gl.linkProgram(program)
+      const log = gl.getProgramInfoLog(program)?.trim()
+      if (log || !gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(log || 'Shader linking failed')
+      return program
+    })
+    for (const [unit, internal, format, data] of [[0, gl.RGBA16F, gl.RGBA, rgba], [1, gl.R16F, gl.RED, cutouts]] as const) {
+      gl.activeTexture(gl.TEXTURE0 + unit)
+      gl.bindTexture(gl.TEXTURE_3D, gl.createTexture())
+      gl.texImage3D(gl.TEXTURE_3D, 0, internal, ...dimensions, 0, format, gl.FLOAT, new Float32Array(data))
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    }
+    gl.disable(gl.DITHER)
+    const bytes = new Uint8Array(4)
+    const pixels = draws.map(({ program: index, target, camera, viewForward: [x, y, z], overrides }) => {
+      const program = programs[index]
+      gl.useProgram(program)
+      const all: Record<string, number | number[]> = { ...values, ...overrides, cameraPosition: camera, rayTarget: target,
+        viewMatrix: [1, 0, -x, 0, 0, 1, -y, 0, 0, 0, -z, 0, 0, 0, 0, 1] }
+      for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
+        const info = gl.getActiveUniform(program, i)!
+        const name = info.name.replace(/\[0\]$/, '')
+        const location = gl.getUniformLocation(program, info.name)
+        if (info.type === gl.SAMPLER_3D) { gl.uniform1i(location, name === 'voidTexture' ? 1 : 0); continue }
+        const value = all[name]
+        if (value === undefined) throw Error('No value for uniform ' + name)
+        const list = typeof value === 'number' ? [value] : value
+        if (info.type === gl.FLOAT) gl.uniform1f(location, list[0])
+        else if (info.type === gl.INT || info.type === gl.BOOL) gl.uniform1i(location, list[0])
+        else if (info.type === gl.FLOAT_VEC3) gl.uniform3fv(location, list)
+        else if (info.type === gl.FLOAT_VEC4) gl.uniform4fv(location, list)
+        else if (info.type === gl.FLOAT_MAT4) gl.uniformMatrix4fv(location, false, list)
+        else throw Error('Unexpected uniform type for ' + name)
+      }
+      gl.clearColor(0, 0, 0, 0)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
+      const error = gl.getError()
+      if (error) throw Error('GL error ' + error)
+      return [...bytes]
+    })
+    output.textContent = JSON.stringify({ pixels })
+  } catch (error) { output.textContent = String(error) }
+}
+
+function uniformValue(value: unknown): number | number[] | undefined {
+  if (typeof value === 'number') return value
+  if (typeof value === 'boolean') return +value
+  if (Array.isArray(value)) return value.flatMap(item => uniformValue(item) as number[])
+  if (value && typeof (value as { toArray?: unknown }).toArray === 'function') return (value as { toArray(): number[] }).toArray()
+}
+
+function runFixture(directoryPrefix: string, script: string, flags: string[]) {
+  const cache = resolve('.vite')
+  mkdirSync(cache, { recursive: true })
+  const directory = mkdtempSync(join(cache, directoryPrefix))
+  try {
+    const fixture = join(directory, 'index.html')
+    writeFileSync(fixture, '<!doctype html><pre id="result"></pre><script>' + script + '</script>')
+    const output = execFileSync(browser!, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+      ...flags, '--user-data-dir=' + join(directory, 'profile'),
+      '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 25000, windowsHide: true })
+    return output.match(/<pre id="result">([^<]*)<\/pre>/)?.[1]
+  } finally {
+    if (dirname(directory) === cache) rmSync(directory, { recursive: true, force: true, maxRetries: 5 })
+  }
+}
+
+it.skipIf(!browser).each(backends)('shades every finish, soft shadows and the ground catcher on %s without warnings', (_backend, flags) => {
+  // Two slabs: a floor (y < 12 mm) and a ceiling (y > 36 mm) with open space between.
+  const shaded = buildImplicitField({ ...input, passive: undefined, phi: Float64Array.from(density, (_, i) =>
+    Math.floor(i / grid.nelx) % grid.nely % 3 === 0 ? 1 : -1) })
+  const preview = makeImplicitRaymarch(shaded, [])
+  const { material, geometry } = preview.mesh
+  const header = '#version 300 es\nprecision highp float; precision highp int;\n' +
+    'uniform vec3 cameraPosition; uniform mat4 viewMatrix;\n'
+  const strip = (source: string) => header + source.replace(/^\s*#include <.*>$/gm, '')
+  const sources = [strip(material.fragmentShader), strip(preview.ground.material.fragmentShader)]
+  preview.update(shaded, { ...carved, style: 'organicBionic', blendMm: 1.5 }, 'titanium')
+  const values: Record<string, number | number[]> = { worldToClip: new Matrix4().toArray(), cameraNear: 0, cameraFar: 200, pixelAngle: 0.002 }
+  for (const [name, { value }] of Object.entries(preview.ground.material.uniforms)) {
+    const converted = uniformValue(value)
+    if (converted !== undefined && !(name in values)) values[name] = converted
+  }
+  const forward = (delta: Point3) => new Vector3(...delta).normalize().add(new Vector3(0.3, -0.4, 0.07)).normalize().toArray()
+  // Onto the top of the floor slab, which the ceiling slab shades from the key.
+  const face = { camera: [-12, 24, 24] as Point3, delta: [1, -0.25, 0] as Point3 }
+  const draw = (ray: typeof face, overrides: Record<string, number>): ShadingDraw => ({ program: 0, camera: ray.camera,
+    target: new Vector3(...ray.camera).add(new Vector3(...ray.delta)).toArray(), viewForward: forward(ray.delta), overrides })
+  const finishes = implicitColorModes.map((_, finish) => draw(face, { finish, studio: 1, softShadows: 0 }))
+  const shadows = [1, 0].map(softShadows => draw(face, { finish: 3, studio: 1, softShadows }))
+  const drafts = [draw(face, { finish: 0, studio: 0, softShadows: 0 })]
+  // The ceiling slab's key shadow falls toward +x; the floor at -x stays lit.
+  const groundY = preview.ground.material.uniforms.groundCenter.value.y
+  const floor = (x: number, z: number, steps: number): ShadingDraw => ({ program: 1, camera: [x, 80, z], target: [x, groundY, z],
+    viewForward: [0, -1, 0], overrides: { groundSteps: steps, groundHidden: 0 } })
+  const grounds = [floor(-20, 24, 48), floor(70, 24, 48), floor(70, 24, 16), { ...floor(70, 24, 48), overrides: { groundSteps: 48, groundHidden: 1 } }]
+  const draws = [...finishes, ...shadows, ...drafts, ...grounds]
+  geometry.dispose()
+  material.dispose()
+  preview.dispose()
+  const args = [sources, values, draws, shaded.dimensions, [...shaded.rgba],
+    shaded.voidSdf ? [...shaded.voidSdf] : Array.from({ length: shaded.rgba.length / 4 }, () => 0)].map(value => JSON.stringify(value))
+  const result = runFixture('implicit-shading-', '(' + renderShading.toString() + ')(' + args.join(',') + ')', flags)
+  expect(result).toMatch(/^\{"pixels":/)
+  const { pixels } = JSON.parse(result!) as { pixels: number[][] }
+  expect(pixels).toHaveLength(draws.length)
+  const [titanium, blasted, aluminum, bone, stress, shadowed, unshadowed, draft, litFloor, shadowFloor, draftFloor, hiddenFloor] = pixels
+  const sum = (pixel: number[]) => pixel[0] + pixel[1] + pixel[2]
+  for (const pixel of [titanium, blasted, aluminum, bone, stress, shadowed, unshadowed, draft]) {
+    expect(pixel[3]).toBe(255)
+    expect(sum(pixel)).toBeGreaterThan(30)
+  }
+  // Polished aluminium is the brightest, most neutral metal; bone is warm.
+  expect(sum(aluminum)).toBeGreaterThan(sum(titanium))
+  expect(bone[0] / Math.max(1, bone[2])).toBeGreaterThan(1.25 * aluminum[0] / Math.max(1, aluminum[2]))
+  expect(titanium[0]).toBeGreaterThan(titanium[2])
+  expect(Math.max(...stress.slice(0, 3)) - Math.min(...stress.slice(0, 3))).toBeGreaterThan(25)
+  expect(blasted).not.toEqual(titanium)
+  // The soft shadow only removes direct key light.
+  expect(sum(shadowed)).toBeLessThan(sum(unshadowed) - 20)
+  // The catcher darkens the floor under the part and fades in alpha only.
+  expect(litFloor[3]).toBeGreaterThan(0)
+  expect(sum(shadowFloor)).toBeLessThan(0.6 * sum(litFloor))
+  expect(sum(draftFloor)).toBeLessThan(0.6 * sum(litFloor))
+  expect(hiddenFloor).toEqual([0, 0, 0, 0])
 }, 30000)

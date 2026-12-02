@@ -15,9 +15,11 @@ export class DensityFilter3D {
   private readonly perCell: number
   private readonly rim: number[]
   private readonly voidMask?: Uint8Array
+  private readonly compact?: { starts: Uint32Array; columns: Uint32Array; weights: Float64Array }
   private wasm?: WasmFilter3D
 
-  constructor(private readonly grid: Grid3D, radius: number, passiveVoid?: Uint8Array, elementType: ElementType3D = 'hex8') {
+  constructor(private readonly grid: Grid3D, radius: number, passiveVoid?: Uint8Array,
+    elementType: ElementType3D = 'hex8', compact = false) {
     const { nelx, nely, nelz } = grid
     const count = elementCount(grid, elementType)
     const isTet = elementType === 'tet4'
@@ -52,6 +54,50 @@ export class DensityFilter3D {
     // stencils and one normalization per element, even at the largest radius.
     this.inverseWeight = new Float64Array(count)
     this.multiply(undefined, this.inverseWeight, false)
+    // Bound the optional CSR cache on both the JavaScript and WASM heaps.
+    if (compact && !isTet && count * this.stencils[0][0].delta.length <= 1_500_000) {
+      this.compact = this.compactRows()
+    }
+  }
+
+  private compactRows() {
+    const { nelx, nely, nelz } = this.grid
+    const { delta, offsets, weights } = this.stencils[0][0]
+    const count = this.inverseWeight.length
+    const starts = new Uint32Array(count + 1)
+    const columns = new Uint32Array(count * delta.length)
+    const values = new Float64Array(columns.length)
+    let e = 0, entries = 0
+    for (let z = 0; z < nelz; z++) for (let y = 0; y < nely; y++) for (let x = 0; x < nelx; x++, e++) {
+      if (this.inverseWeight[e]) {
+        for (let i = 0; i < delta.length; i++) {
+          const [dx, dy, dz] = offsets[i]
+          if (x + dx < 0 || x + dx >= nelx || y + dy < 0 || y + dy >= nely || z + dz < 0 || z + dz >= nelz) continue
+          const other = e + delta[i]
+          if (!this.inverseWeight[other]) continue
+          columns[entries] = other
+          values[entries++] = weights[i] * this.inverseWeight[e]
+        }
+      }
+      starts[e + 1] = entries
+    }
+    return { starts, columns: columns.subarray(0, entries), weights: values.subarray(0, entries) }
+  }
+
+  private multiplyCompact(input: Float64Array, output: Float64Array, transpose: boolean) {
+    const { starts, columns, weights } = this.compact!
+    if (transpose) {
+      output.fill(0)
+      for (let e = 0; e < input.length; e++) {
+        for (let j = starts[e]; j < starts[e + 1]; j++) output[columns[j]] += weights[j] * input[e]
+      }
+    } else {
+      for (let e = 0; e < output.length; e++) {
+        let value = 0
+        for (let j = starts[e]; j < starts[e + 1]; j++) value += weights[j] * input[columns[j]]
+        output[e] = value
+      }
+    }
   }
 
   private multiply(input: Float64Array | undefined, output: Float64Array, transpose: boolean) {
@@ -104,14 +150,18 @@ export class DensityFilter3D {
 
   apply(input: Float64Array, output: Float64Array) {
     if (this.accelerate(input, output, false)) return output
-    this.multiply(input, output, false)
+    if (this.compact) this.multiplyCompact(input, output, false)
+    else this.multiply(input, output, false)
     return output
   }
 
   transpose(input: Float64Array, output: Float64Array) {
     if (this.accelerate(input, output, true)) return output
-    output.fill(0)
-    this.multiply(input, output, true)
+    if (this.compact) this.multiplyCompact(input, output, true)
+    else {
+      output.fill(0)
+      this.multiply(input, output, true)
+    }
     return output
   }
 
@@ -122,12 +172,18 @@ export class DensityFilter3D {
     if (!backend) return
     const { nelx, nely, nelz } = this.grid
     const { perCell, inverseWeight } = this
+    const compact = this.compact
     const stencils = this.stencils.flat()
     const starts = new Uint32Array(stencils.length + 1)
     stencils.forEach(({ delta }, row) => { starts[row + 1] = starts[row] + delta.length })
     const entries = starts[stencils.length]
     try {
       this.wasm = new WasmFilter3D(backend, inverseWeight.length, memory => {
+        if (compact) {
+          const rows = memory.upload(compact.starts), columns = memory.upload(compact.columns), weights = memory.upload(compact.weights)
+          return (input, output, transpose) =>
+            backend.abi.filter_csr(inverseWeight.length, inverseWeight.length, rows, columns, weights, input, output, transpose)
+        }
         const rows = memory.upload(starts), inverse = memory.upload(inverseWeight)
         const shiftPtr = memory.allocate(16 * entries), weightPtr = memory.allocate(8 * entries)
         const shifts = new Int32Array(backend.abi.memory.buffer, shiftPtr, 4 * entries)
@@ -158,19 +214,45 @@ export class DensityFilter3D {
 
 /** Project the filtered field in place and record the derivative for HбµЂ. */
 export function projectDensity3D(
-  density: Float64Array, derivative: Float64Array, beta: number, solid: Uint8Array, voidMask: Uint8Array,
+  density: Float64Array, derivative: Float64Array, beta: number, solid: Uint8Array, voidMask: Uint8Array, eta = 0.5,
 ) {
-  const edge = Math.tanh(beta * 0.5)
+  const edge = Math.tanh(beta * eta)
+  const span = edge + Math.tanh(beta * (1 - eta))
   for (let i = 0; i < density.length; i++) {
     if (solid[i] || voidMask[i]) {
       density[i] = solid[i]
       derivative[i] = 0
     } else if (beta > 0) {
-      const mid = Math.tanh(beta * (density[i] - 0.5))
-      density[i] = (edge + mid) / (2 * edge)
-      derivative[i] = beta * (1 - mid * mid) / (2 * edge)
+      const mid = Math.tanh(beta * (density[i] - eta))
+      density[i] = (edge + mid) / span
+      derivative[i] = beta * (1 - mid * mid) / span
     } else {
       derivative[i] = 1
     }
   }
+}
+
+/** Match the weighted projected volume without re-filtering, using bracketed Newton steps. */
+export function volumeThreshold3D(density: Float64Array, weights: Float64Array, beta: number,
+  target: number, eta: number, tolerance: number) {
+  let low = 0, high = 1
+  for (let iteration = 0; iteration < 32; iteration++) {
+    const left = Math.tanh(beta * eta), right = Math.tanh(beta * (1 - eta))
+    const span = left + right
+    const leftSlope = beta * (1 - left * left), spanSlope = beta * (right * right - left * left)
+    let error = -target, slope = 0
+    for (let i = 0; i < density.length; i++) {
+      if (!weights[i]) continue
+      const mid = Math.tanh(beta * (density[i] - eta))
+      const value = (left + mid) / span
+      error += weights[i] * value
+      slope += weights[i] * (leftSlope - beta * (1 - mid * mid) - value * spanSlope) / span
+    }
+    if (Math.abs(error) <= tolerance) return eta
+    if (error > 0) low = eta
+    else high = eta
+    const next = eta - error / slope
+    eta = next > low && next < high ? next : (low + high) / 2
+  }
+  return undefined
 }

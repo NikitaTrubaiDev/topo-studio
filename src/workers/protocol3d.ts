@@ -9,11 +9,17 @@ import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from
 import type { ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
 import type { LevelSetSettings3D, LevelSetSnapshot3D } from '../solver3d/levelSet3d'
 
-export type TimedSnapshot3D = Snapshot3D & Partial<Pick<LevelSetSnapshot3D, 'phi' | 'targetVolFrac' | 'lambda'>> & { iterMs: number }
+export type TimedSnapshot3D = Snapshot3D & Partial<Pick<LevelSetSnapshot3D, 'phi' | 'targetVolFrac' | 'lambda'>> & {
+  iterMs: number
+  stage?: 'coarse' | 'fine'
+  /** Active grid for sequenced progress frames. */
+  grid?: Grid3D
+}
 export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?: LevelSetSettings3D }
   | { type: 'preview'; requestId: number; problem: SimpProblem3D; engine?: SolverEngine3D; levelSet?: LevelSetSettings3D }
   | { type: 'engine'; engine: SolverEngine3D }
-  | { type: 'start' | 'pause' | 'step' | 'reset' }
+  | { type: 'start' | 'step'; display?: boolean }
+  | { type: 'pause' | 'reset' }
   | { type: 'refine'; threshold?: number }
 export type WorkerEvent3D = { type: 'frame'; snapshot: TimedSnapshot3D }
   | Preview3D

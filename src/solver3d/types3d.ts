@@ -28,6 +28,20 @@ export interface SimpParams3D {
   /** Maximum absolute design change at convergence. */
   changeTol: number
   heaviside?: boolean
+  /** Maximum Heaviside steepness. Defaults to 8. */
+  betaMax?: number
+  /** Projection schedule. Defaults to fixed stages of 20 iterations. */
+  continuation?: 'fixed' | 'adaptive'
+  /** Initial stiffness exponent. Defaults to penal. */
+  penalStart?: number
+  /** Defaults to the strict residual schedule. */
+  solveTolerance?: 'strict' | 'adaptive'
+  /** Start on a coarse grid before transferring the design field. */
+  sequencing?: { coarseGrid: [number, number, number]; iterations: number }
+  /** Compute stress and copy displacements only for display frames. Defaults to false. */
+  liteFrames?: boolean
+  /** Optional local volume constraint for bone branching. */
+  branching?: { radiusMm: number; alphaMax: number; p?: number }
   symmetry?: Symmetry3D
   /** Preserve one layer of material at regional loads and supports. Defaults to true. */
   preserveBoundaryMaterial?: boolean
@@ -115,7 +129,9 @@ export interface Metrics3D {
 export interface Snapshot3D {
   iteration: number
   density: Float64Array
+  /** Empty on lite frames where stress was deferred. */
   vonMises: Float64Array
+  /** Empty on lite frames where displacements were deferred. */
   displacements: Float64Array[]
   compliance: number
   volFrac: number

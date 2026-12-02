@@ -46,7 +46,8 @@ scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | Impl
     const transfer = [surface.vertices.buffer, surface.triangles.buffer]
     if (surface.faceElements) transfer.push(surface.faceElements.buffer)
     if (surface.pinned) transfer.push(surface.pinned.buffer)
-    const render = cad && valid.stl ? creaseGeometry3D(surface) : undefined
+    // Organic regions blend at 65°; domain planes and passive faces stay crisp.
+    const render = cad && valid.stl ? creaseGeometry3D(surface, 65, { size: [grid.widthMm, grid.heightMm, grid.depthMm] }) : undefined
     if (render) transfer.push(render.positions.buffer, render.normals.buffer)
     send({ type: 'surface', requestId, surface, valid, render }, transfer)
   } catch (error) {

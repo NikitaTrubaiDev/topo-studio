@@ -176,6 +176,50 @@ it('reports the final true relative residual when PCG fails', async () => {
   }
 })
 
+it('tags sequenced frames and recovers lite displays on request, pause and step', async () => {
+  vi.useFakeTimers()
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  const grid = { ...presetGrid3D([8, 4, 4]), widthMm: 40, heightMm: 20, depthMm: 20 }
+  const problem = makePreset3D('cantilever3d', grid, {
+    ...defaultParams3D, liteFrames: true, sequencing: { coarseGrid: [4, 2, 2], iterations: 3 }, maxIter: 6, changeTol: 0,
+  })
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', problem, requestId: 90 })
+  expect(events.at(-1)).toMatchObject({ type: 'preview', density: new Float64Array(128).fill(problem.params.volFrac) })
+  send({ type: 'start' })
+  vi.advanceTimersToNextTimer()
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: {
+    iteration: 1, stage: 'coarse', grid: { nelx: 4, nely: 2, nelz: 2 }, vonMises: new Float64Array(0), displacements: [],
+  } })
+  send({ type: 'step', display: true })
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: {
+    iteration: 1, stage: 'coarse', vonMises: expect.any(Float64Array), displacements: [expect.any(Float64Array)],
+  } })
+  vi.advanceTimersToNextTimer()
+  send({ type: 'pause' })
+  expect(events.at(-2)).toMatchObject({ type: 'frame', snapshot: {
+    iteration: 2, stage: 'coarse', displacements: [expect.any(Float64Array)],
+  } })
+  expect(events.at(-1)).toEqual({ type: 'paused' })
+  send({ type: 'step' })
+  expect(events.at(-2)).toMatchObject({ type: 'frame', snapshot: { iteration: 3, stage: 'coarse', done: false } })
+  send({ type: 'step' })
+  expect(events.at(-2)).toMatchObject({ type: 'frame', snapshot: {
+    iteration: 4, stage: 'fine', grid, displacements: [expect.any(Float64Array)],
+  } })
+  send({ type: 'start' })
+  vi.runAllTimers()
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 6, stage: 'fine', done: true } })
+})
+
 it('transfers the tagged nonlinear Tet4 starting field and reuses solver state for Step', async () => {
   const events: WorkerEvent3D[] = []
   const scope = {

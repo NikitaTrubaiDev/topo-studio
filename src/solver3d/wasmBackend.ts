@@ -15,6 +15,8 @@ interface SolverExports {
   solver_drop(handle: number): number
   solver_buffer(handle: number, field: number): number
   solver_colors(handle: number): number
+  solver_passive(handle: number, mask: number): number
+  solver_stats_ex(handle: number): number
   solver_prepare(handle: number, e0: number, emin: number, penal: number): number
   solver_solve(handle: number, tolerance: number, limit: number): number
   filter_csr(rows: number, count: number, starts: number, columns: number, weights: number, input: number, output: number, transpose: number): number
@@ -38,6 +40,38 @@ function checkedProduct(...factors: number[]) {
 
 function requireLength(array: ArrayLike<unknown>, length: number) {
   if (array.length !== length) throw new RangeError('Unexpected WASM ABI array length')
+}
+
+/** Upper estimate for the structured solver's owned storage, including a possible void mask. */
+export function estimateStructuredBytes(grid: Grid3D, elementType: ElementType3D): number {
+  if (elementType === 'adaptiveTet4') return Infinity // The adaptive mesh is needed to size its sparse operator.
+  let dims = [grid.nelx, grid.nely, grid.nelz]
+  const cells = (shape: number[]) => checkedProduct(...shape)
+  const nodes = (shape: number[]) => checkedProduct(...shape.map(n => n + 1))
+  if (cells(dims) === 0) throw new RangeError('Empty WASM grid')
+
+  const tet = elementType === 'tet4'
+  const fineNodes = nodes(dims), fineCells = cells(dims)
+  const factorBytes = (shape: number[]) => {
+    const dofs = 3 * nodes(shape)
+    if (dofs > 6000) return 0
+    const [sx, sy] = shape.map(n => n + 1).sort((a, b) => a - b)
+    return dofs * (8 * (3 * (sx * sy + sx + 1) + 3) + 16)
+  }
+  let bytes = 1024 + (tet ? 1440 : 576) * 8 + 222 * fineNodes + (tet ? 269 : 73) * fineCells
+  if (Math.min(...dims) < 4) return bytes
+
+  bytes += (tet ? 412 : 556) * fineNodes + (tet ? 8 * fineCells : 36_864)
+  let coarseLevels = 0
+  while (Math.min(...dims) >= 4) {
+    const coarse = dims.map(n => Math.floor(n / 2))
+    const axes = 12 * dims.reduce((sum, n) => sum + n + 1, 0) + 40 * coarse.reduce((sum, n) => sum + n, 0)
+    bytes += 5120 + 547 * nodes(coarse) + 48 * cells(coarse) + axes
+    dims = coarse
+    const factor = factorBytes(dims)
+    if (++coarseLevels >= 2 && factor && Math.floor(factor / fineNodes) <= 155) break
+  }
+  return bytes + factorBytes(dims)
 }
 
 export class WasmMemory3D {
@@ -110,7 +144,8 @@ export async function loadWasmBackend3D(engine: SolverEngine3D = 'wasm') {
 export class WasmBackend3D {
   constructor(readonly abi: SolverExports) {}
 
-  structured(grid: Grid3D, fixed: Uint8Array, elementType: ElementType3D, matrices: readonly Float64Array[], nu: number) {
+  structured(grid: Grid3D, fixed: Uint8Array, elementType: ElementType3D, matrices: readonly Float64Array[], nu: number,
+    passiveVoid?: Uint8Array) {
     const { nelx, nely, nelz } = grid
     if (elementType !== 'hex8' && elementType !== 'tet4') throw new RangeError('Expected a structured element type')
     const tet = elementType === 'tet4'
@@ -121,10 +156,10 @@ export class WasmBackend3D {
     checkedProduct(nodeCount, 3, 8)
     checkedProduct(count, width / 3, 4)
     if (Math.min(nelx, nely, nelz) >= 4) {
-      checkedProduct(nodeCount, 27, 9, 8)
-      checkedProduct(count, width / 3, width / 3, 4)
+      checkedProduct(nodeCount, tet ? 10 : 14, 9, 4)
     }
     requireLength(fixed, nodeCount * 3)
+    if (passiveVoid && passiveVoid.length !== count) requireLength(passiveVoid, count / (tet ? 5 : 1))
     requireLength(matrices, tet ? 10 : 1)
     for (const matrix of matrices) requireLength(matrix, width * width)
     const ke = new Float64Array(matrices.length * width * width)
@@ -141,7 +176,14 @@ export class WasmBackend3D {
     try {
       const handle = this.abi.solver_structured(nelx, nely, nelz, stage.upload(fixed), stage.upload(ke),
         tet ? stage.upload(Uint8Array.from(tetCorners.flat(2))) : 0, stage.upload(coarseKe), coarse.length)
-      return new WasmSolver3D(this.abi, handle, count, fixed.length, width, tet ? 5 : 1)
+      const solver = new WasmSolver3D(this.abi, handle, count, fixed.length, width, tet ? 5 : 1)
+      try {
+        if (passiveVoid) solver.setPassiveVoid(passiveVoid)
+        return solver
+      } catch (error) {
+        solver.dispose()
+        throw error
+      }
     } finally {
       stage.dispose()
     }
@@ -203,6 +245,27 @@ export class WasmSolver3D {
       starts: this.memory.u32(this.addresses[7], this.abi.solver_colors(this.handle) + 1),
       order: this.memory.u32(this.addresses[8], this.count / this.perBrick),
     }
+  }
+
+  /** Accept per-element masks, or per-brick masks for structured Tet4. */
+  setPassiveVoid(mask: Uint8Array) {
+    if (this.perBrick > 1 && mask.length === this.count / this.perBrick) {
+      const expanded = new Uint8Array(this.count)
+      for (let e = 0; e < mask.length; e++) expanded.fill(mask[e], e * this.perBrick, (e + 1) * this.perBrick)
+      mask = expanded
+    }
+    requireLength(mask, this.count)
+    const stage = new WasmMemory3D(this.abi)
+    try {
+      if (this.abi.solver_passive(this.handle, stage.upload(mask)) !== 0) throw new Error('WASM solver rejected the passive void mask')
+    } finally {
+      stage.dispose()
+    }
+  }
+
+  get stats() {
+    const [mgLevels, bytes, coarsestDofs, scheme] = this.memory.f64(this.abi.solver_stats_ex(this.handle) >>> 0, 4)
+    return { mgLevels, bytes, coarsestDofs, galerkin: scheme === 1 }
   }
 
   prepare(density: Float64Array, material: SimpProblem3D['material'], penal: number) {

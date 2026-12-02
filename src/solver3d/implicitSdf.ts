@@ -45,6 +45,26 @@ export interface ImplicitFieldInput {
   stressReference?: number
   passive?: PassiveMasks
   threshold: number
+  /** Organic fields pack 2× bricks for previews. Final builds use the finest 2–4× reconstruction within budget. */
+  quality?: 'preview' | 'final'
+  /** The renderer's MAX_3D_TEXTURE_SIZE. Final builds never exceed min(this, 256) texels per axis. */
+  maxTextureSize?: number
+}
+
+/** Conservative WebGL2 3D texture edge (the guaranteed minimum) and the final-field texel budget. */
+export const implicitTextureLimit = 256
+export const implicitFinalTexelBudget = 8_000_000
+
+/** Reconstruction factor per brick: 2 for previews, the largest of 4 and 3 that fits for final builds. */
+export function implicitFieldFactor(bricks: readonly number[], quality: ImplicitFieldInput['quality'] = 'preview',
+  maxTextureSize?: number) {
+  if (quality !== 'final') return 2
+  const limit = Math.min(implicitTextureLimit, maxTextureSize !== undefined && maxTextureSize >= 1 ? Math.floor(maxTextureSize) : Infinity)
+  const count = bricks.reduce((product, n) => product * n, 1)
+  for (const factor of [4, 3]) {
+    if (bricks.every(n => factor * n <= limit) && factor ** 3 * count <= implicitFinalTexelBudget) return factor
+  }
+  return 2
 }
 
 export const defaultImplicitSettings: ImplicitSettings = {
@@ -409,13 +429,14 @@ type CachedImplicitMasks = {
   voidSdf?: Float32Array
 }
 type ImplicitFieldCache = {
-  masks?: CachedImplicitMasks
+  /** Passive transforms per packed resolution, so preview and final builds do not evict each other. */
+  masks: CachedImplicitMasks[]
   hardware?: { key: string; input: PassiveMasks; passive: PassiveMasks; reconstruct: Uint8Array }
 }
 
 /** Retain the stable passive distance transforms between frames in one worker. */
 export function createImplicitFieldBuilder() {
-  const cache: ImplicitFieldCache = {}
+  const cache: ImplicitFieldCache = { masks: [] }
   return (input: ImplicitFieldInput) => packImplicitField(input, cache)
 }
 
@@ -423,53 +444,80 @@ function sameMask(a?: Uint8Array, b?: Uint8Array) {
   return a === b || !!a && !!b && a.length === b.length && a.every((value, i) => value === b[i])
 }
 
-/** Separable, monotone cubic reconstruction at twice the cell-center resolution.
- * Zero tangents at extrema prevent overshoot and preserve prescribed plateaus. */
-function reconstructOrganic(values: ArrayLike<number>, bricks: Point3) {
+function cachedMasks(cache: ImplicitFieldCache | undefined, size: Point3, dimensions: Point3, bricks: Point3) {
+  return cache?.masks.find(entry => size.every((mm, axis) => mm === entry.size[axis] &&
+    dimensions[axis] === entry.dimensions[axis] && bricks[axis] === entry.bricks[axis]))
+}
+
+function storeMasks(cache: ImplicitFieldCache, entry: CachedImplicitMasks) {
+  const masks = cache.masks.filter(prior => !prior.dimensions.every((n, axis) => n === entry.dimensions[axis]))
+  masks.push(entry)
+  cache.masks = masks.slice(-3)
+}
+
+/** Separable, monotone cubic reconstruction at `factor / divisor` times the
+ * cell-center resolution. Zero tangents at extrema prevent overshoot and
+ * preserve prescribed plateaus. Fine center i lies at
+ * (divisor (2i + 1) - factor) / (2 factor) source centers. Integer remainders
+ * give exact rational weights, so mirror images stay bitwise symmetric. */
+function reconstructOrganic(values: ArrayLike<number>, bricks: Point3, factor = 2, divisor = 1) {
   const dimensions = [...bricks]
+  if (dimensions.some(n => n * factor % divisor)) throw new RangeError('Non-integer reconstruction size')
   const tangent = (a: number, b: number) => a * b > 0 ? 2 * a * b / (a + b) : 0
+  const scale = 2 * factor
   for (let axis = 0, stride = 1; axis < 3; axis++) {
-    const length = dimensions[axis], block = length * stride
-    const fine = new Float32Array(values.length * 2)
-    for (let i = 0; i < 2 * length; i++) {
-      const at = Math.max(0, Math.min(length - 1, (i - 0.5) / 2)), j = Math.floor(at)
-      const t = at - j, u = 1 - t
+    const length = dimensions[axis], block = length * stride, fineLength = length * factor / divisor
+    const fine = new Float32Array(values.length / length * fineLength)
+    for (let i = 0; i < fineLength; i++) {
+      const numerator = divisor * (2 * i + 1) - factor
+      let j = numerator <= 0 ? 0 : Math.floor(numerator / scale), remainder = numerator - j * scale
+      if (numerator <= 0 || j >= length - 1) {
+        j = Math.min(j, length - 1)
+        remainder = 0
+      }
+      const t = remainder / scale, u = (scale - remainder) / scale
       const previous = Math.max(0, j - 1), next = Math.min(length - 1, j + 1), last = Math.min(length - 1, j + 2)
       for (let start = 0; start < values.length; start += block) for (let offset = 0; offset < stride; offset++) {
         const base = start + offset
         const a = values[base + j * stride], b = values[base + next * stride]
         const m = tangent(a - values[base + previous * stride], b - a)
         const n = tangent(b - a, values[base + last * stride] - b)
-        fine[2 * start + offset + i * stride] = u * u * ((1 + 2 * t) * a + t * m)
+        fine[start / length * fineLength + offset + i * stride] = u * u * ((1 + 2 * t) * a + t * m)
           + t * t * ((1 + 2 * u) * b - u * n)
       }
     }
     values = fine
-    dimensions[axis] *= 2
-    stride *= dimensions[axis]
+    dimensions[axis] = fineLength
+    stride *= fineLength
   }
   return values as Float32Array
 }
 
-/** Relax distance-transform ripples. Use the same physical Gaussian width on
- * all three axes for skeletal fields, even when the cells are anisotropic. */
-function smoothOrganicDistances(distance: Float32Array, dimensions: Point3, pitch?: Point3) {
-  const sigma = pitch ? 1.5 * Math.min(...pitch) : 0
+/** Monotone cubic upsampling of a cell-centered scalar grid by an integer factor (X fastest). */
+export function upsampleMonotone3D(values: ArrayLike<number>, dimensions: Point3, factor: number) {
+  if (!Number.isInteger(factor) || factor < 1 || !dimensions.every(n => Number.isInteger(n) && n > 0)
+    || values.length !== dimensions[0] * dimensions[1] * dimensions[2]) throw new RangeError('Invalid upsampling input')
+  return reconstructOrganic(values, dimensions, factor)
+}
+
+/** Replace masked cells by the mean of their resolved neighbors, front by front. */
+export function extendAcrossMask3D(values: ArrayLike<number>, dimensions: Point3, mask: Uint8Array) {
+  return extendAcrossHardware(values, dimensions, mask)
+}
+
+/** Relax distance-transform ripples of the liquid level set without changing
+ * the sign of any texel, preserving the phase found by the level-set solver. */
+function smoothLiquidDistances(distance: Float32Array, dimensions: Point3) {
   let source = distance
   let target: Float32Array = new Float32Array(distance.length)
   const temporary = new Float32Array(distance.length)
   for (let axis = 0, stride = 1; axis < 3; axis++) {
     const length = dimensions[axis], block = length * stride
-    const weight = pitch ? Math.exp(-0.5 * (pitch[axis] / sigma) ** 2) : 0.5
-    const outer = pitch ? weight ** 4 : 0
     for (let start = 0; start < distance.length; start += block) {
       for (let i = start; i < start + block; i++) {
         const low = Math.max(start + i % stride, i - stride)
         const high = Math.min(start + block - stride + i % stride, i + stride)
-        const lower = Math.max(start + i % stride, i - 2 * stride)
-        const upper = Math.min(start + block - stride + i % stride, i + 2 * stride)
-        target[i] = (source[i] + weight * (source[low] + source[high]) + outer * (source[lower] + source[upper]))
-          / (1 + 2 * (weight + outer))
+        target[i] = (source[i] + 0.5 * (source[low] + source[high])) / 2
       }
     }
     const next = source === distance ? temporary : source
@@ -480,11 +528,349 @@ function smoothOrganicDistances(distance: Float32Array, dimensions: Point3, pitc
   for (let i = 0; i < distance.length; i++) {
     const original = distance[i], filtered = source[i]
     const sign = Math.sign(original)
-    // A small outward offset compensates for Gaussian shrinkage of thin
-    // struts. Liquid keeps its phase constraint from the level-set solver.
-    distance[i] = halfFloat(pitch ? filtered - 0.18 * sigma : sign * Math.max(0.35 * Math.abs(original), sign * filtered))
+    distance[i] = halfFloat(sign * Math.max(0.35 * Math.abs(original), sign * filtered))
   }
   return distance
+}
+
+/** Taubin's non-shrinking λ|μ pair: the λ step smooths and the slightly
+ * larger μ step re-expands, so curvature no longer erodes thin struts. Each
+ * pass applies the pair at strides of one and one half coarse cells: the half
+ * stride removes texel ripples and the full stride flattens voxel staircases.
+ * The band is measured in 2× preview texels. */
+export const sdfFairing = { lambda: 0.5, mu: -0.53, passes: 5, strideTexels: [2, 1], bandTexels: 5 } as const
+
+/** Accurate signed distance in mm (negative inside) to the zero set of a field
+ * that is non-positive inside. Every interface texel estimates its subcell
+ * distance and tangent plane. Texels within `radius` measure to the plane of
+ * the nearest of these closest points, the rest to the nearest interface
+ * texel, and an axial Lipschitz relaxation keeps the certified march slopes
+ * near one. Each step depends only on values and integer offsets, so
+ * mirror-symmetric input stays exactly symmetric. */
+function redistance(phi: Float32Array, dimensions: Point3, pitch: Point3, far: number, radius = 2) {
+  const [nx, ny, nz] = dimensions, count = phi.length, layer = nx * ny
+  const strides: Point3 = [1, nx, layer]
+  const output = new Float32Array(count)
+  let inside = 0
+  for (let i = 0; i < count; i++) if (phi[i] <= 0) inside++
+  if (inside === 0 || inside === count) return output.fill(inside ? -far : far)
+
+  // Subcell distance of each interface texel (Russo & Smereka 2000) and its
+  // tangent plane from the central-difference normal.
+  const sites: number[] = [], frames: number[] = []
+  const coordinates = [0, 0, 0], central = [0, 0, 0]
+  for (let z = 0, i = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
+    const value = phi[i], solid = value <= 0
+    if ((x === 0 || (phi[i - 1] <= 0) === solid) && (x + 1 === nx || (phi[i + 1] <= 0) === solid)
+      && (y === 0 || (phi[i - nx] <= 0) === solid) && (y + 1 === ny || (phi[i + nx] <= 0) === solid)
+      && (z === 0 || (phi[i - layer] <= 0) === solid) && (z + 1 === nz || (phi[i + layer] <= 0) === solid)) continue
+    coordinates[0] = x; coordinates[1] = y; coordinates[2] = z
+    let steepest = 0, gradient = 0
+    for (let axis = 0; axis < 3; axis++) {
+      const stride = strides[axis], at = coordinates[axis], n = dimensions[axis]
+      const below = at > 0 ? value - phi[i - stride] : undefined
+      const above = at + 1 < n ? phi[i + stride] - value : undefined
+      const mean = below === undefined ? above ?? 0 : above === undefined ? below : (above + below) / 2
+      // The largest one-sided slope keeps the estimate below both axial crossings.
+      const largest = Math.max(Math.abs(mean), Math.abs(below ?? 0), Math.abs(above ?? 0)) / pitch[axis]
+      central[axis] = mean / pitch[axis]
+      steepest += largest * largest
+      gradient += central[axis] * central[axis]
+    }
+    const distance = Math.abs(value) / Math.sqrt(steepest)
+    // Opposing one-sided slopes mark a sheet thinner than two texels: no reliable plane.
+    const planar = distance > 0 && gradient >= 0.25 * steepest
+    const toward = (solid ? 1 : -1) * distance / Math.sqrt(gradient)
+    sites.push(i)
+    for (let axis = 0; axis < 3; axis++) frames.push(planar ? toward * central[axis] : 0)
+    for (let axis = 0; axis < 3; axis++) frames.push(planar ? central[axis] / Math.sqrt(gradient) : 0)
+    frames.push(distance)
+  }
+
+  // Each texel takes the nearest closest point, measured to its tangent plane.
+  // Ties keep the smaller plane distance, independent of the visiting order.
+  const nearest = new Float64Array(count).fill(Infinity)
+  const magnitude = new Float64Array(count).fill(Infinity)
+  const [px, py, pz] = pitch
+  for (let s = 0; s < sites.length; s++) {
+    const site = sites[s], sx = site % nx, sy = Math.floor(site / nx) % ny, sz = Math.floor(site / layer)
+    const f = 7 * s
+    const dx = frames[f], dy = frames[f + 1], dz = frames[f + 2]
+    const nxs = frames[f + 3], nys = frames[f + 4], nzs = frames[f + 5], own = frames[f + 6]
+    const planar = nxs !== 0 || nys !== 0 || nzs !== 0
+    const x0 = Math.max(0, sx - radius), x1 = Math.min(nx - 1, sx + radius)
+    const y0 = Math.max(0, sy - radius), y1 = Math.min(ny - 1, sy + radius)
+    const z0 = Math.max(0, sz - radius), z1 = Math.min(nz - 1, sz + radius)
+    for (let z = z0; z <= z1; z++) {
+      const ez = (z - sz) * pz - dz, ez2 = ez * ez, nez = nzs * ez
+      for (let y = y0; y <= y1; y++) {
+        const ey = (y - sy) * py - dy, eyz = ey * ey + ez2
+        let k = (z * ny + y) * nx + x0
+        for (let x = x0; x <= x1; x++, k++) {
+          const ex = (x - sx) * px - dx
+          const squared = ex * ex + eyz
+          if (squared > nearest[k]) continue
+          const plane = planar ? Math.abs(nxs * ex + nys * ey + nez) : squared === 0 ? own : Math.sqrt(squared)
+          if (squared < nearest[k]) {
+            nearest[k] = squared
+            magnitude[k] = plane
+          } else if (plane < magnitude[k]) magnitude[k] = plane
+        }
+      }
+    }
+  }
+  let unreached = 0
+  for (let i = 0; i < count; i++) if (magnitude[i] === Infinity) unreached++
+  if (unreached) {
+    // Exact distance to the nearest interface texel center elsewhere.
+    const squared = new Float64Array(count).fill(Infinity)
+    for (const site of sites) squared[site] = 0
+    squaredDistanceTransform(squared, dimensions, pitch)
+    for (let i = 0; i < count; i++) if (magnitude[i] === Infinity) magnitude[i] = Math.sqrt(squared[i])
+  }
+
+  // Reduce-only relaxation to the largest axially 1-Lipschitz minorant. The
+  // fixed point is unique, so the sweep order cannot break mirror symmetry.
+  const solid = new Uint8Array(count)
+  for (let i = 0; i < count; i++) solid[i] = Number(phi[i] <= 0)
+  // One full pass finds every violation; a worklist then propagates decreases.
+  let queue = new Int32Array(1024), head = 0, tail = 0
+  const queued = new Uint8Array(count)
+  const push = (i: number) => {
+    if (queued[i]) return
+    if (tail === queue.length) {
+      const grown = new Int32Array(2 * queue.length)
+      grown.set(queue.subarray(head, tail))
+      tail -= head
+      head = 0
+      queue = grown
+    }
+    queued[i] = 1
+    queue[tail++] = i
+  }
+  const relax = (i: number) => {
+    const x = i % nx, y = Math.floor(i / nx) % ny, z = Math.floor(i / layer)
+    let best = magnitude[i]
+    const side = solid[i]
+    if (x > 0 && solid[i - 1] === side && magnitude[i - 1] + px < best) best = magnitude[i - 1] + px
+    if (x + 1 < nx && solid[i + 1] === side && magnitude[i + 1] + px < best) best = magnitude[i + 1] + px
+    if (y > 0 && solid[i - nx] === side && magnitude[i - nx] + py < best) best = magnitude[i - nx] + py
+    if (y + 1 < ny && solid[i + nx] === side && magnitude[i + nx] + py < best) best = magnitude[i + nx] + py
+    if (z > 0 && solid[i - layer] === side && magnitude[i - layer] + pz < best) best = magnitude[i - layer] + pz
+    if (z + 1 < nz && solid[i + layer] === side && magnitude[i + layer] + pz < best) best = magnitude[i + layer] + pz
+    if (best >= magnitude[i]) return
+    magnitude[i] = best
+    if (x > 0) push(i - 1)
+    if (x + 1 < nx) push(i + 1)
+    if (y > 0) push(i - nx)
+    if (y + 1 < ny) push(i + nx)
+    if (z > 0) push(i - layer)
+    if (z + 1 < nz) push(i + layer)
+  }
+  for (let i = 0; i < count; i++) relax(i)
+  while (head < tail) {
+    const i = queue[head++]
+    queued[i] = 0
+    relax(i)
+  }
+  const floor = far * 1e-7
+  for (let i = 0; i < count; i++) {
+    const value = Math.min(far, Math.max(floor, magnitude[i]))
+    output[i] = solid[i] ? -value : value
+  }
+  return output
+}
+
+/** Felzenszwalb–Huttenlocher squared Euclidean transform in mm², in place. */
+function squaredDistanceTransform(values: Float64Array, dimensions: Point3, pitch: Point3) {
+  const count = values.length, length = Math.max(...dimensions)
+  const parabola = new Int32Array(length), breaks = new Float64Array(length + 1), line = new Float64Array(length)
+  const strides = [1, dimensions[0], dimensions[0] * dimensions[1]]
+  for (let axis = 0; axis < 3; axis++) {
+    const stride = strides[axis], n = dimensions[axis], scale = pitch[axis] ** 2
+    for (let block = 0; block < count; block += stride * n) for (let offset = 0; offset < stride; offset++) {
+      const start = block + offset
+      let last = -1
+      for (let i = 0; i < n; i++) {
+        line[i] = values[start + i * stride]
+        if (line[i] === Infinity) continue
+        let cross = -Infinity
+        while (last >= 0) {
+          const previous = parabola[last]
+          cross = (line[i] - line[previous]) / (2 * scale * (i - previous)) + (i + previous) / 2
+          if (cross > breaks[last]) break
+          last--
+        }
+        parabola[++last] = i
+        breaks[last] = last === 0 ? -Infinity : cross
+      }
+      if (last < 0) continue
+      breaks[last + 1] = Infinity
+      let best = 0
+      for (let i = 0; i < n; i++) {
+        while (breaks[best + 1] < i) best++
+        const p = parabola[best]
+        values[start + i * stride] = line[p] + scale * (i - p) ** 2
+      }
+    }
+  }
+  return values
+}
+
+/** Texels the fairing must not move: within blend + 1 texel of the domain
+ * planes, whose clip owns the shape there, or of analytical hardware, whose
+ * exact composition owns the bores, bosses and their fillets. */
+function fairingLock(dimensions: Point3, pitch: Point3, features: readonly AnalyticalFeature3D[] | undefined, blendMm: number) {
+  const [nx, ny] = dimensions, layer = nx * ny
+  const margin = blendMm + Math.max(...pitch)
+  const edge = (i: number, axis: number) => Math.min(i + 0.5, dimensions[axis] - i - 0.5) * pitch[axis] < margin
+  return (i: number) => {
+    const x = i % nx, y = Math.floor(i / nx) % ny, z = Math.floor(i / layer)
+    if (edge(x, 0) || edge(y, 1) || edge(z, 2)) return true
+    if (!features?.length) return false
+    const px = (x + 0.5) * pitch[0], py = (y + 0.5) * pitch[1], pz = (z + 0.5) * pitch[2]
+    return features.some(feature => analyticalFeatureDistance(feature, px, py, pz) < margin)
+  }
+}
+
+/** Band-limited Taubin fairing of a distance field on the 2× preview grid,
+ * followed by an exact re-distance and a volume-preserving offset. Each λ or
+ * μ step is applied separably along x, y and z, so the axis Nyquist ripple of
+ * each stride is removed completely. */
+function fairSkeletalDistances(distance: Float32Array, dimensions: Point3, pitch: Point3, far: number,
+  locked: (i: number) => boolean) {
+  const [nx, ny] = dimensions, layer = nx * ny
+  const band = sdfFairing.bandTexels * Math.min(...pitch)
+  const active: number[] = []
+  for (let i = 0; i < distance.length; i++) if (Math.abs(distance[i]) < band && !locked(i)) active.push(i)
+  if (!active.length) return distance
+  const field = Float64Array.from(distance)
+  const laplacian = new Float64Array(active.length)
+  const strides = [1, nx, layer]
+  const positions = [0, 1, 2].map(axis => Int32Array.from(active, i => Math.floor(i / strides[axis]) % dimensions[axis]))
+  for (let pass = 0; pass < sdfFairing.passes; pass++) for (const reach of sdfFairing.strideTexels) {
+    for (const factor of [sdfFairing.lambda, sdfFairing.mu]) for (let axis = 0; axis < 3; axis++) {
+      const stride = strides[axis], last = dimensions[axis] - 1, position = positions[axis]
+      for (let a = 0; a < active.length; a++) {
+        const i = active[a], q = position[a]
+        // Clamp-to-edge neighbors, as in the texture sampling.
+        const below = field[i - (Math.min(q, reach)) * stride], above = field[i + Math.min(last - q, reach) * stride]
+        laplacian[a] = (below + above) / 2 - field[i]
+      }
+      for (let a = 0; a < active.length; a++) field[active[a]] += factor * laplacian[a]
+    }
+  }
+  const faired = redistance(Float32Array.from(field), dimensions, pitch, far)
+  conserveVolume(distance, faired, dimensions, pitch)
+  return faired
+}
+
+/** Volume fraction of the unit cube below the plane m · u = alpha, m >= 0
+ * (Scardovelli & Zaleski 2000). */
+function cubeFraction(m1: number, m2: number, m3: number, alpha: number) {
+  const total = m1 + m2 + m3
+  if (alpha <= 0) return 0
+  if (alpha >= total) return 1
+  const floor = 1e-3 * total
+  m1 = Math.max(m1, floor); m2 = Math.max(m2, floor); m3 = Math.max(m3, floor)
+  const cube = (x: number) => x > 0 ? x * x * x : 0
+  const volume = (cube(alpha) - cube(alpha - m1) - cube(alpha - m2) - cube(alpha - m3)
+    + cube(alpha - m1 - m2) + cube(alpha - m2 - m3) + cube(alpha - m1 - m3) - cube(alpha - m1 - m2 - m3)) / (6 * m1 * m2 * m3)
+  return Math.min(1, Math.max(0, volume))
+}
+
+/** Tangent plane of each trilinear cell: center value and |mean gradient| times pitch per axis. */
+function cellPlanes(values: Float32Array, dimensions: Point3, cells: ArrayLike<number>) {
+  const [nx, ny] = dimensions, layer = nx * ny
+  const planes = new Float64Array(4 * cells.length)
+  for (let c = 0; c < cells.length; c++) {
+    const i = cells[c]
+    const c000 = values[i], c100 = values[i + 1], c010 = values[i + nx], c110 = values[i + nx + 1]
+    const c001 = values[i + layer], c101 = values[i + layer + 1], c011 = values[i + layer + nx], c111 = values[i + layer + nx + 1]
+    planes[4 * c] = (c000 + c100 + c010 + c110 + c001 + c101 + c011 + c111) / 8
+    planes[4 * c + 1] = Math.abs(c100 + c110 + c101 + c111 - c000 - c010 - c001 - c011) / 4
+    planes[4 * c + 2] = Math.abs(c010 + c110 + c011 + c111 - c000 - c100 - c001 - c101) / 4
+    planes[4 * c + 3] = Math.abs(c001 + c101 + c011 + c111 - c000 - c100 - c010 - c110) / 4
+  }
+  return planes
+}
+
+/** Enclosed volume in cells, with each cut cell bounded by its tangent plane. */
+function planeVolume(planes: Float64Array, offset: number) {
+  let total = 0
+  for (let c = 0; c < planes.length; c += 4) {
+    const gx = planes[c + 1], gy = planes[c + 2], gz = planes[c + 3]
+    total += cubeFraction(gx, gy, gz, (gx + gy + gz) / 2 - planes[c] - offset)
+  }
+  return total
+}
+
+/** Taubin's |μ| > λ bias slightly inflates thin convex members. Offset the
+ * faired distance uniformly so that it encloses the original volume. A
+ * constant shift moves a distance field along its normals and keeps mirror
+ * symmetry exact. */
+function conserveVolume(original: Float32Array, faired: Float32Array, dimensions: Point3, pitch: Point3) {
+  const [nx, ny, nz] = dimensions
+  const h = Math.min(...pitch), reach = Math.hypot(...pitch) + h
+  // Cells that either field, or a shift of up to one texel, can cut. The
+  // others are entirely inside or outside both fields.
+  const cells: number[] = []
+  let solidOriginal = 0, solidFaired = 0
+  for (let z = 0; z + 1 < nz; z++) for (let y = 0; y + 1 < ny; y++) for (let x = 0; x + 1 < nx; x++) {
+    const i = (z * ny + y) * nx + x
+    const a = original[i], b = faired[i]
+    if (Math.abs(a) < reach || Math.abs(b) < reach) cells.push(i)
+    else {
+      solidOriginal += Number(a < 0)
+      solidFaired += Number(b < 0)
+    }
+  }
+  if (!cells.length) return
+  const residual = (offset: number) => solidFaired + planeVolume(fairedPlanes, offset) - target
+  const target = solidOriginal + planeVolume(cellPlanes(original, dimensions, cells), 0)
+  const fairedPlanes = cellPlanes(faired, dimensions, cells)
+  // Illinois false position on the monotone decreasing residual.
+  let low = -0.5 * h, high = 0.5 * h, fLow = residual(low), fHigh = residual(high)
+  if (!(fLow >= 0 && fHigh <= 0)) return
+  let offset = 0, side = 0
+  for (let iteration = 0; iteration < 24 && high - low > 1e-7 * h; iteration++) {
+    offset = (low * fHigh - high * fLow) / (fHigh - fLow)
+    const value = residual(offset)
+    if (value === 0) break
+    if (value > 0) {
+      low = offset
+      fLow = value
+      if (side === 1) fHigh /= 2
+      side = 1
+    } else {
+      high = offset
+      fHigh = value
+      if (side === -1) fLow /= 2
+      side = -1
+    }
+  }
+  for (let i = 0; i < faired.length; i++) faired[i] += offset
+}
+
+/** Skeletal topology channel. The interface is distanced and faired on the 2×
+ * preview grid, where the fairing strides are whole texels; final builds then
+ * resample the faired distance with the same monotone cubic and re-distance
+ * on the finer grid. */
+function skeletalTopology(material: ArrayLike<number>, bricks: Point3, size: Point3, factor: number, far: number,
+  features?: readonly AnalyticalFeature3D[]) {
+  const preview: Point3 = [2 * bricks[0], 2 * bricks[1], 2 * bricks[2]]
+  const pitch: Point3 = [size[0] / preview[0], size[1] / preview[1], size[2] / preview[2]]
+  const smooth = reconstructOrganic(material, bricks, 2)
+  for (let i = 0; i < smooth.length; i++) smooth[i] = -smooth[i]
+  const locked = fairingLock(preview, pitch, features, defaultImplicitSettings.blendMm)
+  let topology = fairSkeletalDistances(redistance(smooth, preview, pitch, far), preview, pitch, far, locked)
+  if (factor !== 2) {
+    const dimensions: Point3 = [factor * bricks[0], factor * bricks[1], factor * bricks[2]]
+    const fine: Point3 = [size[0] / dimensions[0], size[1] / dimensions[1], size[2] / dimensions[2]]
+    topology = redistance(reconstructOrganic(topology, preview, factor, 2), dimensions, fine, far)
+  }
+  for (let i = 0; i < topology.length; i++) topology[i] = halfFloat(topology[i])
+  return topology
 }
 
 function extendAcrossHardware(phi: ArrayLike<number>, bricks: Point3, mask: Uint8Array) {
@@ -554,34 +940,37 @@ function packOrganicField(input: ImplicitFieldInput, phi: ArrayLike<number>, cac
     || !Array.prototype.every.call(phi, (value: number) => Number.isFinite(value) && Math.abs(value) <= 1)) {
     throw new RangeError('Invalid organic field input')
   }
-  const dimensions: Point3 = [2 * bricks[0], 2 * bricks[1], 2 * bricks[2]]
+  const factor = implicitFieldFactor(bricks, input.quality, input.maxTextureSize)
+  const dimensions: Point3 = [factor * bricks[0], factor * bricks[1], factor * bricks[2]]
   const pitch: Point3 = [size[0] / dimensions[0], size[1] / dimensions[1], size[2] / dimensions[2]]
   let peak = stressReference && Number.isFinite(stressReference) && stressReference > 0 ? stressReference : 0
   if (!peak && stress) for (let i = 0; i < stress.length; i++) if (Number.isFinite(stress[i])) peak = Math.max(peak, stress[i])
   const hasMasks = passive?.solid?.some(Boolean) || passive?.void?.some(Boolean)
   const rho = reconstructOrganic(hasMasks ? Float64Array.from(density, (value, e) =>
-    passive?.void?.[e] ? 0 : passive?.solid?.[e] ? 1 : value) : density, bricks)
+    passive?.void?.[e] ? 0 : passive?.solid?.[e] ? 1 : value) : density, bricks, factor)
   const normalizedStress = stress && peak ? reconstructOrganic(Float32Array.from(stress, (value, e) =>
-    passive?.void?.[e] || !Number.isFinite(value) ? 0 : clamp01(value / peak)), bricks) : new Float32Array(rho.length)
+    passive?.void?.[e] || !Number.isFinite(value) ? 0 : clamp01(value / peak)), bricks, factor) : new Float32Array(rho.length)
   const far = halfFloat(Math.hypot(...size))
-  const cached = cache?.masks
-  const sameGeometry = cached && size.every((mm, axis) => mm === cached.size[axis] &&
-    dimensions[axis] === cached.dimensions[axis] && bricks[axis] === cached.bricks[axis])
-  const reuseBoss = sameGeometry && sameMask(passive?.solid, cached?.passive?.solid)
-  const reuseVoid = sameGeometry && sameMask(passive?.void, cached?.passive?.void)
+  const cached = cachedMasks(cache, size, dimensions, bricks)
+  const reuseBoss = !!cached && sameMask(passive?.solid, cached.passive?.solid)
+  const reuseVoid = !!cached && sameMask(passive?.void, cached.passive?.void)
   const maskSdf = (mask?: Uint8Array) => mask?.some(Boolean) ?
-    signedField(reconstructOrganic(mask, bricks), dimensions, pitch, 0.5, far) : undefined
+    signedField(reconstructOrganic(mask, bricks, factor), dimensions, pitch, 0.5, far) : undefined
   const bossSdf = reuseBoss ? cached?.bossSdf : maskSdf(passive?.solid)
   const voidSdf = reuseVoid ? cached?.voidSdf : maskSdf(passive?.void)
-  if (cache && (!reuseBoss || !reuseVoid)) cache.masks = { size, dimensions, bricks,
-    passive: { solid: passive?.solid?.slice(), void: passive?.void?.slice() }, bossSdf, voidSdf }
+  if (cache && (!reuseBoss || !reuseVoid)) storeMasks(cache, { size, dimensions, bricks,
+    passive: { solid: passive?.solid?.slice(), void: passive?.void?.slice() }, bossSdf, voidSdf })
   const fixedPhi = hasMasks ? Float64Array.from(phi, (value, e) =>
     passive?.void?.[e] ? -1 : passive?.solid?.[e] ? 1 : value) : phi
   const material = reconstruct ? extendAcrossHardware(fixedPhi, bricks, reconstruct) : fixedPhi
-  const smooth = reconstructOrganic(material, bricks)
-  // Reinitialize to millimetres using subcell zero crossings in the smooth field.
-  const topology = smoothOrganicDistances(signedField(smooth, dimensions, pitch, 0, far), dimensions,
-    skeletalIteration === undefined ? undefined : pitch)
+  let topology: Float32Array
+  if (skeletalIteration === undefined) {
+    // Reinitialize to millimetres using subcell zero crossings in the smooth field.
+    const smooth = reconstructOrganic(material, bricks, factor)
+    topology = smoothLiquidDistances(signedField(smooth, dimensions, pitch, 0, far), dimensions)
+  } else {
+    topology = skeletalTopology(material, bricks, size, factor, far, analyticalFeatures)
+  }
   return packChannels(size, dimensions, pitch, rho, normalizedStress, topology, peak, bossSdf, voidSdf, analyticalFeatures)
 }
 
@@ -614,11 +1003,9 @@ function packImplicitField(input: ImplicitFieldInput, cache?: ImplicitFieldCache
   let peak = stressReference && Number.isFinite(stressReference) && stressReference > 0 ? stressReference : 0
   if (!peak && stress) for (let i = 0; i < stress.length; i++) if (Number.isFinite(stress[i])) peak = Math.max(peak, stress[i])
   const rho = new Float32Array(count), normalizedStress = new Float32Array(count)
-  const cached = cache?.masks
-  const sameGeometry = cached && size.every((mm, axis) => mm === cached.size[axis] &&
-    dimensions[axis] === cached.dimensions[axis] && bricks[axis] === cached.bricks[axis])
-  const reuseBoss = sameGeometry && sameMask(passive?.solid, cached?.passive?.solid) && sameMask(passive?.void, cached?.passive?.void)
-  const reuseVoid = sameGeometry && sameMask(passive?.void, cached?.passive?.void)
+  const cached = cachedMasks(cache, size, dimensions, bricks)
+  const reuseBoss = !!cached && sameMask(passive?.solid, cached.passive?.solid) && sameMask(passive?.void, cached.passive?.void)
+  const reuseVoid = !!cached && sameMask(passive?.void, cached.passive?.void)
   const solid = !reuseBoss && passive?.solid?.some(Boolean) ? new Float32Array(count) : undefined
   const voidMask = !reuseVoid && passive?.void?.some(Boolean) ? new Float32Array(count) : undefined
   const stressAt = (i: number) => stress && peak && Number.isFinite(stress[i]) ? Math.max(0, stress[i]) / peak : 0
@@ -662,8 +1049,8 @@ function packImplicitField(input: ImplicitFieldInput, cache?: ImplicitFieldCache
   const bossSdf = reuseBoss ? cached?.bossSdf : solid?.some(Boolean) ? signedField(solid, dimensions, pitch, 0.5, far) : undefined
   const voidSdf = reuseVoid ? cached?.voidSdf : voidMask ? signedField(voidMask, dimensions, pitch, 0.5, far) : undefined
   if (cache && (!reuseBoss || !reuseVoid)) {
-    cache.masks = { size, dimensions, bricks, passive: { solid: passive?.solid?.slice(),
-      void: passive?.void?.slice() }, bossSdf, voidSdf }
+    storeMasks(cache, { size, dimensions, bricks, passive: { solid: passive?.solid?.slice(),
+      void: passive?.void?.slice() }, bossSdf, voidSdf })
   }
   const material = reconstruct && elementType === 'hex8' ? extendAcrossHardware(rho, bricks, reconstruct) : rho
   const topology = signedField(material, dimensions, pitch, threshold, far)

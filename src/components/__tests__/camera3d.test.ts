@@ -112,3 +112,33 @@ it.each(['orbit', 'pan', 'drag zoom', 'wheel zoom'])('preserves a manual %s when
   expect(camera.position.equals(fittedAgain)).toBe(false)
   controls.dispose()
 })
+
+it('reports drag and wheel interactions so the viewport can draft while the camera moves', () => {
+  const canvas = document.createElement('canvas')
+  Object.defineProperty(canvas, 'setPointerCapture', { value: () => {} })
+  const events: boolean[] = []
+  const draws: boolean[] = []
+  const controls = createCamera3D(canvas, new PerspectiveCamera(37, 1, 0.1, 5000), new Vector3(60, 30, 20), 140,
+    () => draws.push(controls.interacting), active => events.push(active))
+  const orbit = { pointerId: 7, button: 1 }
+  canvas.dispatchEvent(new PointerEvent('pointerdown', orbit))
+  expect(events).toEqual([true])
+  expect(controls.interacting).toBe(true)
+  canvas.dispatchEvent(new PointerEvent('pointermove', { ...orbit, clientX: 4, clientY: 2 }))
+  // Frames drawn mid-gesture see the interaction flag.
+  expect(draws).toEqual([true])
+  canvas.dispatchEvent(new PointerEvent('pointerup', orbit))
+  expect(events).toEqual([true, false])
+  expect(controls.interacting).toBe(false)
+  // A later lostpointercapture for the same pointer does not report a second end.
+  canvas.dispatchEvent(new PointerEvent('lostpointercapture', orbit))
+  expect(events).toEqual([true, false])
+  // Each wheel notch is a complete start/end pair around its draw.
+  canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 40 }))
+  expect(events).toEqual([true, false, true, false])
+  expect(draws).toHaveLength(2)
+  // Pointers without a camera gesture are not interactions.
+  canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 8, button: 0 }))
+  expect(events).toHaveLength(4)
+  controls.dispose()
+})

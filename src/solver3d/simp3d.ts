@@ -3,7 +3,9 @@ import { adaptiveElementTemplates3D, preflightAdaptiveSolver3D, unstructuredSetu
 import { forceMagnitude3D, nodeTouchesMaterial3D, rigidComponents3D, rigidComponentsStable3D, rigidRank3D, validForceMagnitude3D } from './design3d'
 import { elasticity3D, h8Corners, h8Stiffness, strainDisplacementH8, vonMises3D } from './elementH8'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
-import { DensityFilter3D, projectDensity3D } from './filter3d'
+import { DensityFilter3D, projectDensity3D, volumeThreshold3D } from './filter3d'
+import { LocalVolume3D } from './localVolume3d'
+import { Mma3D } from './mma3d'
 import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D,
   type DirectionalConstraints3D, type GravityIntegration3D } from './loads3d'
 import type { Stiffness3D } from './stiffness3d'
@@ -23,7 +25,7 @@ function dot(a: Float64Array, b: Float64Array) {
 }
 
 function validateComponentSupports(problem: SimpProblem3D, voidMask: Uint8Array, loaded: Uint8Array) {
-  if (!voidMask.some(Boolean)) return
+  if (!voidMask.some(Boolean)) return false
   const { grid, supports } = problem
   const { nelx, nely, nelz } = grid
   const layer = nelx * nely
@@ -38,8 +40,11 @@ function validateComponentSupports(problem: SimpProblem3D, voidMask: Uint8Array,
     const [x, y, z] = coords(e)
     return h8Corners.map(([dx, dy, dz]) => nodeIndex3D(grid, x + dx, y + dy, z + dz))
   })
-  if (!rigidComponentsStable3D(components, supports, Math.max(grid.widthMm, grid.heightMm, grid.depthMm),
-    node => nodePosition(grid, node), loaded)) throw new ProblemError3D('componentSupport3dError')
+  const scale = Math.max(grid.widthMm, grid.heightMm, grid.depthMm)
+  const position = (node: number) => nodePosition(grid, node)
+  if (rigidComponentsStable3D(components, supports, scale, position)) return true
+  if (!rigidComponentsStable3D(components, supports, scale, position, loaded)) throw new ProblemError3D('componentSupport3dError')
+  return false
 }
 
 export function validateProblem3D(problem: SimpProblem3D) {
@@ -51,10 +56,20 @@ export function validateProblem3D(problem: SimpProblem3D) {
       material.densityKgM3, params.rmin, params.volFrac, params.moveLimit].every(positive)
     || !(material.nu > -1 && material.nu < 0.5) || material.Emin > material.E0
     || !(params.penal >= 1 && Number.isFinite(params.penal)) || !(params.changeTol >= 0 && params.changeTol < 1)
+    || !(params.betaMax === undefined || params.betaMax >= 1 && params.betaMax <= 32)
+    || !(params.penalStart === undefined || params.penalStart >= 1 && params.penalStart <= params.penal)
+    || ![undefined, 'fixed', 'adaptive'].includes(params.continuation)
+    || ![undefined, 'strict', 'adaptive'].includes(params.solveTolerance)
     || params.volFrac > 1 || params.moveLimit > 1 || !symmetries3D.includes(params.symmetry ?? 'none')) {
     throw new ProblemError3D('settings3dError')
   }
   const size = cellSize(grid)
+  const { branching } = params
+  if (branching && (elementType === 'adaptiveTet4' || problem.mesh || !positive(branching.radiusMm) ||
+    !positive(branching.alphaMax) || branching.alphaMax > 1 ||
+    !(branching.p === undefined || Number.isFinite(branching.p) && branching.p >= 1))) {
+    throw new ProblemError3D('settings3dError')
+  }
   if (Math.max(...size) / Math.min(...size) > maxCellAspectRatio3D) throw new ProblemError3D('aspectRatio3dError')
   if ((passive?.void && passive.void.length !== count) || (passive?.solid && passive.solid.length !== count)) {
     throw new ProblemError3D('mask3dError')
@@ -102,8 +117,8 @@ export function validateProblem3D(problem: SimpProblem3D) {
   const setup = (elements: Uint8Array) => {
     const boundary = assembleBoundaryRhs3D(problem, fixed, restraints, cases, gravityIntegration3D(problem, elements),
       node => nodeTouchesMaterial3D(grid, node, voidMask))
-    validateComponentSupports({ ...problem, supports: restraints }, voidMask, boundary.loaded)
-    return boundary
+    const voidEliminable = validateComponentSupports({ ...problem, supports: restraints }, voidMask, boundary.loaded)
+    return { ...boundary, voidEliminable }
   }
   if (elementType === 'hex8') return { solid, voidMask, fixed, ...setup(voidMask), representatives, allowed, brickMasks: { solid, void: voidMask } }
 
@@ -147,12 +162,14 @@ export class Analysis3D {
   private readonly loadedNodes: Uint8Array
   private readonly displacementNodes: Uint8Array
   private readonly workingForce?: Float64Array
+  private readonly hardFixed?: Uint8Array
   readonly displacements: Float64Array[]
   readonly vonMises: Float64Array
   readonly gradient: Float64Array
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
-    backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, private readonly gravity?: GravityIntegration3D) {
+    backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, private readonly gravity?: GravityIntegration3D,
+    private readonly brickVoid?: Uint8Array) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
@@ -165,6 +182,13 @@ export class Analysis3D {
     this.matrices = this.geometry?.matrices ?? templates.map(t => t.Ke)
     this.B = this.geometry?.strains ?? templates.map(t => t.B)
     this.backend = directions?.size ? undefined : backend
+    if (brickVoid) {
+      const { grid } = problem
+      this.hardFixed = fixed.slice()
+      for (let node = 0; node < fixed.length / 3; node++) {
+        if (!nodeTouchesMaterial3D(grid, node, brickVoid)) this.hardFixed.fill(1, 3 * node, 3 * node + 3)
+      }
+    }
     if (gravity) this.workingForce = new Float64Array(fixed.length)
     this.D = elasticity3D(1, problem.material.nu)
     this.displacements = forces.map(force => new Float64Array(force.length))
@@ -189,34 +213,75 @@ export class Analysis3D {
     if (backend) this.pcg = undefined
   }
 
-  solve(density: Float64Array, penal: number, tolerance: number) {
+  solve(density: Float64Array, penal: number, tolerance: number, display = true) {
     if (this.backend) {
       try {
         const { grid, elementType = 'hex8', material } = this.problem
         const { fixed, mesh, geometry, matrices } = this
         const wasm = this.wasm ??= mesh && geometry
           ? this.backend.adaptive(fixed, mesh.tetrahedra, geometry.templateIndex, matrices)
-          : this.backend.structured(grid, fixed, elementType, matrices, material.nu)
+          : this.backend.structured(grid, fixed, elementType, matrices, material.nu, this.brickVoid)
         wasm.prepare(density, material, penal)
-        return this.analyze(density, penal, tolerance, wasm)
+        const result = this.analyze(density, penal, tolerance, wasm)
+        if (display) this.calculateStress()
+        return result
       } catch {
         this.setBackend()
       }
     }
     const { grid, elementType, material: { nu } } = this.problem
-    const { matrices, fixed, mesh, geometry } = this
+    const { matrices, mesh, geometry, hardFixed, brickVoid } = this
+    const fixed = hardFixed ?? this.fixed
     const pcg = this.pcg ??= new Pcg3D(grid, matrices[0], fixed,
-      { nu, elementType, stiffness: mesh && new UnstructuredStiffness3D(mesh, nu, fixed, geometry), matrices, directions: this.directions })
+      { nu: hardFixed ? undefined : nu, elementType,
+        stiffness: mesh && new UnstructuredStiffness3D(mesh, nu, fixed, geometry), matrices, directions: this.directions })
     const { E0, Emin } = this.problem.material
-    pcg.prepare(density, E0, Emin, penal)
-    return this.analyze(density, penal, tolerance, undefined, pcg)
+    if (brickVoid) {
+      const perBrick = elementType === 'tet4' ? 5 : 1
+      for (let e = 0; e < density.length; e++) {
+        pcg.modulus[e] = brickVoid[Math.floor(e / perBrick)] ? 0 : Emin + (E0 - Emin) * density[e] ** penal
+      }
+      pcg.stiffness.prepare(pcg.modulus)
+    } else pcg.prepare(density, E0, Emin, penal)
+    const result = this.analyze(density, penal, tolerance, undefined, pcg)
+    if (display) this.calculateStress()
+    return result
+  }
+
+  calculateStress() {
+    const { B, D, stress, strain, vonMises, width, wasm, pcg } = this
+    const nodes = wasm?.nodes, dofs = pcg?.dofs
+    const templates = wasm?.templates ?? pcg?.stiffness.templateIndex
+    const modulus = wasm?.modulus ?? pcg?.modulus
+    if (!templates || !modulus || (!nodes && !dofs)) throw new ProblemError3D('solve3dError')
+    const corners = width / 3
+    vonMises.fill(0)
+    for (const u of this.displacements) {
+      for (let e = 0, offset = 0; e < modulus.length; e++, offset += width) {
+        const E = modulus[e]
+        if (E === 0) continue
+        const Be = B[templates[e]]
+        strain.fill(0)
+        for (let j = 0; j < width; j++) {
+          const q = u[nodes ? 3 * nodes[e * corners + Math.floor(j / 3)] + j % 3 : dofs![offset + j]]
+          for (let k = 0; k < 6; k++) strain[k] += Be[k * width + j] * q
+        }
+        for (let j = 0; j < 6; j++) {
+          let value = 0
+          for (let k = 0; k < 6; k++) value += D[j * 6 + k] * strain[k]
+          stress[j] = E * value
+        }
+        vonMises[e] = Math.max(vonMises[e], vonMises3D(stress[0], stress[1], stress[2], stress[3], stress[4], stress[5]))
+      }
+    }
+    if (vonMises.some(value => !Number.isFinite(value))) throw new ProblemError3D('solve3dError')
   }
 
   private analyze(density: Float64Array, penal: number, tolerance: number, wasm?: WasmSolver3D,
     pcg?: Pcg3D<Stiffness3D | UnstructuredStiffness3D>) {
-    const { B, D, stress, strain, vonMises, gradient, displacementNodes, matrices, width } = this
+    const { gradient, displacementNodes, matrices, width } = this
     const { E0, Emin } = this.problem.material
-    const dofs = pcg?.dofs
+    const dofs = pcg?.dofs, fixed = this.hardFixed ?? this.fixed
     const corners = width / 3
     displacementNodes.set(this.loadedNodes)
     {
@@ -228,46 +293,32 @@ export class Analysis3D {
     }
     let compliance = 0, maxDeflection = 0
     gradient.fill(0)
-    vonMises.fill(0)
     for (let c = 0; c < this.forces.length; c++) {
       const force = this.workingForce ?? this.forces[c], u = this.displacements[c]
       if (this.gravity) {
         force.set(this.forces[c])
         this.gravity.addForce(c, force, density)
-        for (let d = 0; d < force.length; d++) if (this.fixed[d]) force[d] = 0
+        for (let d = 0; d < force.length; d++) if (fixed[d]) force[d] = 0
       }
       const wasmResult = wasm?.solve(force, u, tolerance)
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
       // A solve can grow linear memory, invalidating every existing view.
-      const nodes = wasm?.nodes
-      const templateIndex = wasm?.templates ?? pcg!.stiffness.templateIndex
-      const modulus = wasm?.modulus ?? pcg!.modulus
       if (wasmResult) compliance += wasmResult.compliance
       for (let d = 0; d < u.length; d += 3) {
         if (!wasm) compliance += force[d] * u[d] + force[d + 1] * u[d + 1] + force[d + 2] * u[d + 2]
         if (displacementNodes[d / 3]) maxDeflection = Math.max(maxDeflection, Math.hypot(u[d], u[d + 1], u[d + 2]))
       }
-      for (let e = 0, offset = 0; e < density.length; e++, offset += width) {
-        const template = templateIndex[e], Ke = matrices[template], Be = B[template]
+      if (pcg) for (let e = 0, offset = 0; e < density.length; e++, offset += width) {
+        if (pcg.modulus[e] === 0) continue
+        const Ke = matrices[pcg.stiffness.templateIndex[e]]
         let energy = 0
-        strain.fill(0)
         for (let j = 0; j < width; j++) {
-          const q = u[nodes ? 3 * nodes[e * corners + Math.floor(j / 3)] + j % 3 : dofs![offset + j]]
-          if (!wasm) {
-            let Ku = 0
-            for (let k = 0; k < width; k++) Ku += Ke[j * width + k] * u[dofs![offset + k]]
-            energy += q * Ku
-          }
-          for (let k = 0; k < 6; k++) strain[k] += Be[k * width + j] * q
+          let Ku = 0
+          for (let k = 0; k < width; k++) Ku += Ke[j * width + k] * u[dofs![offset + k]]
+          energy += u[dofs![offset + j]] * Ku
         }
-        if (!wasm) gradient[e] -= penal * (E0 - Emin) * density[e] ** (penal - 1) * Math.max(0, energy)
-        for (let j = 0; j < 6; j++) {
-          let value = 0
-          for (let k = 0; k < 6; k++) value += D[j * 6 + k] * strain[k]
-          stress[j] = modulus[e] * value
-        }
-        vonMises[e] = Math.max(vonMises[e], vonMises3D(stress[0], stress[1], stress[2], stress[3], stress[4], stress[5]))
+        gradient[e] -= penal * (E0 - Emin) * density[e] ** (penal - 1) * Math.max(0, energy)
       }
       if (wasm) {
         const partial = wasm.gradient
@@ -275,12 +326,15 @@ export class Analysis3D {
       }
       this.gravity?.addGradient(c, gradient, u)
     }
-    if (!Number.isFinite(compliance) || !Number.isFinite(maxDeflection) || vonMises.some(value => !Number.isFinite(value))) {
+    if (!Number.isFinite(compliance) || !Number.isFinite(maxDeflection)) {
       throw new ProblemError3D('solve3dError')
     }
     return { compliance, maxDeflection }
   }
 }
+
+type ContinuationState3D = { design: Float64Array; iteration: number; beta?: number; eta?: number;
+  stageIterations?: number; change?: number }
 
 export class Simp3D {
   private readonly setup
@@ -296,27 +350,49 @@ export class Simp3D {
   private readonly dv: Float64Array
   private readonly volumes: Float64Array
   private readonly volumeWeights: Float64Array
+  private readonly freeVolumes: Float64Array
+  private readonly freeOrbits: Int32Array
+  private readonly freeElements: Int32Array
+  private readonly solidVolume: number
+  private readonly correction?: { anchor: Float64Array; filtered: Float64Array }
+  private readonly branching?: {
+    local: LocalVolume3D
+    mma: Mma3D
+    gradient: Float64Array
+    filtered: Float64Array
+    lower: Float64Array
+    feasible: boolean
+  }
   private readonly totalVolume: number
   private minimumVolume = 0
   private readonly orbitVolume?: Float64Array
   private readonly orbitValues?: Float64Array
   private beta: number
+  private eta = 0.5
+  private stageIterations = 0
+  private lastChange = Infinity
   private iteration = 0
+  private liteSnapshot?: Snapshot3D
+  private liteStressReady = false
 
   readonly problem: SimpProblem3D
 
   private readonly estimatedAdaptiveBytes: number
 
-  constructor(input: SimpProblem3D, previous?: { design: Float64Array; iteration: number },
+  constructor(input: SimpProblem3D, previous?: ContinuationState3D,
     prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D) {
+    if (input.params.branching && (input.elementType === 'adaptiveTet4' || input.mesh)) throw new ProblemError3D('settings3dError')
     this.problem = input.elementType === 'adaptiveTet4' && !input.mesh ? { ...input, mesh: generateAdaptiveMesh3D(input) } : input
     const { grid, params, elementType = 'hex8', mesh } = this.problem
     const count = mesh?.stats.elements ?? elementCount(grid, elementType)
     const plan = mesh && (prepared ?? preflightAdaptiveSolver3D(this.problem, mesh))
     this.estimatedAdaptiveBytes = plan?.estimatedBytes ?? 0
     this.setup = validateProblem3D(this.problem)
+    // Keep prescribed solids out of the cone as well as the local windows.
+    // Their filtered halo could otherwise violate a small local cap even at x = 0.
+    const filterMask = params.branching ? this.setup.voidMask.map((v, e) => v | this.setup.solid[e]) : this.setup.voidMask
     this.filter = mesh && plan ? new UnstructuredConeFilter3D(mesh, plan)
-      : new DensityFilter3D(grid, params.rmin, this.setup.voidMask, elementType)
+      : new DensityFilter3D(grid, params.rmin, filterMask, elementType, params.continuation === 'adaptive' && params.heaviside)
     this.design = new Float64Array(count)
     this.candidate = new Float64Array(count)
     this.physical = new Float64Array(count)
@@ -327,18 +403,39 @@ export class Simp3D {
     this.totalVolume = mesh ? grid.widthMm * grid.heightMm * grid.depthMm : elementCount(grid)
     this.volumes = mesh?.volumes ?? Float64Array.from({ length: count }, (_, i) => elementType === 'tet4' ? tetVolumeFraction(i % 5) : 1)
     this.volumeWeights = new Float64Array(count)
+    this.freeVolumes = new Float64Array(count)
+    let solidVolume = 0
     for (let e = 0; e < count; e++) {
-      this.scratch[e] = this.setup.solid[e] || this.setup.voidMask[e] ? 0 : this.volumes[e]
+      if (this.setup.solid[e]) solidVolume += this.volumes[e]
+      this.freeVolumes[e] = this.setup.solid[e] || this.setup.voidMask[e] ? 0 : this.volumes[e]
     }
-    this.filter.transpose(this.scratch, this.volumeWeights)
+    this.solidVolume = solidVolume
+    this.filter.transpose(this.freeVolumes, this.volumeWeights)
     const { representatives } = this.setup
+    this.freeElements = Int32Array.from(representatives.keys()).filter(e => this.freeVolumes[e] > 0)
+    this.freeOrbits = this.freeElements.filter(e => representatives[e] === e)
+    if (params.branching) {
+      const { radiusMm, alphaMax, p = 16 } = params.branching
+      const { solid, void: voidMask } = this.setup.brickMasks
+      this.branching = {
+        local: new LocalVolume3D(grid, radiusMm, alphaMax, p, solid, voidMask, elementType === 'tet4'),
+        mma: new Mma3D(this.freeOrbits), gradient: new Float64Array(count),
+        filtered: new Float64Array(count), lower: new Float64Array(count), feasible: false,
+      }
+    }
+    if (params.continuation === 'adaptive' && params.heaviside) {
+      this.correction = { anchor: new Float64Array(count), filtered: new Float64Array(count) }
+    }
     if (representatives.some((rep, e) => rep !== e)) {
       this.orbitVolume = new Float64Array(count)
       this.orbitValues = new Float64Array(count)
       for (let e = 0; e < count; e++) this.orbitVolume[representatives[e]] += this.volumes[e]
     }
     this.iteration = previous?.iteration ?? 0
-    this.beta = this.projectionBeta(Math.max(1, this.iteration))
+    this.beta = this.adaptiveContinuation ? previous?.beta ?? 1 : this.projectionBeta(Math.max(1, this.iteration))
+    this.eta = previous?.eta ?? 0.5
+    this.stageIterations = previous?.stageIterations ?? 0
+    this.lastChange = previous?.change ?? Infinity
     if (previous) {
       this.design.set(previous.design)
       if (this.orbitValues && this.orbitVolume) {
@@ -356,6 +453,10 @@ export class Simp3D {
   }
 
   get designDensity() { return this.design.slice() }
+  continuationState(design = this.designDensity): ContinuationState3D {
+    return { design, iteration: this.iteration, beta: this.beta, eta: this.eta,
+      stageIterations: this.stageIterations, change: this.lastChange }
+  }
   get engine(): SolverEngine3D { return this.backend ? 'wasm' : 'js' }
   get adaptiveBytes() {
     return this.estimatedAdaptiveBytes + (this.filter instanceof UnstructuredConeFilter3D ? this.filter.wasmBytes : 0)
@@ -364,16 +465,26 @@ export class Simp3D {
   setBackend(backend?: WasmBackend3D) {
     if (this.setup.directions.size) backend = undefined
     if (this.backend === backend) return
+    if (this.liteSnapshot && !this.liteStressReady) {
+      this.analysis!.calculateStress()
+      this.liteStressReady = true
+    }
     this.backend = backend
     this.analysis?.setBackend(backend)
     this.filter.setBackend(backend)
   }
 
-  private projectionBeta(iteration: number) {
-    return this.problem.params.heaviside ? 2 ** Math.min(3, Math.floor((iteration - 1) / 20)) : 0
+  private get adaptiveContinuation() {
+    return this.problem.params.heaviside && this.problem.params.continuation === 'adaptive'
   }
 
-  private density(input: Float64Array, output: Float64Array) {
+  private get betaMax() { return this.problem.params.betaMax ?? 8 }
+
+  private projectionBeta(iteration: number) {
+    return this.problem.params.heaviside ? Math.min(this.betaMax, 2 ** Math.floor((iteration - 1) / 20)) : 0
+  }
+
+  private filterDesign(input: Float64Array, output: Float64Array) {
     this.filter.apply(input, output)
     const { orbitVolume, orbitValues, volumes } = this
     if (orbitVolume && orbitValues) {
@@ -385,13 +496,29 @@ export class Simp3D {
         output[e] = orbitValues[rep] / orbitVolume[rep]
       }
     }
-    projectDensity3D(output, this.derivative, this.beta, this.setup.solid, this.setup.voidMask)
-    return dot(output, volumes)
   }
 
-  private matchVolume() {
+  private density(input: Float64Array, output: Float64Array) {
+    this.filterDesign(input, output)
+    projectDensity3D(output, this.derivative, this.beta, this.setup.solid, this.setup.voidMask, this.eta)
+    return dot(output, this.volumes)
+  }
+
+  private matchVolume(target = this.problem.params.volFrac * this.totalVolume) {
     const { solid, voidMask } = this.setup
-    const target = this.problem.params.volFrac * this.totalVolume
+    for (let e = 0; e < this.design.length; e++) {
+      if (solid[e] || voidMask[e]) this.design[e] = solid[e]
+    }
+    if (this.adaptiveContinuation && this.beta >= 8) {
+      this.filterDesign(this.design, this.scratch)
+      const eta = volumeThreshold3D(this.scratch, this.freeVolumes, this.beta, target - this.solidVolume, this.eta, target * 1e-8)
+      if (eta !== undefined) {
+        this.eta = eta
+        this.candidate.set(solid)
+        this.minimumVolume = this.density(this.candidate, this.scratch)
+        return
+      }
+    }
     // Prescribed solid cells also contribute to their free neighbors through H.
     this.candidate.set(solid)
     const minimum = this.minimumVolume = this.density(this.candidate, this.scratch)
@@ -411,8 +538,9 @@ export class Simp3D {
   }
 
   initialDensity() {
-    this.density(this.design, this.physical)
-    return this.physical.slice()
+    const density = new Float64Array(this.design.length)
+    this.density(this.design, density)
+    return density
   }
 
   get passiveMasks() {
@@ -451,8 +579,9 @@ export class Simp3D {
     }
   }
 
-  private update(gradient: Float64Array) {
+  private update(gradient: Float64Array, volume: number) {
     this.sensitivities(gradient)
+    if (this.branching) return this.updateBranching(this.branching, volume)
     const { representatives, solid, voidMask } = this.setup
     const { moveLimit, volFrac } = this.problem.params
     // Normalize the gradient ratio before bisection so the update is load-scale invariant.
@@ -465,14 +594,21 @@ export class Simp3D {
     }
     // At fixed volume a common shift of the sensitivity per unit volume
     // preserves the descent direction. Self-weight may give mixed signs.
-    const shift = this.setup.gravity && least < 0 ? 1.05 * -least : 0
+    // At steep projection slopes regularize the OC ratio with the same
+    // volume-gradient shift. This damps updates in weakly sensitive regions.
+    const regularization = this.correction && this.beta >= 8 ? (this.beta >= 32 ? 0.85 : 0.1) * scale : 0
+    const shift = (this.setup.gravity && least < 0 ? 1.05 * -least : 0) + regularization
     scale += shift
     if (!positive(scale)) return 0
     for (let e = 0; e < this.dc.length; e++) {
       if (representatives[e] === e) this.dc[e] = this.dv[e] > 0 ? (-this.dc[e] / this.dv[e] + shift) / scale : 0
     }
     const target = volFrac * this.totalVolume
-    const linearOffset = this.beta ? 0 : dot(this.physical, this.volumes) - dot(this.design, this.volumeWeights)
+    if (this.correction) {
+      this.linearizedUpdate(volume, target, moveLimit)
+      return this.acceptCandidate()
+    }
+    const linearOffset = this.beta ? 0 : volume - dot(this.design, this.volumeWeights)
     // The normalized sensitivity ratio is at most one, so this upper
     // endpoint cannot increase the current volume.
     let low = 0, high = 1
@@ -494,25 +630,236 @@ export class Simp3D {
       if (error > 0) low = multiplier
       else high = multiplier
     }
+    return this.acceptCandidate()
+  }
+
+  private updateBranching(branching: NonNullable<Simp3D['branching']>, volume: number) {
+    const { local, mma, gradient } = branching
+    const { volFrac, moveLimit } = this.problem.params
+    const { representatives, solid } = this.setup
+    const { value } = local.evaluate(this.physical, gradient)
+    const volumeError = volume / this.totalVolume - volFrac
+    branching.feasible = value <= 1e-6 && volumeError <= 1e-6
+    for (const e of this.freeElements) this.dv[e] /= this.totalVolume
+    for (let e = 0; e < gradient.length; e++) this.scratch[e] = gradient[e] * this.derivative[e]
+    this.transposeDensity(this.scratch, gradient)
+    for (const e of this.freeElements) {
+      const rep = representatives[e]
+      if (rep !== e) gradient[rep] += gradient[e]
+    }
+    // At steep projection slopes limit moves in design space so the convex
+    // approximations stay local in physical density space.
+    const move = Math.min(moveLimit, 0.8 / Math.max(1, this.beta))
+    this.candidate.set(solid)
+    mma.update(this.design, this.candidate, this.dc, { value: volumeError, gradient: this.dv, scale: Math.max(volFrac, 1e-6) },
+      { value, gradient, scale: Math.max(local.alphaMax, 1e-6) }, move)
+    for (const e of this.freeElements) this.candidate[e] = this.candidate[representatives[e]]
+    this.correctBranchingConstraints(branching, move)
+    return this.acceptCandidate()
+  }
+
+  private correctBranchingConstraints(branching: NonNullable<Simp3D['branching']>, move: number) {
+    const { candidate, design, scratch, freeElements, volumes } = this
+    const { solid, voidMask } = this.setup
+    const { local, filtered, lower, gradient } = branching
+    const volFrac = this.problem.params.volFrac
+    const tolerance = 1e-8
+    this.filterDesign(candidate, filtered)
+    scratch.set(filtered)
+    projectDensity3D(scratch, gradient, this.beta, solid, voidMask, this.eta)
+    const globalError = dot(scratch, volumes) / this.totalVolume - volFrac
+    const localError = local.evaluate(scratch).value
+    const error = Math.max(globalError, localError)
+    if (error <= tolerance) return
+
+    // Both volume constraints are monotone along a segment to the lower move
+    // bound. Filtering is linear so the two filtered endpoints suffice.
+    scratch.set(solid)
+    for (const e of freeElements) scratch[e] = Math.max(0, design[e] - move)
+    this.filterDesign(scratch, lower)
+    const residual = (fraction: number) => {
+      for (let e = 0; e < scratch.length; e++) scratch[e] = filtered[e] + fraction * (lower[e] - filtered[e])
+      projectDensity3D(scratch, gradient, this.beta, solid, voidMask, this.eta)
+      const global = globalError > tolerance ? dot(scratch, volumes) / this.totalVolume - volFrac : -Infinity
+      const localValue = localError > tolerance ? local.evaluate(scratch).value : -Infinity
+      return Math.max(global, localValue)
+    }
+    let low = 0, high = 1, highError = residual(high), lowError = error
+    if (highError < 0) {
+      for (let i = 0; i < 28 && highError < -tolerance; i++) {
+        const span = high - low
+        const fraction = low + span * clamp(lowError / (lowError - highError), 0.1, 0.9)
+        const value = residual(fraction)
+        if (value > tolerance) {
+          low = fraction
+          lowError = value
+        } else {
+          high = fraction
+          highError = value
+        }
+      }
+    }
+    for (const e of freeElements) candidate[e] += high * (Math.max(0, design[e] - move) - candidate[e])
+  }
+
+  private linearizedUpdate(volume: number, target: number, move: number) {
+    const { candidate, design, dc, dv, freeOrbits, freeElements } = this
+    const { representatives, solid } = this.setup
+    const { anchor, filtered } = this.correction!
+    // A steeper projection needs a smaller step in design space for the
+    // same change in physical density.
+    const exponent = this.beta >= 8 ? 2 / this.beta : 0.5
+    // Hoist the OC factors and move bounds out of the multiplier search.
+    for (const e of freeOrbits) {
+      dc[e] = Math.max(design[e], 1e-9) * dc[e] ** exponent
+      anchor[e] = Math.max(0, design[e] - move)
+      filtered[e] = Math.min(1, design[e] + move)
+    }
+    // Warm up the bracket with a Newton step when the unclamped orbits
+    // have a usable slope. Bisection handles move-bound plateaus.
+    let low = 0, high = 1, multiplier = 0.5
+    const tolerance = target * 1e-8
+    for (let i = 0; i < 48; i++) {
+      const factor = multiplier ** -exponent
+      let error = volume - target, slope = 0
+      for (const e of freeOrbits) {
+        const proposed = dc[e] * factor
+        const x = candidate[e] = clamp(proposed, anchor[e], filtered[e])
+        error += dv[e] * (x - design[e])
+        if (proposed > anchor[e] && proposed < filtered[e]) slope += dv[e] * x
+      }
+      if (Math.abs(error) <= target * 1e-5) break
+      if (error > 0) low = multiplier
+      else high = multiplier
+      const next = multiplier * (1 + error / (exponent * slope))
+      multiplier = next > low && next < high ? next : (low + high) / 2
+    }
+    for (const e of freeElements) candidate[e] = candidate[representatives[e]]
+    for (let e = 0; e < solid.length; e++) if (!this.freeVolumes[e]) candidate[e] = solid[e]
+    this.correctProjectedVolume(target, move, tolerance)
+  }
+
+  private correctProjectedVolume(target: number, move: number, tolerance: number) {
+    const { candidate, design, scratch, freeElements, freeOrbits, freeVolumes, solidVolume, beta } = this
+    const weights = this.orbitVolume ?? freeVolumes
+    const { anchor, filtered } = this.correction!
+    this.filterDesign(candidate, scratch)
+    const left = Math.tanh(beta * this.eta)
+    const span = left + Math.tanh(beta * (1 - this.eta))
+    const residual = (fraction: number) => {
+      let projected = 0, slope = 0
+      for (const e of freeOrbits) {
+        const delta = fraction ? filtered[e] - scratch[e] : 0
+        const mid = Math.tanh(beta * (scratch[e] + fraction * delta - this.eta))
+        projected += weights[e] * (left + mid)
+        slope += weights[e] * (1 - mid * mid) * delta
+      }
+      return { error: solidVolume + projected / span - target, slope: slope * beta / span }
+    }
+    const { error } = residual(0)
+    if (Math.abs(error) <= tolerance) return
+    // Filter the move-bound endpoint once. Any blend with it is filtered
+    // exactly by blending the two filtered fields before projection.
+    anchor.set(this.setup.solid)
+    for (const e of freeElements) anchor[e] = clamp(design[e] + (error > 0 ? -move : move), 0, 1)
+    this.filterDesign(anchor, filtered)
+    let low = 0, high = 1, fraction = 1
+    for (let i = 0; i < 32; i++) {
+      const current = residual(fraction)
+      if (Math.abs(current.error) <= tolerance) break
+      if (current.error * error > 0) low = fraction
+      else high = fraction
+      const next = fraction - current.error / current.slope
+      fraction = next > low && next < high ? next : (low + high) / 2
+    }
+    for (const e of freeElements) candidate[e] += fraction * (anchor[e] - candidate[e])
+  }
+
+  private acceptCandidate() {
     let change = 0
     for (let e = 0; e < this.design.length; e++) change = Math.max(change, Math.abs(this.candidate[e] - this.design[e]))
     this.design.set(this.candidate)
     return change
   }
 
-  step(advance = true): Snapshot3D {
+  displayFrame(): Snapshot3D | undefined {
+    const snapshot = this.liteSnapshot
+    if (!snapshot) return
+    if (!this.liteStressReady) this.analysis!.calculateStress()
+    this.liteSnapshot = undefined
+    return this.withStress({ ...snapshot, density: this.physical.slice() })
+  }
+
+  step(advance = true, display = false): Snapshot3D {
     const { params, grid, material, mesh } = this.problem
+    this.liteSnapshot = undefined
+    this.liteStressReady = false
     if (advance) this.iteration++
-    const nextBeta = this.projectionBeta(Math.max(1, this.iteration))
+    const nextBeta = this.adaptiveContinuation
+      ? advance && (this.stageIterations >= 25 || this.stageIterations >= 8 && this.lastChange < 0.02)
+        ? Math.min(this.betaMax, 2 * this.beta) : this.beta
+      : this.projectionBeta(Math.max(1, this.iteration))
     if (nextBeta !== this.beta) {
+      const target = this.branching ? Math.min(params.volFrac * this.totalVolume, this.density(this.design, this.scratch)) : undefined
       this.beta = nextBeta
-      this.matchVolume()
+      this.stageIterations = 0
+      this.matchVolume(target)
+      this.branching?.mma.reset()
     }
     const volume = this.density(this.design, this.physical)
     const analysis = this.analysis ??= new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend,
-      this.setup.directions, this.setup.gravity)
-    const { compliance, maxDeflection } = analysis.solve(this.physical, params.penal, this.iteration <= 10 ? 1e-5 : 1e-6)
+      this.setup.directions, this.setup.gravity,
+      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined)
+    const penalStart = params.penalStart ?? params.penal
+    const penal = penalStart + (params.penal - penalStart) * clamp((this.iteration - 1) / 19, 0, 1)
+    const final = this.iteration >= params.maxIter
+    const tolerance = params.solveTolerance === 'adaptive'
+      ? final ? 1e-6 : this.iteration <= 10 ? 1e-3 : 1e-4
+      : this.iteration <= 10 ? 1e-5 : 1e-6
+    let result = analysis.solve(this.physical, penal, tolerance, false)
     if (this.backend && analysis.engine === 'js') this.setBackend()
+    const canConverge = (!params.heaviside || this.beta === this.betaMax) &&
+      (!this.adaptiveContinuation || this.stageIterations >= 7) &&
+      (penalStart === params.penal || this.iteration >= 20)
+    const verify = advance && !final && canConverge && params.solveTolerance === 'adaptive'
+    const before = verify ? this.design.slice() : undefined
+    const eta = this.eta
+    let change = advance ? this.update(analysis.gradient, volume) : 0
+    if (before && change <= params.changeTol && (this.branching?.feasible ?? true)) {
+      this.design.set(before)
+      this.eta = eta
+      // The update uses the projection derivative of the analyzed field.
+      this.density(this.design, this.physical)
+      result = analysis.solve(this.physical, penal, 1e-6, false)
+      if (this.backend && analysis.engine === 'js') this.setBackend()
+      change = this.update(analysis.gradient, volume)
+    }
+    if (advance) {
+      this.branching?.mma.accept()
+      this.stageIterations++
+      this.lastChange = change
+    }
+    const done = advance && (final || canConverge && change <= params.changeTol && (this.branching?.feasible ?? true))
+    const massPerCell = (mesh ? 1 : cellSize(grid).reduce((a, b) => a * b)) * material.densityKgM3 * 1e-6
+    const mass = volume * massPerCell
+    const initialMass = this.setup.allowed * massPerCell
+    const snapshot: Snapshot3D = {
+      iteration: this.iteration, density: this.physical.slice(), vonMises: new Float64Array(0), displacements: [],
+      compliance: result.compliance, volFrac: volume / this.totalVolume, change, maxVonMises: 0, p95VonMises: 0,
+      metrics: { mass, initialMass, saved: 100 * (1 - mass / initialMass), maxDeflection: result.maxDeflection },
+      beta: this.beta || undefined, done,
+    }
+    if (!params.liteFrames || display || !advance || done || this.iteration % 5 === 0) {
+      analysis.calculateStress()
+      return this.withStress(snapshot)
+    }
+    this.liteSnapshot = { ...snapshot, density: new Float64Array(0) }
+    return snapshot
+  }
+
+  private withStress(snapshot: Snapshot3D): Snapshot3D {
+    const { material } = this.problem
+    const analysis = this.analysis!
     const { vonMises, displacements } = analysis
     let maxVonMises = 0
     const stress: number[] = []
@@ -523,16 +870,9 @@ export class Simp3D {
     }
     stress.sort((a, b) => a - b)
     const p95VonMises = stress[Math.ceil(stress.length * 0.95) - 1] ?? 0
-    const massPerCell = (mesh ? 1 : cellSize(grid).reduce((a, b) => a * b)) * material.densityKgM3 * 1e-6
-    const mass = volume * massPerCell
-    const initialMass = this.setup.allowed * massPerCell
-    const change = advance ? this.update(analysis.gradient) : 0
-    const done = advance && (this.iteration >= params.maxIter || (change <= params.changeTol && (!params.heaviside || this.beta === 8)))
-    return { iteration: this.iteration, density: this.physical.slice(), vonMises: vonMises.slice(),
-      displacements: displacements.map(u => u.slice()), compliance, volFrac: volume / this.totalVolume, change,
-      maxVonMises, p95VonMises, metrics: { mass, initialMass, saved: 100 * (1 - mass / initialMass), maxDeflection,
+    return { ...snapshot, vonMises: vonMises.slice(), displacements: displacements.map(u => u.slice()),
+      maxVonMises, p95VonMises, metrics: { ...snapshot.metrics,
         safetyFactor: maxVonMises > 0 ? material.yieldMPa / maxVonMises : undefined,
-        p95SafetyFactor: p95VonMises > 0 ? material.yieldMPa / p95VonMises : undefined },
-      beta: this.beta || undefined, done }
+        p95SafetyFactor: p95VonMises > 0 ? material.yieldMPa / p95VonMises : undefined } }
   }
 }

@@ -1,3 +1,4 @@
+mod cholesky;
 mod elements;
 mod filter;
 mod multigrid;
@@ -75,6 +76,7 @@ pub extern "C" fn wasm_dealloc(pointer: *mut u8, bytes: usize) -> i32 {
 struct Solver {
     elements: Elements,
     fixed: Vec<u8>,
+    supports: Vec<u8>,
     mg: Option<Multigrid>,
     adaptive: Option<NodalBlocks>,
     modulus: Vec<f64>,
@@ -91,6 +93,8 @@ struct Solver {
     trial: Vec<f64>,
     z: Vec<f64>,
     stats: [f64; 3],
+    stats_ex: [f64; 4],
+    prepared: bool,
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -102,28 +106,46 @@ impl Solver {
         let n = fixed.len();
         let m = elements.templates.len();
         Self {
-            elements, fixed: fixed.to_vec(), mg, adaptive, modulus: vec![0.; m], derivative: vec![0.; m],
+            elements, fixed: fixed.to_vec(), supports: fixed.to_vec(), mg, adaptive, modulus: vec![0.; m], derivative: vec![0.; m],
             energy: vec![0.; m], gradient: vec![0.; m], inverse: vec![0.; n],
             force: vec![0.; n], u: vec![0.; n], rhs: vec![0.; n], residual: vec![0.; n],
             direction: vec![0.; n], product: vec![0.; n], trial: vec![0.; n], z: vec![0.; n],
-            stats: [0.; 3],
+            stats: [0.; 3], stats_ex: [0.; 4], prepared: false,
         }
     }
 
     fn prepare(&mut self, e0: f64, emin: f64, penal: f64) {
         for i in 0..self.modulus.len() {
+            if self.elements.is_passive(i) {
+                self.modulus[i] = 0.;
+                self.derivative[i] = 0.;
+                continue;
+            }
             let density = self.modulus[i];
             self.modulus[i] = emin + (e0 - emin) * density.powf(penal);
             self.derivative[i] = -penal * (e0 - emin) * density.powf(penal - 1.);
         }
         if let Some(operator) = self.adaptive.as_mut() {
+            operator.set_fixed(&self.fixed);
             operator.prepare_adaptive(&self.elements, &self.modulus, &mut self.inverse);
         } else {
             self.elements.inverse_diagonal(&self.fixed, &self.modulus, &mut self.inverse);
         }
         if let Some(mg) = self.mg.as_mut() {
-            mg.prepare(&self.elements, &self.modulus);
+            mg.prepare(&self.elements, &self.fixed, &self.modulus);
         }
+        self.prepared = true;
+    }
+
+    fn stats_ex(&mut self) -> *const f64 {
+        let (levels, mg_bytes, coarsest, galerkin) = self.mg.as_ref().map_or((0, 0, 0, false), Multigrid::stats);
+        let numeric = [&self.modulus, &self.derivative, &self.energy, &self.gradient, &self.inverse, &self.force,
+            &self.u, &self.rhs, &self.residual, &self.direction, &self.product, &self.trial, &self.z];
+        let bytes = size_of::<Self>() + self.elements.bytes() + self.fixed.capacity() + self.supports.capacity()
+            + numeric.into_iter().map(|v| v.capacity() * size_of::<f64>()).sum::<usize>()
+            + self.adaptive.as_ref().map_or(0, NodalBlocks::bytes) + mg_bytes;
+        self.stats_ex = [levels as f64, bytes as f64, coarsest as f64, f64::from(galerkin)];
+        self.stats_ex.as_ptr()
     }
 
     fn refresh(&mut self) -> f64 {
@@ -138,18 +160,20 @@ impl Solver {
         dot(&self.residual, &self.residual)
     }
 
-    fn precondition(&mut self, multigrid: bool) -> f64 {
-        if multigrid {
-            self.mg.as_mut().unwrap().apply(&self.fixed, &self.residual, &mut self.z, &mut self.product);
-        } else {
-            for (i, value) in self.z.iter_mut().enumerate() {
-                *value = self.inverse[i] * self.residual[i];
-            }
+    fn precondition(&mut self, multigrid: &mut bool) -> f64 {
+        if *multigrid {
+            self.mg.as_mut().unwrap().apply(&self.residual, &mut self.z);
+            let energy = dot(&self.residual, &self.z);
+            if energy > 0. && energy.is_finite() { return energy; }
+            *multigrid = false;
+        }
+        for (i, value) in self.z.iter_mut().enumerate() {
+            *value = self.inverse[i] * self.residual[i];
         }
         dot(&self.residual, &self.z)
     }
 
-    fn restart(&mut self, target: f64, mg: bool, energy: &mut f64) -> f64 {
+    fn restart(&mut self, target: f64, mg: &mut bool, energy: &mut f64) -> f64 {
         let error = self.refresh();
         if error > target {
             *energy = self.precondition(mg);
@@ -179,11 +203,10 @@ impl Solver {
         let target = norm * tolerance * tolerance;
         let mut use_mg = self.mg.is_some();
         let mut energy = 0.;
-        let mut error = self.restart(target, use_mg, &mut energy);
+        let mut error = self.restart(target, &mut use_mg, &mut energy);
         if !error.is_finite() {
             self.u.fill(0.);
-            use_mg = false;
-            error = self.restart(target, use_mg, &mut energy);
+            error = self.restart(target, &mut use_mg, &mut energy);
         }
         let mut best = error;
         let (mut iterations, mut last_progress, mut restarts) = (0, 0, 0);
@@ -210,13 +233,16 @@ impl Solver {
                 if !breakdown {
                     self.u.copy_from_slice(&self.trial);
                     if error > target {
-                        let next = self.precondition(use_mg);
-                        breakdown = !(next > 0. && next.is_finite());
-                        let beta = next / energy;
-                        for (p, &z) in self.direction.iter_mut().zip(&self.z) {
-                            *p = z + beta * *p;
+                        let was_mg = use_mg;
+                        let next = self.precondition(&mut use_mg);
+                        breakdown = !(next > 0. && next.is_finite()) || was_mg != use_mg;
+                        if !breakdown {
+                            let beta = next / energy;
+                            for (p, &z) in self.direction.iter_mut().zip(&self.z) {
+                                *p = z + beta * *p;
+                            }
+                            energy = next;
                         }
-                        energy = next;
                     }
                 }
             }
@@ -227,8 +253,7 @@ impl Solver {
             let stalled = iterations - last_progress >= STALL_ITERATIONS;
             if breakdown || error <= target || (stalled && restarts < MAX_RESTARTS) {
                 if restarts >= MAX_RESTARTS || iterations >= limit { break; }
-                use_mg &= !(breakdown || stalled);
-                error = self.restart(target, use_mg, &mut energy);
+                error = self.restart(target, &mut use_mg, &mut energy);
                 best = error;
                 last_progress = iterations;
                 restarts += 1;
@@ -260,6 +285,22 @@ fn register_solver(solver: Solver) -> Option<u32> {
     Some(handle)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn solver_passive(handle: u32, mask: *const u8) -> i32 {
+    SOLVERS.with_borrow_mut(|solvers| {
+        let Some(solver) = solvers.get_mut(&handle) else { return -1; };
+        ALLOCATIONS.with_borrow(|allocs| {
+            let Some(mask) = (unsafe { abi_slice(allocs, mask, solver.modulus.len()) }) else { return -1; };
+            solver.elements.set_passive(mask, &solver.supports, &mut solver.fixed);
+            solver.prepared = false;
+            for (u, &fixed) in solver.u.iter_mut().zip(&solver.fixed) {
+                if fixed != 0 { *u = 0.; }
+            }
+            0
+        })
+    })
+}
+
 // Constructors copy validated staging buffers into their own storage.
 #[unsafe(no_mangle)]
 extern "C" fn solver_structured(
@@ -277,8 +318,7 @@ extern "C" fn solver_structured(
         let width = if tet { 4 } else { 8 };
         checked_bytes::<u32>(elements.checked_mul(width)?)?;
         if levels != 0 {
-            checked_bytes::<[f64; 9]>(nodes.checked_mul(27)?)?;
-            checked_bytes::<usize>(elements.checked_mul(width * width)?)?;
+            checked_bytes::<[multigrid::Real; 9]>(nodes.checked_mul(if tet { 10 } else { 14 })?)?;
         }
         let mut coarse = grid;
         for _ in 0..levels { coarse = coarse.coarse()?; }
@@ -361,6 +401,12 @@ extern "C" fn solver_colors(handle: u32) -> usize {
     SOLVERS.with_borrow(|solvers| solvers.get(&handle).map_or(0, |s| s.elements.coloring.starts.len() - 1))
 }
 
+// Borrowed [levels including fine, owned bytes, coarsest DOFs, any Galerkin].
+#[unsafe(no_mangle)]
+extern "C" fn solver_stats_ex(handle: u32) -> *const f64 {
+    SOLVERS.with_borrow_mut(|solvers| solvers.get_mut(&handle).map_or(ptr::null(), |s| s.stats_ex()))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn solver_prepare(handle: u32, e0: f64, emin: f64, penal: f64) -> i32 {
     SOLVERS.with_borrow_mut(|solvers| {
@@ -374,6 +420,7 @@ extern "C" fn solver_prepare(handle: u32, e0: f64, emin: f64, penal: f64) -> i32
 extern "C" fn solver_solve(handle: u32, tolerance: f64, limit: u32) -> u32 {
     SOLVERS.with_borrow_mut(|solvers| {
         let Some(solver) = solvers.get_mut(&handle) else { return 0; };
+        if !solver.prepared { return 0; }
         let converged = solver.solve(tolerance, limit);
         if converged { solver.sensitivities(); }
         u32::from(converged)

@@ -1,10 +1,17 @@
 ﻿import {
-  BackSide, BoxGeometry, Color, Data3DTexture, FloatType, GLSL3, Matrix4, Mesh,
-  RedFormat, RGBAFormat, ShaderMaterial, Vector3, Vector4, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
+  BackSide, BoxGeometry, Color, Data3DTexture, FloatType, FrontSide, GLSL3, MathUtils, Matrix4, Mesh, PlaneGeometry,
+  RedFormat, RGBAFormat, ShaderMaterial, Vector2, Vector3, Vector4, type PerspectiveCamera, type Plane, type Raycaster, type WebGLRenderer,
 } from 'three'
 import { createImplicitEvaluator, implicitSkinThickness, isSolidImplicit, tpmsCurvature, tpmsGradientFloor, tpmsTypes, type ImplicitField, type ImplicitSettings } from '../solver3d/implicitSdf'
+import { studioLightingGlsl } from './studioLighting'
 
-export type ImplicitColorMode = 'titanium' | 'bone' | 'stress'
+/** Surface finish of the implicit view. Titanium, bone and stress keep their Phase 15 meaning. */
+export type ImplicitColorMode = 'titanium' | 'blastedTitanium' | 'aluminum' | 'bone' | 'stress'
+export const implicitColorModes: readonly ImplicitColorMode[] = ['titanium', 'blastedTitanium', 'aluminum', 'bone', 'stress']
+/** Draft is used while the camera moves; studio adds soft shadows, 6-tap AO and the full ground shadow. */
+export type ImplicitRenderQuality = 'draft' | 'studio'
+export const softShadowSteps = 48
+export const groundShadowSteps = { draft: 16, studio: 48 } as const
 export const implicitStressPalette = ['#182840', '#127ba8', '#3cc39c', '#f4d568', '#f86b60'].map(value => new Color(value))
 const marchSteps = 768
 const analyticalCapacity = 16
@@ -25,7 +32,7 @@ void main() {
 `
 
 // The scalar composition and analytical derivatives mirror implicitSdf.ts.
-const fragmentShader = `
+const fragmentHeader = `
 precision highp sampler3D;
 in vec3 worldPoint;
 out vec4 fragColor;
@@ -55,15 +62,20 @@ uniform int driver;
 uniform bool usesTopology;
 uniform bool hasSolid;
 uniform bool hasVoid;
-uniform bool colorByStress;
 uniform bool organicBionic;
-uniform bool boneFinish;
 uniform float organicPitch;
 uniform vec3 stressPalette[5];
 uniform int featureCount;
 uniform vec4 featureA[${analyticalCapacity}];
 uniform vec4 featureB[${analyticalCapacity}];
+uniform int finish;
+uniform bool studio;
+uniform bool softShadows;
+uniform float pixelAngle;
+`
 
+// Geometry only. Everything in this chunk is covered by the CPU parity tests.
+const sdfLibrary = `
 float sdBox(vec3 p, vec3 lo, vec3 hi) {
   vec3 q = max(lo - p, p - hi);
   return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
@@ -196,31 +208,11 @@ vec3 calcNormal(vec3 p) {
   const vec3 c = vec3(-1.0, 1.0, -1.0);
   const vec3 d = vec3(1.0, 1.0, 1.0);
   vec2 hardware = abs(analyticalDistances(p));
+  // Half a texel of the current field hides trilinear facets without smearing fillets.
   float e = organicBionic && min(hardware.x, hardware.y) > 0.2 * organicPitch
-    ? max(2.0 * epsilon, 0.40 * organicPitch) : 2.0 * epsilon;
+    ? max(2.0 * epsilon, 0.5 * organicPitch) : 2.0 * epsilon;
   return a * sceneSdf(p + e * a) + b * sceneSdf(p + e * b)
     + c * sceneSdf(p + e * c) + d * sceneSdf(p + e * d);
-}
-
-float ambientOcclusion(vec3 p, vec3 normal) {
-  float occlusion = 0.0;
-  float weight = 1.0;
-  float stride = organicBionic ? 1.25 * organicPitch : min(0.075 * cellSizeMm, 0.55 * maxWall);
-  for (int i = 1; i <= 5; ++i) {
-    float distance = stride * float(i);
-    vec3 q = p + normal * distance;
-    vec3 overflow = q - sectionMax;
-    float phi = max(sceneSdf(q), max(overflow.x, max(overflow.y, overflow.z)));
-    occlusion += weight * max(distance - phi, 0.0) / distance;
-    weight *= 0.72;
-  }
-  return clamp(1.0 - (boneFinish ? 0.40 : 0.34) * occlusion, 0.18, 1.0);
-}
-
-vec3 lightSurface(vec3 n, vec3 v, vec3 base, vec3 l, vec3 light, float roughness) {
-  float diffuse = max(dot(n, l), 0.0);
-  float highlight = pow(max(dot(n, normalize(l + v)), 0.0), roughness);
-  return light * (base * (0.38 * diffuse) + mix(0.2 * base, base, 0.65) * highlight * diffuse);
 }
 
 vec3 boxFaceNormal(vec3 distances, float hit, vec3 ray) {
@@ -228,7 +220,151 @@ vec3 boxFaceNormal(vec3 distances, float hit, vec3 ray) {
   if (distances.y == hit) return vec3(0.0, sign(ray.y), 0.0);
   return vec3(0.0, 0.0, sign(ray.z));
 }
+`
 
+// Shading runs only after the hit, so it never changes hit distances or picking.
+const shadingLibrary = `${studioLightingGlsl}
+// Material beyond a section cut is hidden, so it neither occludes nor casts shadows.
+float visibleSdf(vec3 q) {
+  vec3 overflow = q - sectionMax;
+  return max(sceneSdf(q), max(overflow.x, max(overflow.y, overflow.z)));
+}
+
+float aoTap(vec3 p, vec3 n, vec3 direction, float distance) {
+  float expected = distance * dot(direction, n);
+  return clamp((expected - visibleSdf(p + direction * distance)) / distance, 0.0, 1.0);
+}
+
+// Hemisphere AO: one tap along the normal, four tilted at 35 degrees, and one
+// long-range tap. Strides follow the field pitch; the long tap also follows the
+// part size. Draft frames use three taps along the normal.
+float hemisphereAO(vec3 p, vec3 n) {
+  float stride = organicBionic ? 0.9 * organicPitch : min(0.075 * cellSizeMm, 0.55 * maxWall);
+  float far = max(6.0 * stride, 0.022 * max(domainSize.x, max(domainSize.y, domainSize.z)));
+  float occlusion = 0.0, total = 0.0;
+  if (studio) {
+    // Duff et al. (2017) branchless orthonormal basis.
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float b = n.x * n.y * a;
+    vec3 t1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    vec3 t2 = vec3(b, s + n.y * n.y * a, -n.y);
+    const float c35 = 0.819152, s35 = 0.573576;
+    float tilted = 2.2 * stride;
+    occlusion += aoTap(p, n, n, stride);
+    occlusion += 0.55 * aoTap(p, n, c35 * n + s35 * t1, tilted);
+    occlusion += 0.55 * aoTap(p, n, c35 * n - s35 * t1, tilted);
+    occlusion += 0.55 * aoTap(p, n, c35 * n + s35 * t2, tilted);
+    occlusion += 0.55 * aoTap(p, n, c35 * n - s35 * t2, tilted);
+    occlusion += 0.8 * aoTap(p, n, n, far);
+    total = 4.0;
+  } else {
+    occlusion += aoTap(p, n, n, stride);
+    occlusion += 0.8 * aoTap(p, n, n, 2.5 * stride);
+    occlusion += 0.8 * aoTap(p, n, n, far);
+    total = 2.6;
+  }
+  // Interreflection keeps real crevices out of pure black.
+  return clamp(1.0 - 1.5 * occlusion / total, 0.22, 1.0);
+}
+
+// Distance at which a ray leaves the visible section box.
+float sectionExit(vec3 origin, vec3 direction) {
+  vec3 safe = mix(direction, vec3(1e-8), step(abs(direction), vec3(1e-8)));
+  vec3 t0 = -origin / safe, t1 = (sectionMax - origin) / safe;
+  vec3 leaves = max(t0, t1);
+  return min(leaves.x, min(leaves.y, leaves.z));
+}
+
+// Soft shadow sphere-traced toward the key light, penumbra k = 10.
+float softShadow(vec3 p, vec3 n, vec3 l) {
+  vec3 origin = p + n * (2.0 * epsilon);
+  float leave = sectionExit(origin, l);
+  float t = 2.0 * epsilon;
+  if (leave <= t) return 1.0;
+  float minStep = max(leave / 80.0, epsilon);
+  float result = 1.0;
+  for (int i = 0; i < ${softShadowSteps}; ++i) {
+    if (t >= leave) break;
+    float h = visibleSdf(origin + l * t);
+    result = min(result, 10.0 * h / t);
+    if (result <= 0.0) break;
+    t += clamp(h, minStep, 0.125 * leave);
+  }
+  result = clamp(result, 0.0, 1.0);
+  return result * result * (3.0 - 2.0 * result);
+}
+
+float grainHash(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
+// Smooth value noise in [-1, 1]^3, anchored to the part.
+vec3 grainNoise(vec3 x) {
+  vec3 i = floor(x), f = x - i;
+  f = f * f * (3.0 - 2.0 * f);
+  vec3 sum = vec3(0.0);
+  for (int k = 0; k < 8; ++k) {
+    vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
+    vec3 w = mix(1.0 - f, f, o);
+    vec3 c = i + o;
+    sum += w.x * w.y * w.z * vec3(grainHash(c), grainHash(c + 17.31), grainHash(c + 41.73));
+  }
+  return 2.0 * sum - 1.0;
+}
+
+struct Finish {
+  vec3 diffuse;
+  vec3 F0;
+  float roughness;
+  float wrap;
+};
+
+const vec3 titaniumF0 = vec3(0.542, 0.497, 0.449);
+const vec3 aluminumF0 = vec3(0.913, 0.922, 0.924);
+
+// Single exit: the Direct3D HLSL compiler warns about struct returns in branches.
+Finish surfaceFinish(vec3 p) {
+  Finish result = Finish(vec3(0.0), titaniumF0, finish == 1 ? 0.48 : 0.28, 0.0);
+  if (finish == 4) {
+    float stress = clamp(sampleField(fieldTexture, fieldTaps(p)).g, 0.0, 1.0) * 4.0;
+    int band = min(3, int(floor(stress)));
+    vec3 color = mix(stressPalette[band], stressPalette[band + 1], stress - float(band));
+    // Scaled so a key-lit face shows the palette colour itself.
+    result = Finish(0.72 * color, vec3(0.04), 0.5, 0.45);
+  } else if (finish == 3) {
+    result = Finish(vec3(0.5, 0.4, 0.28), vec3(0.035), 0.6, 0.3);
+  } else if (finish == 2) {
+    result = Finish(vec3(0.0), aluminumF0, 0.18, 0.0);
+  }
+  return result;
+}
+
+// Bead-blasted titanium: a micro-normal of at most 0.02 rad at a 0.3 mm grain.
+// It fades out once the grain is smaller than a pixel, so it never shimmers.
+// A grain tint is added whose scale is never finer than 1.5 pixels.
+const float grainMm = 0.3;
+vec3 blastNormal(vec3 p, vec3 n, float footprint) {
+  float fade = 1.0 - smoothstep(0.6, 2.0, footprint / grainMm);
+  if (fade <= 0.0) return n;
+  vec3 g = grainNoise(p / grainMm);
+  vec3 tangential = g - n * dot(g, n);
+  tangential /= max(1.0, length(tangential));
+  return normalize(n + 0.02 * fade * tangential);
+}
+
+float blastGrain(vec3 p, float footprint) {
+  float level = log2(max(1.0, 1.5 * footprint / grainMm));
+  float lo = floor(level);
+  float a = grainNoise(p / (grainMm * exp2(lo)) + 7.1).x;
+  float b = grainNoise(p / (grainMm * exp2(lo + 1.0)) + 3.7).x;
+  return mix(a, b, level - lo);
+}
+`
+
+const mainShader = `
 void main() {
   if (any(lessThanEqual(sectionMax, vec3(0.0)))) discard;
   vec3 ray = normalize(worldPoint - cameraPosition);
@@ -328,30 +464,96 @@ void main() {
   vec3 n = boundary ? faceNormal : calcNormal(p);
   n = dot(n, n) > 0.0 ? normalize(n) : -ray;
   if (dot(n, ray) > 0.0) n = -n;
-  vec3 base = boneFinish ? vec3(0.66, 0.52, 0.36) : vec3(0.35, 0.43, 0.52);
-  if (colorByStress) {
-    float stress = clamp(sampleField(fieldTexture, fieldTaps(p)).g, 0.0, 1.0) * 4.0;
-    int band = min(3, int(floor(stress)));
-    base = mix(stressPalette[band], stressPalette[band + 1], stress - float(band));
-  }
-  float ao = cut ? 1.0 : ambientOcclusion(p, n);
   vec3 v = -ray;
-  vec3 lit = base * (0.42 + 0.22 * n.y);
-  if (boneFinish) {
-    lit += base * (0.72 * max(dot(n, normalize(vec3(0.65, 0.95, 0.48))), 0.0)
-      + 0.45 * max(dot(n, normalize(vec3(-0.8, 0.24, 0.75))), 0.0));
-    lit += 0.16 * lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(1.0, 0.94, 0.82), 12.0);
-  } else {
-    lit += lightSurface(n, v, base, normalize(vec3(0.65, 0.95, 0.48)), vec3(2.9, 2.7, 2.5), organicBionic ? 64.0 : 34.0);
-    lit += lightSurface(n, v, base, normalize(vec3(-0.8, 0.24, 0.75)), vec3(0.95, 1.25, 1.58), 20.0);
-    lit += lightSurface(n, v, base, normalize(vec3(-0.25, 0.5, -1.0)), vec3(0.75, 1.52, 1.8), 24.0);
-    if (organicBionic && !colorByStress) lit += vec3(0.09, 0.15, 0.21) * pow(1.0 - max(dot(n, v), 0.0), 3.0);
+  float footprint = t * pixelAngle;
+  Finish surface = surfaceFinish(p);
+  if (finish == 1 && !cut) {
+    n = blastNormal(p, n, footprint);
+    float grain = blastGrain(p, footprint);
+    surface.F0 *= 1.0 + 0.045 * grain;
+    surface.roughness += 0.04 * grain;
   }
-  if (cut) lit = mix(lit, base * vec3(1.64, 1.44, 1.15), 0.76);
+  float NoV = max(dot(n, v), 1e-4);
+  float ao = cut ? 1.0 : hemisphereAO(p, n);
+  float keyShadow = softShadows && studio && !cut && dot(n, studioKey) > 0.0 ? softShadow(p, n, studioKey) : 1.0;
+  // Direct light is never ambient-occluded. Only the soft shadow gates the key.
+  vec3 lit = studioDirect(n, v, studioKey, studioKeyIrradiance * keyShadow, surface.diffuse, surface.F0, surface.roughness, surface.wrap)
+    + studioDirect(n, v, studioFill, studioFillIrradiance, surface.diffuse, surface.F0, surface.roughness, surface.wrap);
+  // Split-sum environment with AO and specular occlusion (Lagarde 2014).
+  vec3 reflected = reflect(ray, n);
+  vec3 environmentF = envBRDFApprox(surface.F0, surface.roughness, NoV);
+  float specularAO = clamp(pow(NoV + ao, exp2(-16.0 * surface.roughness - 1.0)) - 1.0 + ao, 0.5 * ao, 1.0);
+  float keyAlong = smoothstep(0.75, 0.97, dot(reflected, studioKey));
+  lit += studioRadiance(reflected, surface.roughness) * environmentF * specularAO * mix(1.0, keyShadow, keyAlong);
+  lit += studioIrradiance(n) * surface.diffuse * ao;
+  if (cut) {
+    vec3 capBase = finish == 3 || finish == 4 ? surface.diffuse : 0.62 * surface.F0;
+    float capLight = 0.72 + 0.28 * max(dot(n, studioKey), 0.0);
+    lit = mix(lit, capBase * vec3(1.16, 1.04, 0.9) * capLight, 0.76);
+  }
   vec4 clip = worldToClip * vec4(p, 1.0);
   gl_FragDepth = 0.5 + 0.5 * (clip.z / clip.w);
-  fragColor = vec4(lit * ao, 1.0);
+  fragColor = vec4(lit, 1.0);
   #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`
+
+const fragmentShader = fragmentHeader + sdfLibrary + shadingLibrary + mainShader
+
+const groundVertexShader = `
+out vec3 worldPoint;
+void main() {
+  vec4 world = modelMatrix * vec4(position, 1.0);
+  worldPoint = world.xyz;
+  gl_Position = projectionMatrix * viewMatrix * world;
+}
+`
+
+// The ground shadow catcher shares the field textures and uniforms. It traces
+// from the floor toward the key light through the domain box and darkens a
+// soft pool of light that fades into the background.
+const groundFragmentShader = fragmentHeader + `
+uniform vec3 groundCenter;
+uniform float groundRadius;
+uniform bool groundHidden;
+uniform int groundSteps;
+` + sdfLibrary + studioLightingGlsl + `
+void main() {
+  if (groundHidden) discard;
+  vec2 offset = (worldPoint.xz - groundCenter.xz) / groundRadius;
+  float fade = 1.0 - smoothstep(0.2, 1.0, length(offset));
+  if (fade <= 0.0) discard;
+  vec3 origin = worldPoint;
+  vec3 l = studioKey;
+  vec3 t0 = -origin / l, t1 = (domainSize - origin) / l;
+  vec3 enters = min(t0, t1), leaves = max(t0, t1);
+  float enter = max(0.0, max(enters.x, max(enters.y, enters.z)));
+  float leave = min(leaves.x, min(leaves.y, leaves.z));
+  float visibility = 1.0;
+  if (leave > enter) {
+    float t = enter;
+    float minStep = (leave - enter) / (2.0 * float(groundSteps));
+    for (int i = 0; i < ${groundShadowSteps.studio}; ++i) {
+      if (i >= groundSteps || t >= leave) break;
+      float h = sceneSdf(origin + l * t);
+      visibility = min(visibility, 10.0 * h / t);
+      if (visibility <= 0.0) break;
+      t += clamp(h, minStep, 0.25 * (leave - enter));
+    }
+    visibility = clamp(visibility, 0.0, 1.0);
+    visibility = visibility * visibility * (3.0 - 2.0 * visibility);
+  }
+  // Contact occlusion straight above the floor.
+  float lift = -origin.y;
+  float reach = 0.03 * max(domainSize.x, domainSize.z);
+  float contact = 0.0;
+  for (int i = 1; i <= 2; ++i) {
+    float d = reach * float(i * i) * 0.25;
+    contact += clamp((d - sceneSdf(vec3(origin.x, d, origin.z))) / (d + lift), 0.0, 1.0);
+  }
+  float light = (0.2 + 0.8 * visibility) * (1.0 - 0.3 * contact);
+  fragColor = vec4(vec3(0.052, 0.057, 0.064) * light, fade);
   #include <colorspace_fragment>
 }
 `
@@ -443,9 +645,9 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     topologySlopes: { value: new Vector3() }, voidSlopes: { value: new Vector3() },
     skinMm: { value: 0 }, blendMm: { value: 0 }, epsilon: { value: 0 }, lattice: { value: 0 }, driver: { value: 0 },
     usesTopology: { value: false }, hasSolid: { value: field.hasSolid }, hasVoid: { value: !!cutouts },
-    colorByStress: { value: false }, stressPalette: { value: implicitStressPalette },
-    organicBionic: { value: false }, boneFinish: { value: false }, organicPitch: { value: 0 },
-    featureCount: { value: 0 },
+    stressPalette: { value: implicitStressPalette },
+    organicBionic: { value: false }, organicPitch: { value: 0 },
+    featureCount: { value: 0 }, finish: { value: 0 }, studio: { value: true }, softShadows: { value: true }, pixelAngle: { value: 0 },
     featureA: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
     featureB: { value: Array.from({ length: analyticalCapacity }, () => new Vector4()) },
   }
@@ -459,7 +661,8 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
   const mesh = new Mesh(geometry, material)
   // The proxy has no surface of its own. Picking uses the same CPU scalar field.
   mesh.raycast = () => {}
-  mesh.onBeforeRender = (_renderer, _scene, camera) => {
+  const drawingBuffer = new Vector2()
+  mesh.onBeforeRender = (renderer, _scene, camera) => {
     const max = uniforms.sectionMax.value.copy(size)
     for (const plane of planes) {
       const axis = plane.normal.x ? 0 : plane.normal.y ? 1 : 2
@@ -468,10 +671,54 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
     uniforms.worldToClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     uniforms.cameraNear.value = (camera as PerspectiveCamera).near
     uniforms.cameraFar.value = (camera as PerspectiveCamera).far
+    // Size of one pixel at unit distance, for screen-stable surface grain.
+    const height = Math.max(1, renderer.getDrawingBufferSize(drawingBuffer).y)
+    uniforms.pixelAngle.value = 2 * Math.tan(MathUtils.degToRad((camera as PerspectiveCamera).fov ?? 37) / 2) / height
     material.uniformsNeedUpdate = true
   }
+  // Ground shadow catcher, a soft light pool slightly below the domain. It
+  // shares the field textures and uniforms by reference, so it follows every
+  // solver frame without extra uploads.
+  const span = size.length()
+  const groundRadius = 0.75 * Math.hypot(size.x, size.z) + 0.8 * size.y
+  const groundY = -0.004 * span
+  const groundUniforms = {
+    ...uniforms,
+    groundCenter: { value: new Vector3(size.x / 2, groundY, size.z / 2) }, groundRadius: { value: groundRadius },
+    groundHidden: { value: false }, groundSteps: { value: groundShadowSteps.studio as number },
+  }
+  const groundMaterial = new ShaderMaterial({ glslVersion: GLSL3, vertexShader: groundVertexShader, fragmentShader: groundFragmentShader,
+    uniforms: groundUniforms, side: FrontSide, transparent: true, depthWrite: false, toneMapped: false })
+  const groundGeometry = new PlaneGeometry(2 * groundRadius, 2 * groundRadius)
+  groundGeometry.rotateX(-Math.PI / 2)
+  groundGeometry.translate(size.x / 2, groundY, size.z / 2)
+  const ground = new Mesh(groundGeometry, groundMaterial)
+  ground.name = 'implicitGround'
+  ground.raycast = () => {}
+  ground.renderOrder = -1
+  ground.onBeforeRender = () => {
+    // A section view shows the inside of the part, so it has no floor.
+    groundUniforms.groundHidden.value = planes.length > 0
+    groundMaterial.uniformsNeedUpdate = true
+  }
+  mesh.add(ground)
   return {
     mesh,
+    ground,
+    /** Draft frames drop soft shadows, use 3 AO taps and a short ground trace. */
+    setQuality(quality: ImplicitRenderQuality, shadows = true) {
+      uniforms.studio.value = quality === 'studio'
+      uniforms.softShadows.value = shadows
+      groundUniforms.groundSteps.value = groundShadowSteps[quality]
+    },
+    dispose() {
+      mesh.removeFromParent()
+      ground.removeFromParent()
+      groundGeometry.dispose()
+      groundMaterial.dispose()
+      geometry.dispose()
+      material.dispose()
+    },
     matches(next: ImplicitField) {
       return extent.every((mm, axis) => mm === next.size[axis] && dimensions[axis] === next.dimensions[axis])
     },
@@ -522,8 +769,7 @@ export function makeImplicitRaymarch(field: ImplicitField, planes: Plane[]) {
       const driver = wallRange === 0 || settings.driver === 'uniform' ? 2 : settings.driver === 'density' ? 0 : 1
       uniforms.driver.value = driver
       uniforms.usesTopology.value = usesTopology
-      uniforms.colorByStress.value = color === 'stress'
-      uniforms.boneFinish.value = color === 'bone'
+      uniforms.finish.value = Math.max(0, implicitColorModes.indexOf(color))
       uniforms.gradeSlopes.value.set(...(driver < 2 ? next.slopes[driver] : next.slopes[0])).multiplyScalar(driver < 2 ? wallRange : 0)
       uniforms.solidSlopes.value.set(...next.slopes[2]).multiplyScalar(Number(next.hasSolid))
       uniforms.topologySlopes.value.set(...next.slopes[3]).multiplyScalar(Number(usesTopology))

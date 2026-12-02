@@ -19,7 +19,15 @@ export function cameraGesture(mode: CameraMode3D, button: number, shift: boolean
   }
 }
 
-export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void) {
+/**
+ * Called with true when a drag gesture or a wheel step starts and false when
+ * it ends. A wheel step reports both at once, so idle timers restart on every
+ * notch. The viewport renders cheap draft frames between the two.
+ */
+export type CameraInteraction3D = (active: boolean) => void
+
+export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCamera, center: Vector3, span: number, draw: () => void,
+  onInteraction?: CameraInteraction3D) {
   const target = center.clone()
   const isoDirection = new Vector3(1, 1, 1)
   const offset = new Vector3(), right = new Vector3(), up = new Vector3()
@@ -78,6 +86,7 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
     canvas.setPointerCapture(event.pointerId)
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY, gesture }
     canvas.dataset.drag = gesture
+    onInteraction?.(true)
   }
 
   function move(event: PointerEvent) {
@@ -113,6 +122,7 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
     if (drag?.id !== event.pointerId) return
     drag = undefined
     delete canvas.dataset.drag
+    onInteraction?.(false)
   }
 
   function wheel(event: WheelEvent) {
@@ -120,8 +130,10 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
     if (!event.deltaY) return
     isFitted = false
     const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1
+    if (!drag) onInteraction?.(true)
     zoom(Math.exp(MathUtils.clamp(event.deltaY * units * 0.0015, -1, 1)))
     draw()
+    if (!drag) onInteraction?.(false)
   }
 
   const suppress = (event: MouseEvent) => event.preventDefault()
@@ -145,6 +157,8 @@ export function createCamera3D(canvas: HTMLCanvasElement, camera: PerspectiveCam
     },
     setEditing(value: boolean) { editing = value },
     setMode(value: CameraMode3D) { mode = value; canvas.dataset.camera = value },
+    /** True while a drag gesture is in progress. */
+    get interacting() { return !!drag },
     dispose() {
       canvas.removeEventListener('pointerdown', down)
       canvas.removeEventListener('pointermove', move)

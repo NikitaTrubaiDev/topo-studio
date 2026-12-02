@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
-import { Plane, Raycaster, Vector3 } from 'three'
+import { Camera, Plane, Raycaster, Scene, Vector2, Vector3, type BufferGeometry, type Material, type PerspectiveCamera, type WebGLRenderer } from 'three'
 import { buildImplicitField, createImplicitEvaluator, defaultImplicitSettings, tpmsTypes } from '../../solver3d/implicitSdf'
-import { makeImplicitPicker, makeImplicitRaymarch } from '../implicitShader'
+import { groundShadowSteps, implicitColorModes, makeImplicitPicker, makeImplicitRaymarch } from '../implicitShader'
 
 const grid = { nelx: 2, nely: 2, nelz: 2, widthMm: 120, heightMm: 60, depthMm: 40 }
 const solid = new Uint8Array(8).fill(1)
@@ -70,4 +70,80 @@ it('reuses allocated textures across solve frames and disposes each optional tex
   material.dispose()
   expect(disposeTexture).toHaveBeenCalledTimes(1)
   expect(disposeCutouts).toHaveBeenCalledTimes(1)
+})
+
+it('maps the five finishes to distinct shader finishes and switches draft and studio quality', () => {
+  const field = buildImplicitField(input)
+  const preview = makeImplicitRaymarch(field, [])
+  const { uniforms } = preview.mesh.material
+  expect(implicitColorModes).toEqual(['titanium', 'blastedTitanium', 'aluminum', 'bone', 'stress'])
+  const finishes = implicitColorModes.map(color => {
+    preview.update(field, defaultImplicitSettings, color)
+    return uniforms.finish.value
+  })
+  expect(new Set(finishes).size).toBe(5)
+  // Phase 15 values keep their meaning: titanium is the default finish.
+  preview.update(field, defaultImplicitSettings, 'titanium')
+  expect(uniforms.finish.value).toBe(0)
+  expect(uniforms).not.toHaveProperty('colorByStress')
+  const ground = preview.ground.material.uniforms
+  preview.setQuality('draft')
+  expect([uniforms.studio.value, uniforms.softShadows.value, ground.groundSteps.value]).toEqual([false, true, groundShadowSteps.draft])
+  preview.setQuality('studio', false)
+  expect([uniforms.studio.value, uniforms.softShadows.value, ground.groundSteps.value]).toEqual([true, false, groundShadowSteps.studio])
+  expect(groundShadowSteps.studio).toBeLessThanOrEqual(48)
+  preview.dispose()
+})
+
+it('shares the field textures with a ground catcher that hides under section cuts and is disposed with the preview', () => {
+  const field = buildImplicitField({ ...input, passive: { void: Uint8Array.of(0, 1) } })
+  const planes: Plane[] = []
+  const preview = makeImplicitRaymarch(field, planes)
+  const { mesh, ground } = preview
+  expect(ground.parent).toBe(mesh)
+  expect(ground.material.uniforms.fieldTexture).toBe(mesh.material.uniforms.fieldTexture)
+  expect(ground.material.uniforms.voidTexture).toBe(mesh.material.uniforms.voidTexture)
+  expect(ground.material.transparent).toBe(true)
+  expect(ground.material.depthWrite).toBe(false)
+  // Slightly below the domain, never inside it.
+  ground.geometry.computeBoundingBox()
+  expect(ground.geometry.boundingBox!.max.y).toBeLessThan(0)
+  expect(ground.geometry.boundingBox!.max.y).toBeGreaterThan(-0.01 * Math.hypot(...field.size))
+  const hits: unknown[] = []
+  ground.raycast(new Raycaster(new Vector3(60, 50, 20), new Vector3(0, -1, 0)), hits as never)
+  expect(hits).toHaveLength(0)
+  const renderer = { getDrawingBufferSize: (target: Vector2) => target.set(800, 600) } as unknown as WebGLRenderer
+  const before = (object: typeof ground | typeof mesh, camera: Camera) =>
+    object.onBeforeRender(renderer, new Scene(), camera, object.geometry as BufferGeometry, object.material as Material, null as never)
+  const camera = Object.assign(new Camera(), { near: 0.1, far: 500, fov: 37 }) as unknown as PerspectiveCamera
+  before(ground, camera)
+  expect(ground.material.uniforms.groundHidden.value).toBe(false)
+  before(mesh, camera)
+  expect(mesh.material.uniforms.pixelAngle.value).toBeCloseTo(2 * Math.tan(37 * Math.PI / 360) / 600, 12)
+  planes.push(new Plane(new Vector3(-1, 0, 0), 60))
+  before(ground, camera)
+  expect(ground.material.uniforms.groundHidden.value).toBe(true)
+  const texture = mesh.material.uniforms.fieldTexture.value, cutouts = mesh.material.uniforms.voidTexture.value
+  const disposed = { texture: vi.fn(), cutouts: vi.fn(), ground: vi.fn(), groundGeometry: vi.fn() }
+  texture.addEventListener('dispose', disposed.texture)
+  cutouts.addEventListener('dispose', disposed.cutouts)
+  ground.material.addEventListener('dispose', disposed.ground)
+  ground.geometry.addEventListener('dispose', disposed.groundGeometry)
+  const scene = new Scene().add(mesh)
+  preview.dispose()
+  expect(scene.children).toHaveLength(0)
+  for (const spy of Object.values(disposed)) expect(spy).toHaveBeenCalledTimes(1)
+})
+
+it('uses half a texel of the current field for organic normals', () => {
+  const field = buildImplicitField(input)
+  const preview = makeImplicitRaymarch(field, [])
+  const { fragmentShader, uniforms } = preview.mesh.material
+  preview.update(field, { ...defaultImplicitSettings, style: 'organicBionic' }, 'titanium')
+  expect(uniforms.organicPitch.value).toBeCloseTo(Math.min(...field.size.map((mm, axis) => mm / field.dimensions[axis])), 12)
+  expect(fragmentShader).toContain('max(2.0 * epsilon, 0.5 * organicPitch)')
+  // The directionless Phase 15 ambient wash is gone; AO only scales indirect light.
+  expect(fragmentShader).not.toContain('0.42 + 0.22 * n.y')
+  expect(fragmentShader).not.toMatch(/lit \* ao/)
+  preview.dispose()
 })

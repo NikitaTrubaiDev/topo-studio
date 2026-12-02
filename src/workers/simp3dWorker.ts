@@ -3,6 +3,7 @@
 import { generateAdaptiveMesh3D, transferAdaptiveDensity3D } from '../solver3d/adaptiveMesh3d'
 import { preflightAdaptiveSolver3D } from '../solver3d/unstructuredTet4'
 import { Simp3D, validateProblem3D } from '../solver3d/simp3d'
+import { SequencedSimp3D } from '../solver3d/sequencing3d'
 import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
 import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
@@ -11,7 +12,7 @@ import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from 
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
 let problem: SimpProblem3D | undefined
-let solver: Simp3D | LevelSet3D | undefined
+let solver: Simp3D | SequencedSimp3D | LevelSet3D | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let running = false
 let finished = false
@@ -19,6 +20,7 @@ let engineRequest = 0
 let backend: WasmBackend3D | undefined
 let previewNeedsProjection = false
 let latest: Pick<TimedSnapshot3D, 'density' | 'vonMises' | 'iteration'> | undefined
+let displayRun = false
 
 function send(event: WorkerEvent3D, transfer: Transferable[] = []) {
   scope.postMessage(event, transfer)
@@ -40,6 +42,7 @@ function reset() {
   problem = undefined
   finished = false
   latest = undefined
+  displayRun = false
   previous?.setBackend()
 }
 
@@ -52,9 +55,10 @@ async function selectEngine(engine: SolverEngine3D) {
   send({ type: 'engine', engine: solver?.engine ?? (backend ? 'wasm' : 'js') })
 }
 
-function reportEngineFallback(next: Simp3D | LevelSet3D) {
+function reportEngineFallback(next: NonNullable<typeof solver>) {
   if (backend && next.engine === 'js') {
     backend = undefined
+    next.setBackend()
     send({ type: 'engine', engine: 'js' })
   }
 }
@@ -79,6 +83,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
       solver = organic
       event = { type: 'preview', requestId, phi: organic.initialPhi(), density: organic.initialDensity(), passive: organic.passiveMasks }
     } else if (elementType === 'adaptiveTet4') {
+      if (params.sequencing) throw new ProblemError3D('settings3dError')
       const mesh = generateAdaptiveMesh3D(next)
       problem = { ...next, mesh }
       try {
@@ -91,8 +96,9 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
     } else if (passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
-      solver = new Simp3D(next)
-      event = { type: 'preview', requestId, density: solver.initialDensity(), passive: solver.passiveMasks }
+      const fine = new Simp3D(next)
+      if (!params.sequencing) solver = fine
+      event = { type: 'preview', requestId, density: fine.initialDensity(), passive: fine.passiveMasks }
     } else {
       // With zero prescribed solids, the exact initial field is constant on all allowed elements.
       const setup = validateProblem3D(next)
@@ -119,7 +125,8 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
 }
 
 function ensureSolver() {
-  if (!solver && problem) solver = new Simp3D(problem, undefined, undefined, backend)
+  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend)
+    : new Simp3D(problem, undefined, undefined, backend)
   return solver
 }
 
@@ -130,8 +137,10 @@ function snapshotBuffers(snapshot: TimedSnapshot3D) {
 
 function refine(threshold?: number) {
   const previous = solver?.problem.mesh
-  if (!previous || !(solver instanceof Simp3D) || !latest) return
+  if (!previous || !(solver instanceof Simp3D)) return
   stop()
+  displayLatest()
+  if (!latest) return
   const mesh = generateAdaptiveMesh3D(solver.problem, { mesh: previous, density: latest.density, vonMises: latest.vonMises, threshold })
   if (mesh === previous) {
     send({ type: finished ? 'done' : 'paused' })
@@ -140,7 +149,7 @@ function refine(threshold?: number) {
   const start = performance.now()
   const plan = preflightAdaptiveSolver3D(solver.problem, mesh, solver.adaptiveBytes)
   const design = transferAdaptiveDensity3D(mesh, previous, solver.designDensity)
-  const next = new Simp3D({ ...solver.problem, mesh }, { design, iteration: latest.iteration }, plan)
+  const next = new Simp3D({ ...solver.problem, mesh }, solver.continuationState(design), plan)
   let snapshot: TimedSnapshot3D
   try {
     next.setBackend(backend)
@@ -158,16 +167,32 @@ function refine(threshold?: number) {
   send({ type: 'refined', mesh, snapshot }, snapshotBuffers(snapshot))
 }
 
+function publishFrame(snapshot: TimedSnapshot3D) {
+  if (solver?.problem.mesh && snapshot.vonMises.length) {
+    latest = { iteration: snapshot.iteration, density: snapshot.density.slice(), vonMises: snapshot.vonMises.slice() }
+  }
+  send({ type: 'frame', snapshot }, snapshotBuffers(snapshot))
+}
+
+function displayLatest() {
+  if (solver instanceof LevelSet3D) return
+  const start = performance.now()
+  const snapshot = solver?.displayFrame()
+  if (snapshot) publishFrame({ ...snapshot, iterMs: performance.now() - start })
+}
+
 function iterate() {
   timer = undefined
   if (!solver || finished) return
   try {
     const start = performance.now()
-    const snapshot: TimedSnapshot3D = { ...solver.step(), iterMs: performance.now() - start }
+    const display = !running || displayRun
+    const next = solver instanceof Simp3D ? solver.step(true, display)
+      : solver instanceof SequencedSimp3D ? solver.step(display) : solver.step()
+    const snapshot: TimedSnapshot3D = { ...next, iterMs: performance.now() - start }
     reportEngineFallback(solver)
     finished = snapshot.done
-    if (solver.problem.mesh) latest = { iteration: snapshot.iteration, density: snapshot.density.slice(), vonMises: snapshot.vonMises.slice() }
-    send({ type: 'frame', snapshot }, snapshotBuffers(snapshot))
+    publishFrame(snapshot)
     if (finished) stop()
     else if (running) {
       const ramping = snapshot.phi && snapshot.iteration < levelSetRampIterations3D
@@ -190,9 +215,13 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         break
       case 'init':
         reset()
-        solver = data.levelSet ? new LevelSet3D(data.problem, data.levelSet) : new Simp3D(data.problem)
+        problem = data.problem
+        if (data.levelSet) solver = new LevelSet3D(problem, data.levelSet)
+        else ensureSolver()
         break
       case 'start':
+        if (data.display !== undefined) displayRun = data.display
+        if (data.display) displayLatest()
         if (!running && !finished && ensureSolver()) {
           running = true
           timer = setTimeout(iterate, 0)
@@ -200,10 +229,12 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         break
       case 'pause':
         stop()
+        displayLatest()
         if (!finished) send({ type: 'paused' })
         break
       case 'step':
         if (finished) send({ type: 'done' })
+        else if (running && data.display) displayLatest()
         else if (!running) {
           if (ensureSolver()) iterate()
           else send({ type: 'paused' })

@@ -98,6 +98,7 @@ pub struct Elements {
     pub width: usize,
     matrices: Vec<f64>,
     adaptive_blocks: Vec<[[f64; 9]; 16]>,
+    passive: Vec<u8>,
 }
 
 impl Elements {
@@ -127,7 +128,7 @@ impl Elements {
         }
         Self {
             nodes, templates, coloring: Coloring::bricks(grid), per_brick, width,
-            matrices: matrices.to_vec(), adaptive_blocks: Vec::new(),
+            matrices: matrices.to_vec(), adaptive_blocks: Vec::new(), passive: Vec::new(),
         }
     }
 
@@ -149,7 +150,7 @@ impl Elements {
         Self {
             nodes: nodes.to_vec(), templates: templates.to_vec(),
             coloring: Coloring::tetrahedra(nodes, fixed.len() / 3),
-            per_brick: 1, width: 12, matrices: Vec::new(), adaptive_blocks,
+            per_brick: 1, width: 12, matrices: Vec::new(), adaptive_blocks, passive: Vec::new(),
         }
     }
 
@@ -168,12 +169,41 @@ impl Elements {
         &self.nodes[e * n..(e + 1) * n]
     }
 
+    pub fn bytes(&self) -> usize {
+        (self.nodes.capacity() + self.templates.capacity() + self.coloring.starts.capacity() + self.coloring.order.capacity())
+            * size_of::<u32>() + self.matrices.capacity() * size_of::<f64>()
+            + self.adaptive_blocks.capacity() * size_of::<[[f64; 9]; 16]>() + self.passive.capacity()
+    }
+
+    pub fn set_passive(&mut self, mask: &[u8], supports: &[u8], fixed: &mut [u8]) {
+        self.passive.clear();
+        if mask.iter().all(|&value| value == 0) {
+            fixed.copy_from_slice(supports);
+            return;
+        }
+        self.passive.extend_from_slice(mask);
+        fixed.fill(1);
+        for (e, nodes) in self.nodes.chunks_exact(self.width / 3).enumerate() {
+            if self.is_passive(e) { continue; }
+            for &node in nodes {
+                let i = 3 * node as usize;
+                fixed[i..i + 3].copy_from_slice(&supports[i..i + 3]);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_passive(&self, e: usize) -> bool {
+        !self.passive.is_empty() && self.passive[e] != 0
+    }
+
     pub fn inverse_diagonal(&self, fixed: &[u8], modulus: &[f64], diagonal: &mut [f64]) {
         diagonal.fill(0.);
         for batch in self.coloring.batches() {
             for &item in batch {
                 let first = item as usize * self.per_brick;
                 for e in first..first + self.per_brick {
+                    if self.is_passive(e) { continue; }
                     let ke = self.matrix(e);
                     let scale = modulus[e];
                     for (i, &node) in self.connectivity(e).iter().enumerate() {
@@ -201,11 +231,13 @@ impl Elements {
     }
 
     pub fn energy(&self, input: &[f64], energy: &mut [f64]) {
+        energy.fill(0.);
         if self.adaptive_blocks.is_empty() {
             self.dispatch::<true>(input, energy, &[]);
             return;
         }
         for (e, value) in energy.iter_mut().enumerate() {
+            if self.is_passive(e) { continue; }
             let nodes = self.connectivity(e);
             let q: [[f64; 3]; 4] = std::array::from_fn(|i| {
                 let d = 3 * nodes[i] as usize;
@@ -241,6 +273,7 @@ impl Elements {
             for &item in batch {
                 let first = item as usize * self.per_brick;
                 for e in first..first + self.per_brick {
+                    if self.is_passive(e) { continue; }
                     let nodes: &[u32; N] = self.connectivity(e).try_into().unwrap();
                     let q: [f64; W] = std::array::from_fn(|i| input[3 * nodes[i / 3] as usize + i % 3]);
                     let mut product = [0.; W];

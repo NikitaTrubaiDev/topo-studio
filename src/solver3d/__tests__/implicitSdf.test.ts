@@ -1,12 +1,12 @@
 ﻿import { describe, expect, it } from 'vitest'
 import { dictionaries, languages } from '../../i18n/dictionaries'
 import { isWatertight } from '../export3d'
-import { extractImplicitSurface, prepareImplicitExport } from '../implicitExport'
+import { extractImplicitSurface, prepareImplicitExport, prepareImplicitSurface } from '../implicitExport'
 import {
   buildImplicitField, createImplicitEvaluator, createImplicitFieldBuilder, defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, evaluateImplicitSdf,
-  sampleImplicitField, sdBox, sdCylinder, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitSettings, type Point3, type TpmsType,
+  sampleImplicitField, sdBox, sdCylinder, smax, smin, tpmsTypes, tpmsValueGradient, type ImplicitField, type ImplicitSettings, type Point3, type TpmsType,
 } from '../implicitSdf'
-import { makePreset3D, presetGrid3D, resolvePresetGrid3D } from '../presets3d'
+import { makePreset3D, presetGrid3D, resolvePresetGrid3D, type Preset3D } from '../presets3d'
 import { Simp3D } from '../simp3d'
 import { elementCount, elementIndex, type Grid3D } from '../types3d'
 
@@ -406,3 +406,38 @@ it('includes Phase 10 tabs, compositions, controls and tooltips in EN, DE and RU
   expect(languages.map(language => dictionaries[language].tabImplicit3d))
     .toEqual(['3D Implicit (SDF)', '3D Implizit (SDF)', '3D Неявная (SDF)'])
 })
+
+// Phase 16 export matrix (with implicitFairing16.test.ts): each style exports watertight at 128 and 192 voxels.
+function exportMatrix16(preset: Preset3D) {
+  const skeletalStyle: ImplicitSettings = { ...defaultImplicitSettings, style: 'skeletalBionic' }
+  const { grid: presetGrid } = resolvePresetGrid3D(preset, 0)
+  const problem = makePreset3D(preset, presetGrid)
+  const solver = new Simp3D(problem)
+  const masks = solver.passiveMasks
+  const { nelx, nely } = presetGrid
+  const density = Float64Array.from(solver.initialDensity(), (value, i) => {
+    const x = i % nelx, y = Math.floor(i / nelx) % nely, z = Math.floor(i / (nelx * nely))
+    const pattern = 0.5 + 0.5 * Math.sin(0.55 * x + 0.2) * Math.cos(0.5 * z + 0.1) + 0.25 * Math.sin(0.8 * y)
+    return masks?.void?.[i] ? 0 : masks?.solid?.[i] ? 1 : Math.min(1, Math.max(0, 0.5 * value + 0.5 * pattern))
+  })
+  const base = { grid: presetGrid, elementType: 'hex8', density, passive: masks, analyticalFeatures: problem.analyticalFeatures } as const
+  const longest = Math.max(presetGrid.widthMm, presetGrid.heightMm, presetGrid.depthMm)
+  const fields: [ImplicitSettings, ImplicitField][] = [
+    [skeletalStyle, buildImplicitField({ ...base, threshold: 0.5, skeletalIteration: 40 })],
+    [{ ...defaultImplicitSettings, style: 'organicBionic' }, buildImplicitField({ ...base, threshold: 0.5,
+      phi: Float64Array.from(density, value => Math.max(-1, Math.min(1, 2 * (value - 0.5)))) })],
+    [{ ...defaultImplicitSettings, composition: 'carvedLattice', cellSizeMm: Math.max(40, longest / 4) },
+      buildImplicitField({ ...base, threshold: 0.35 })],
+  ]
+  let projected = 0
+  for (const [settings, field] of fields) for (const resolution of [128, 192] as const) {
+    const result = prepareImplicitSurface(field, settings, resolution)
+    expect(result.valid, `${settings.style ?? 'tpms'} ${resolution}`).toEqual({ stl: true, obj: true })
+    expect(result.surface.triangles.length).toBeGreaterThan(0)
+    expect(isWatertight(result.surface, true)).toBe(true)
+    projected += Number(result.projected)
+  }
+  expect(projected).toBeGreaterThanOrEqual(4)
+}
+
+it('exports aeroBracket watertight for skeletal, liquid and TPMS fields at 128 and 192', () => exportMatrix16('aeroBracket'), 180_000)
