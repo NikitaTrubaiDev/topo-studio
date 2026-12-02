@@ -67,12 +67,34 @@ export interface SimpParams3D {
  * constant-strain point (Tet4), over all load cases. Elements touching a support,
  * a nodal load or a directional restraint are excluded (their peaks are singular). */
 export interface StressConstraintParams3D {
-  /** Allowable von Mises stress in MPa. */
+  /** Allowable von Mises stress in MPa, 1e-6 to 1e9. */
   maxStressMPa: number
   /** p-norm aggregation exponent, 1 to 64. Defaults to 8. */
   p?: number
   /** Stress relaxation exponent, 0 < q <= 1. Defaults to 0.5. */
   q?: number
+  /** Compliance iterations before the constraint activates on a run started from scratch.
+   * Defaults to half of `maxIter`, or earlier once the compliance warm-up has converged.
+   * A run continued from a compliance design (`continuationState`) activates it at once. */
+  warmupIterations?: number
+}
+
+/** Stress-constraint status of the design analyzed for a frame. */
+export interface StressConstraintStatus3D {
+  /** False during the compliance warm-up and while the constraint is unavailable (`coverage` 0). */
+  active: boolean
+  /** Aggregated interior elements of the analysis mesh. 0 means no element can be sampled,
+   * so the constraint is unavailable and never satisfied. */
+  coverage: number
+  /** Measured largest relaxed stress ρ^q σ_vM over the aggregated samples, MPa. */
+  peakMPa: number
+  /** p-norm aggregate of the same samples, MPa. */
+  pNormMPa: number
+  limitMPa: number
+  /** `coverage` > 0 and `peakMPa` within 1% of `limitMPa`. */
+  satisfied: boolean
+  /** Whether the MMA dual subproblem of this iteration converged. Present while active. */
+  subproblemConverged?: boolean
 }
 
 export interface Support3D {
@@ -172,6 +194,12 @@ export interface Snapshot3D {
   metrics: Metrics3D
   beta?: number
   done: boolean
+  /** True when the convergence criteria were met (design change, projection schedule and constraints).
+   * `done` with `converged` false means the iteration budget ran out, possibly with an unmet stress limit. */
+  converged?: boolean
+  /** Present when the stress constraint is set. A lite frame that does not enforce it (warm-up or
+   * unavailable) defers the measurement to its display frame, like the stress field. */
+  stressConstraint?: StressConstraintStatus3D
 }
 
 export const maxCellAspectRatio3D = 4

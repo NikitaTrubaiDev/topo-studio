@@ -217,25 +217,29 @@ it('exports the organic level set directly and cancels superseded export resolut
   act(() => packer.onmessage?.({ data: { type: 'implicit-field', field: {
     ...field, size: [...field.size], dimensions: [...field.dimensions], slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
   } } }))
+  const workers = ManualWorker.instances.length
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())
   expect(mount.querySelector('dialog h2')?.textContent).toContain('Liquid Level-Set')
+  // Nothing is serialized until a format is chosen.
+  expect(ManualWorker.instances).toHaveLength(workers)
+  act(() => button('.STL').click())
   const first = ManualWorker.instances.at(-1)!
-  expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 96,
+  expect(first.postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'implicit-export', resolution: 96, formats: ['stl'],
     settings: expect.objectContaining({ style: 'organicBionic', blendMm: 2.5 }) }))
+  expect(button('.OBJ').disabled).toBe(true)
   select('#implicit-export-resolution-3d', '128')
-  const latest = ManualWorker.instances.at(-1)!
   expect(first.terminate).toHaveBeenCalled()
-  expect(latest.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'implicit-export', resolution: 128 }))
-  const stl = new ArrayBuffer(84), obj = new TextEncoder().encode('# OBJ').buffer, threeMf = new ArrayBuffer(22)
-  const data = { type: 'implicit-export', result: { triangles: 4, vertices: 4, valid: { stl: true, obj: true }, stl, obj, threeMf } } as const
+  expect(ManualWorker.instances.at(-1)).toBe(first)
+  expect(button('.STL').disabled).toBe(false)
+  act(() => button('.STL').click())
+  const latest = ManualWorker.instances.at(-1)!
+  expect(latest.postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'implicit-export', resolution: 128, formats: ['stl'] }))
+  const stl = new ArrayBuffer(84)
+  const data = { type: 'implicit-export', result: { triangles: 4, vertices: 4, valid: { stl: true, obj: true }, stl, obj: undefined, threeMf: undefined } } as const
   act(() => first.onmessage?.({ data }))
-  expect(button('.STL').disabled).toBe(true)
+  expect(download).not.toHaveBeenCalled()
   act(() => latest.onmessage?.({ data }))
-  act(() => { button('.STL').click(); button('.OBJ').click(); button('.3MF').click() })
-  expect(download.mock.calls).toEqual([
-    [stl, 'stl', 'model/stl', 'topostudio-implicit'], [obj, 'obj', 'model/obj', 'topostudio-implicit'],
-    [threeMf, '3mf', 'model/3mf', 'topostudio-implicit'],
-  ])
+  expect(download.mock.calls).toEqual([[stl, 'stl', 'model/stl', 'topostudio-implicit']])
 })
 
 it('defaults to the balanced skeletal bracket and keeps explicitly selected lattice settings', () => {

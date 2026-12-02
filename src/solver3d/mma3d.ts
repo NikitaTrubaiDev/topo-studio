@@ -16,6 +16,21 @@ export interface Constraint3D {
 /** Most constraints the general dual solver accepts: global volume, local volume and stress. */
 export const maxMmaConstraints3D = 3
 
+/** Outcome of a general MMA dual solve. */
+export interface MmaStatus3D {
+  /** Largest projected dual gradient relative to the magnitude of its terms
+   * (scale-aware KKT residual of the dual subproblem). */
+  residual: number
+  /** `residual` reached the dual tolerance. When false the candidate comes from the
+   * best multipliers found and the caller must not treat the iteration as converged. */
+  converged: boolean
+}
+
+/** Relative tolerance of the scale-aware dual KKT residual. */
+const dualTolerance = 1e-8
+/** Damped-Newton budget, consecutive capped steps that count as stalled, and coordinate-recovery sweeps. */
+const newtonBudget = 60, stalledSteps = 3, recoverySweeps = 24
+
 interface DualPoint {
   value: number
   g1: number
@@ -29,7 +44,8 @@ interface DualPoint {
  * free symmetry orbit. The caller scatters the orbit values and passive masks.
  * `updateGeneral` accepts one to three constraints. Its dual is solved by a
  * projected damped-Newton active-set iteration with an exact cyclic
- * coordinate-ascent safeguard. `update` keeps the original two-constraint path. */
+ * coordinate-ascent recovery, and it reports a scale-aware KKT status.
+ * `update` keeps the original two-constraint path. */
 export class Mma3D {
   private readonly previous: Float64Array
   private readonly older: Float64Array
@@ -127,18 +143,24 @@ export class Mma3D {
     if (general) this.y.set(this.nextY)
   }
 
+  /** Dual multipliers of the last general update. */
+  get multipliers() { return this.nextY.slice(0, this.constraints) }
+
   /** MMA update with one to three constraints g_j(x) <= 0. The convex model,
    * asymptote adaptation, move bounds and slack match `update`; only the dual
-   * solve is general. */
+   * solve is general. Returns the dual KKT status. */
   updateGeneral(design: Float64Array, candidate: Float64Array, objective: Float64Array,
-    constraints: readonly Constraint3D[], move: number) {
+    constraints: readonly Constraint3D[], move: number): MmaStatus3D {
     const { freeOrbits, previous, older, distance, offsets } = this
     const m = constraints.length
     if (m < 1 || m > maxMmaConstraints3D) throw new ProblemError3D('settings3dError')
     // A different constraint set starts a fresh dual warm start.
     if (m !== this.constraints) this.y.fill(0)
     this.constraints = m
-    if (!freeOrbits.length) return
+    if (!freeOrbits.length) {
+      this.nextY.fill(0)
+      return { residual: 0, converged: true }
+    }
     const stride = 6 + 2 * m
     const model = this.general?.length === stride * freeOrbits.length ? this.general
       : this.general = new Float64Array(stride * freeOrbits.length)
@@ -178,19 +200,21 @@ export class Mma3D {
         offsets[j] -= (p + q) / d
       }
     }
-    this.solveGeneralDual(candidate, m, model, stride)
+    return this.solveGeneralDual(candidate, m, model, stride)
   }
 
   /** Dual value W(y), its gradient and its negated Hessian (PSD) for m
-   * constraints. Writes the primal minimizer x(y) into `candidate`. */
+   * constraints. Writes the primal minimizer x(y) into `candidate` and, per
+   * constraint, 1 plus the summed magnitude of the gradient's terms into `magnitude`. */
   private evaluateGeneral(y: Float64Array, m: number, model: Float64Array, stride: number, candidate: Float64Array,
-    gradient: Float64Array, hessian: Float64Array) {
+    gradient: Float64Array, hessian: Float64Array, magnitude: Float64Array) {
     const { freeOrbits, offsets, slope } = this
     let value = 0
     hessian.fill(0)
     for (let j = 0; j < m; j++) {
       const s = Math.max(0, y[j] - slackCost)
       gradient[j] = offsets[j] - s
+      magnitude[j] = 1 + Math.abs(offsets[j]) + s
       value += offsets[j] * y[j] - 0.5 * s * s
       hessian[j * m + j] = y[j] > slackCost ? 1 : 0
     }
@@ -206,7 +230,11 @@ export class Mma3D {
       const u = 1 / (L + span - x), l = 1 / (x - L)
       const pu = p * u, ql = q * l
       value += pu + ql
-      for (let j = 0; j < m; j++) gradient[j] += model[k + 6 + 2 * j] * u + model[k + 7 + 2 * j] * l
+      for (let j = 0; j < m; j++) {
+        const term = model[k + 6 + 2 * j] * u + model[k + 7 + 2 * j] * l
+        gradient[j] += term
+        magnitude[j] += term
+      }
       if (x > model[k + 2] && x < model[k + 3]) {
         const curvature = 2 * (pu * u * u + ql * l * l)
         for (let j = 0; j < m; j++) slope[j] = model[k + 6 + 2 * j] * u * u - model[k + 7 + 2 * j] * l * l
@@ -219,69 +247,124 @@ export class Mma3D {
 
   /** Maximize the concave dual over y >= 0. Each pass takes a projected
    * damped-Newton step on the free set (positive multipliers plus bound
-   * multipliers with an inward gradient), falls back to a diagonally scaled
-   * projected gradient step, and finally to one exact cyclic coordinate-ascent
-   * sweep with the bracketed scalar root finder. Every accepted step passes an
-   * Armijo test, so W never decreases. */
-  private solveGeneralDual(candidate: Float64Array, m: number, model: Float64Array, stride: number) {
+   * multipliers with an inward gradient) and falls back to a diagonally scaled
+   * projected gradient step. Every accepted step passes an Armijo test, so W
+   * never decreases. When no step is accepted, when steps stall at the trust
+   * cap (a nearly flat dual far from its optimum) or when the Newton budget is
+   * exhausted, exact cyclic coordinate-ascent sweeps with a safeguarded bracketed
+   * root finder recover the optimum. Stationarity is a projected KKT test relative
+   * to the magnitude of each gradient's terms, so it is invariant to the scale of
+   * the constraint values. */
+  private solveGeneralDual(candidate: Float64Array, m: number, model: Float64Array, stride: number): MmaStatus3D {
     const y = Float64Array.from(this.y.subarray(0, m), value => Number.isFinite(value) && value > 0 ? value : 0)
     const trial = new Float64Array(m), step = new Float64Array(m)
-    const gradient = new Float64Array(m), hessian = new Float64Array(m * m)
-    const trialGradient = new Float64Array(m), trialHessian = new Float64Array(m * m)
-    const at = (point: Float64Array) => this.evaluateGeneral(point, m, model, stride, candidate, gradient, hessian)
-    const stationary = () => {
-      for (let j = 0; j < m; j++) if (y[j] > 0 ? Math.abs(gradient[j]) > tolerance : gradient[j] > tolerance) return false
-      return true
-    }
-    let value = at(y)
-    for (let iteration = 0; iteration < 60 && !stationary(); iteration++) {
-      const free: number[] = []
-      for (let j = 0; j < m; j++) if (y[j] > 0 || gradient[j] > tolerance) free.push(j)
-      let accepted = false
-      for (let attempt = 0; attempt < 2 && !accepted; attempt++) {
-        step.fill(0)
-        if (attempt > 0 || !solveSmallSpd(hessian, gradient, m, free, step)) {
-          for (const j of free) step[j] = gradient[j] / Math.max(hessian[j * m + j], 1e-12)
-        }
-        let largest = 0
-        for (const j of free) largest = Math.max(largest, Math.abs(step[j]))
-        if (!(largest > 0 && Number.isFinite(largest))) break
-        let size = 1
-        for (let j = 0; j < m; j++) size += y[j]
-        // Bound the first trial so a nearly flat dual cannot cause a large search.
-        let fraction = Math.min(1, 2 * size / largest)
-        for (let search = 0; search < 16; search++, fraction *= 0.5) {
-          let ascent = 0
-          for (let j = 0; j < m; j++) {
-            trial[j] = Math.max(0, y[j] + fraction * step[j])
-            ascent += gradient[j] * (trial[j] - y[j])
-          }
-          if (!(ascent > 0)) continue
-          const next = this.evaluateGeneral(trial, m, model, stride, candidate, trialGradient, trialHessian)
-          if (!(next + 1e-12 >= value + 1e-4 * ascent)) continue
-          y.set(trial)
-          gradient.set(trialGradient)
-          hessian.set(trialHessian)
-          value = next
-          accepted = true
-          break
-        }
-      }
-      if (accepted) continue
+    const gradient = new Float64Array(m), hessian = new Float64Array(m * m), magnitude = new Float64Array(m)
+    const trialGradient = new Float64Array(m), trialHessian = new Float64Array(m * m), trialMagnitude = new Float64Array(m)
+    const at = (point: Float64Array) => this.evaluateGeneral(point, m, model, stride, candidate, gradient, hessian, magnitude)
+    const residual = () => {
+      let worst = 0
       for (let j = 0; j < m; j++) {
-        y[j] = this.bracket(y[j], v => {
+        const projected = y[j] > 0 ? Math.abs(gradient[j]) : Math.max(0, gradient[j])
+        worst = Math.max(worst, projected / magnitude[j])
+      }
+      return Number.isFinite(worst) ? worst : Infinity
+    }
+    const sweep = () => {
+      for (let j = 0; j < m; j++) {
+        y[j] = this.bracketScaled(y[j], v => {
           trial.set(y)
           trial[j] = v
-          this.evaluateGeneral(trial, m, model, stride, candidate, trialGradient, trialHessian)
-          return [trialGradient[j], trialHessian[j * m + j]]
+          this.evaluateGeneral(trial, m, model, stride, candidate, trialGradient, trialHessian, trialMagnitude)
+          return [trialGradient[j], trialHessian[j * m + j], trialMagnitude[j]]
         })
       }
-      value = at(y)
+      return at(y)
+    }
+    let value = at(y), stalled = 0, sweeps = 0
+    for (let iteration = 0; iteration < newtonBudget && residual() > dualTolerance; iteration++) {
+      if (stalled < stalledSteps) {
+        const free: number[] = []
+        for (let j = 0; j < m; j++) if (y[j] > 0 || gradient[j] > dualTolerance * magnitude[j]) free.push(j)
+        let accepted = false, capped = false
+        for (let attempt = 0; attempt < 2 && !accepted; attempt++) {
+          step.fill(0)
+          if (attempt > 0 || !solveSmallSpd(hessian, gradient, m, free, step)) {
+            for (const j of free) step[j] = gradient[j] / Math.max(hessian[j * m + j], 1e-12)
+          }
+          let largest = 0
+          for (const j of free) largest = Math.max(largest, Math.abs(step[j]))
+          if (!(largest > 0 && Number.isFinite(largest))) break
+          let size = 1
+          for (let j = 0; j < m; j++) size += y[j]
+          // Bound the first trial so a nearly flat dual cannot cause a large search.
+          let fraction = Math.min(1, 2 * size / largest)
+          const cap = fraction < 1
+          for (let search = 0; search < 16; search++, fraction *= 0.5) {
+            let ascent = 0
+            for (let j = 0; j < m; j++) {
+              trial[j] = Math.max(0, y[j] + fraction * step[j])
+              ascent += gradient[j] * (trial[j] - y[j])
+            }
+            if (!(ascent > 0)) continue
+            const next = this.evaluateGeneral(trial, m, model, stride, candidate, trialGradient, trialHessian, trialMagnitude)
+            if (!(next + 1e-12 >= value + 1e-4 * ascent)) continue
+            y.set(trial)
+            gradient.set(trialGradient)
+            hessian.set(trialHessian)
+            magnitude.set(trialMagnitude)
+            value = next
+            accepted = true
+            capped = cap && search === 0
+            break
+          }
+        }
+        if (accepted) {
+          stalled = capped ? stalled + 1 : 0
+          continue
+        }
+      }
+      // No ascent step, or a run of steps stuck at the trust cap.
+      stalled = 0
+      sweeps++
+      value = sweep()
+    }
+    // Recovery after the Newton budget: exact coordinate ascent until the KKT residual holds.
+    while (residual() > dualTolerance && sweeps < recoverySweeps) {
+      sweeps++
+      value = sweep()
     }
     // Leave the candidate at the final multipliers.
     at(y)
+    const worst = residual()
     this.nextY.fill(0)
     this.nextY.set(y)
+    return { residual: worst, converged: worst <= dualTolerance }
+  }
+
+  /** Root of the nonincreasing dual derivative g(y) on y >= 0 by safeguarded Newton
+   * steps inside a bracket. g(0) > 0 and the unit quadratic slack bound the root by
+   * slackCost + g(0). `at` returns [g, -g', magnitude of g's terms]. */
+  private bracketScaled(initial: number, at: (y: number) => readonly [number, number, number]) {
+    if (initial > 0) {
+      const [gradient, , size] = at(initial)
+      if (Math.abs(gradient) <= dualTolerance * size) return initial
+    }
+    const [zero, zeroCurvature, zeroSize] = at(0)
+    if (zero <= dualTolerance * zeroSize) return 0
+    let low = 0, high = slackCost + zero
+    if (!Number.isFinite(high)) return initial
+    let y = initial > 0 && initial < high ? initial : Math.min(high, zero / zeroCurvature)
+    if (!(y > 0)) y = high
+    for (let i = 0; i < 200; i++) {
+      const [gradient, curvature, size] = at(y)
+      if (Math.abs(gradient) <= dualTolerance * size) return y
+      if (gradient > 0) low = y
+      else high = y
+      const next = y + gradient / curvature
+      y = next > low && next < high ? next : 0.5 * (low + high)
+      if (!(y > low && y < high)) return gradient > 0 ? high : low
+    }
+    return y
   }
 
   private evaluate(y1: number, y2: number, candidate: Float64Array): DualPoint {

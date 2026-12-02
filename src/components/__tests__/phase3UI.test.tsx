@@ -59,7 +59,7 @@ it.each(languages)('provides the full set of localized engineering tooltips in %
     'tipSimpPenalty', 'tipHeaviside', 'tipSymmetry', 'tipOverhang', 'tipDirection',
     'tipDensity', 'tipCad', 'tipStress', 'tipDeformed', 'tipDeformation',
     'tipCompliance', 'tipSafety', 'tipP95Safety', 'tipDeflection', 'tipMass', 'tipChange',
-    'tipIteration', 'tipVolume', 'tipTime', 'tipPeakStress',
+    'tipIteration', 'tipVolume', 'tipTime', 'tipPeakStress', 'tipInteriorSafety', 'tipPeakNearBoundary',
     'tipInspect', 'tipVoid', 'tipSolid', 'tipBolt', 'tipErase', 'tipSupports', 'tipLoads',
     'tipCadFileUnit', 'tipCadMask', 'tipClearCad', 'tipClearCadMask', 'tipExport3mf', 'tipExportDxf',
     'tipExportStl2d', 'tipExportSvg', 'tipHeight', 'tipImport2d', 'tipImport3d', 'tipLengthUnit', 'tipProportionalGrid',

@@ -1,6 +1,51 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { implicitFieldFactor, type ImplicitFieldInput } from '../solver3d/implicitSdf'
+import type { ImplicitExportFormat, ImplicitExportResult } from '../solver3d/implicitExport'
 import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D } from '../workers/protocol3d'
+
+/** Field, settings and resolution of an implicit export; a new object identity invalidates every cached format. */
+export type ImplicitExportBase3D = Pick<ImplicitExportRequest3D, 'field' | 'settings' | 'resolution'>
+type ImplicitExportCache3D = {
+  base: ImplicitExportBase3D
+  results: Partial<Record<ImplicitExportFormat, ImplicitExportResult>>
+  pending?: ImplicitExportFormat
+  error?: Extract<ImplicitWorkerEvent3D, { type: 'error' }>
+}
+
+/**
+ * Single-format implicit export: each requested format is serialized on its own
+ * (`formats: [format]`) and kept for the current base, so a second format never
+ * rebuilds the first. One job runs at a time. A new base (field, settings or
+ * resolution) or an undefined base (dialog closed, field not ready) drops the
+ * cache and cancels the job in flight. `ready` is called with each finished file.
+ */
+export function useImplicitExport3D(base: ImplicitExportBase3D | undefined,
+  ready?: (format: ImplicitExportFormat, result: ImplicitExportResult) => void) {
+  const [cache, setCache] = useState<ImplicitExportCache3D>()
+  const deliver = useRef(ready)
+  useEffect(() => { deliver.current = ready })
+  const current = base && cache?.base === base ? cache : undefined
+  const pending = current?.pending
+  // Release stale buffers as soon as the base changes or the dialog closes.
+  useEffect(() => { setCache(prior => prior && prior.base !== base ? undefined : prior) }, [base])
+  useEffect(() => {
+    if (!base || !pending) return
+    return requestImplicit3D({ type: 'implicit-export', ...base, formats: [pending] }, event => {
+      setCache(prior => prior?.base !== base ? prior : event.type === 'implicit-export'
+        ? { base, results: { ...prior.results, [pending]: event.result } }
+        : { base, results: prior.results, error: event.type === 'error' ? event : { type: 'error' } })
+      if (event.type === 'implicit-export') deliver.current?.(pending, event.result)
+    })
+  }, [base, pending])
+  const request = useCallback((format: ImplicitExportFormat) => {
+    if (!base) return
+    setCache(prior => ({ base, results: prior?.base === base ? prior.results : {}, pending: format }))
+  }, [base])
+  const results = current?.results
+  return { results: results ?? {}, pending, error: current?.error, request,
+    /** Any cached result: surface extraction and validation do not depend on the format. */
+    summary: results && (results.stl ?? results.obj ?? results.threeMf) }
+}
 
 export function requestImplicit3D(request: ImplicitExportRequest3D, receive: (event: ImplicitWorkerEvent3D) => void) {
   let worker: Worker | undefined

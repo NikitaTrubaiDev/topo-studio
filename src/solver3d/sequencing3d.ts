@@ -46,7 +46,10 @@ function coarseProblem3D(fine: SimpProblem3D) {
   const voidFraction = prolongDesign3D(fine.grid, grid, original.voidMask)
   const voidMask = Uint8Array.from(voidFraction, fraction => Number(fraction > 0.5))
   const solid = Uint8Array.from(solidFraction, (fraction, e) => Number(fraction >= 0.5 && !voidMask[e]))
-  const params = { ...fine.params, sequencing: undefined, maxIter: iterations, changeTol: 0 }
+  const stressConstraint = fine.params.stressConstraint && {
+    warmupIterations: Math.floor(fine.params.maxIter / 2), ...fine.params.stressConstraint,
+  }
+  const params = { ...fine.params, sequencing: undefined, maxIter: iterations, changeTol: 0, stressConstraint }
   const passive = { solid, void: voidMask }
   const effective = brickMasks3D({ grid, params, passive })
   return { ...fine, ...remapBoundary3D(fine, fine.grid, grid, effective.voidMask), grid, params, passive }

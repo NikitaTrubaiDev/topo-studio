@@ -11,7 +11,7 @@ import {
   rigidRank3D, validForceMagnitude3D, type Boundary3D, type BoundaryHistory3D, type EditTool3D,
 } from '../solver3d/design3d'
 import { export3mf3D, exportObj3D, exportStl3D } from '../solver3d/export3d'
-import { implicitExportResolutions, type ImplicitExportResolution } from '../solver3d/implicitExport'
+import { implicitExportResolutions, type ImplicitExportFormat, type ImplicitExportResolution, type ImplicitExportResult } from '../solver3d/implicitExport'
 import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, isSolidImplicit, skeletalImplicitThreshold,
   type ImplicitFieldInput, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
@@ -27,10 +27,11 @@ import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
   type SupportRegion3D, type Symmetry3D, type Vector3D } from '../solver3d/types3d'
 import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
-import type { ImplicitExportRequest3D, ImplicitWorkerEvent3D, Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
+import type { Preview3D, SurfaceEvent3D, SurfaceInput3D, SurfaceRequest3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../workers/protocol3d'
 import { estimateStructuredBytes, type SolverEngine3D } from '../solver3d/wasmBackend'
 import { prolongDesign3D } from '../solver3d/sequencing3d'
 import { ConvergenceChart, type Sample } from './ConvergenceChart'
+import { InteriorStress, safetyClass, VerificationCard3D, type Verification3D } from './Engineering'
 import { LengthInput } from './LengthInput'
 import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
   type BoundaryDraft3D, type BoundaryEntry3D } from './LoadsConstraints3D'
@@ -38,7 +39,7 @@ import { download } from './ExportDialog'
 import { Tooltip, type TooltipMessage } from './Tooltip'
 import { SectionPlanes3D, Viewport3D, type RenderQuality3D, type ViewMode3D } from './Viewport3D'
 import type { ImplicitColorMode } from './implicitShader'
-import { requestImplicit3D, useImplicitField3D } from './implicitWorker3D'
+import { useImplicitExport3D, useImplicitField3D, type ImplicitExportBase3D } from './implicitWorker3D'
 
 const elementLabels = { hex8: 'hex8Elements3d', tet4: 'tet4Elements3d', adaptiveTet4: 'adaptiveTet4Elements3d' } as const
 
@@ -143,6 +144,53 @@ export function BoneBranching3D({ id, enabled, strength, change, unavailable }: 
     </>}
   </div>
 }
+/** Default allowable stress: yield strength ÷ 1.5, rounded to whole MPa. */
+export function defaultStressLimit3D(yieldMPa: number) {
+  return Math.max(1, Math.round(yieldMPa / 1.5))
+}
+export const maxStressLimit3D = 10_000
+
+export type StressLimitControlProps = {
+  enabled: boolean
+  /** Allowable von Mises stress in MPa. */
+  valueMPa: number
+  yieldMPa: number
+  /** Toggle the limit or commit a new allowable stress. */
+  change: (enabled: boolean, valueMPa?: number) => void
+}
+
+/** Opt-in stress constraint (Le et al. 2010, p-norm + MMA): switch plus the allowable stress in MPa. */
+export function StressLimit3D({ id, enabled, valueMPa, yieldMPa, change }: StressLimitControlProps & { id: string }) {
+  const { t, fixed } = useTranslation()
+  return <div className="stress-limit-3d">
+    <Tooltip message="hint3dStressLimit" info={t('stressLimit3d')}>
+      <label className="check-field">
+        <input id={`${id}-toggle`} type="checkbox" checked={enabled} onChange={event => change(event.target.checked)} />
+        {t('stressLimit3d')}
+      </label>
+    </Tooltip>
+    {enabled && <div className="stress-limit-value-3d">
+      <Tooltip message="hint3dStressLimitValue" info={t('stressLimitValue3d')}>
+        <label htmlFor={`${id}-mpa`}>{t('stressLimitValue3d')}</label>
+      </Tooltip>
+      <span className="stress-limit-input-3d">
+        {/* Commit on blur or Enter: every committed value restarts the run. */}
+        <input id={`${id}-mpa`} key={valueMPa} className="field-input" type="number" min={1} max={maxStressLimit3D} step={1}
+          defaultValue={valueMPa} aria-describedby={`${id}-ratio`}
+          onBlur={event => {
+            const field = event.currentTarget
+            const next = field.valueAsNumber
+            if (Number.isFinite(next) && next >= 1 && next <= maxStressLimit3D && next !== valueMPa) change(true, next)
+            else field.value = String(valueMPa)
+          }}
+          onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
+        <span>{t('MPa')}</span>
+      </span>
+      <small id={`${id}-ratio`}>{t('stressLimitRatio3d').replace('{ratio}', fixed(yieldMPa / valueMPa, 2))}</small>
+    </div>}
+  </div>
+}
+
 const sliders = [
   ['volFrac', 'volumeFraction', 'tipVolumeFraction', 0.02, 1, 0.01],
   ['rmin', 'radius', 'hint3dRadius', 1, 4, 0.1],
@@ -168,6 +216,7 @@ export function LabeledControl({ id, name, tip, children }: { id: string; name: 
 }
 
 type ExportDialogProps = {
+  /** CAD: the surface job is running. Implicit: the field is not ready for export yet. */
   pending: boolean
   close: () => void
 } & ({
@@ -179,37 +228,62 @@ type ExportDialogProps = {
 } | {
   source: 'implicit'
   style: ImplicitSettings['style']
-  result?: ImplicitWorkerEvent3D
+  /** Field, settings and resolution once the field is ready; undefined while it is pending. */
+  base?: ImplicitExportBase3D
+  failed: boolean
   resolution: ImplicitExportResolution
   setResolution: (resolution: ImplicitExportResolution) => void
 })
+
+type DownloadFormat3D = 'stl' | 'obj' | '3mf'
+const downloadMime3D = { stl: 'model/stl', obj: 'model/obj', '3mf': 'model/3mf' } as const
+/** Dialog button -> single implicit export format, and back. */
+export const implicitExportFormat3D = { stl: 'stl', obj: 'obj', '3mf': 'threeMf' } as const satisfies Record<DownloadFormat3D, ImplicitExportFormat>
+const implicitDownload3D = { stl: 'stl', obj: 'obj', threeMf: '3mf' } as const satisfies Record<ImplicitExportFormat, DownloadFormat3D>
 
 function ExportDialog3D(props: ExportDialogProps) {
   const { t, number, fixed } = useTranslation()
   const dialog = useRef<HTMLDialogElement>(null)
   const [exportError, setExportError] = useState(false)
-  const { result, pending, close } = props
+  const { pending, close } = props
   const implicit = props.source === 'implicit'
-  const surface = !implicit && result?.type === 'surface' ? result.surface : undefined
-  const assets = implicit && result?.type === 'implicit-export' ? result.result : undefined
-  const valid = assets?.valid ?? (!implicit && result?.type === 'surface' ? result.valid : undefined)
-  const issue = result?.type === 'error' && result
+  // Implicit files are serialized one format at a time, on click, and cached until the field,
+  // settings or resolution change or the dialog closes (unmounting drops the cache).
+  const exporter = useImplicitExport3D(implicit ? props.base : undefined, deliver)
+  const result = props.source === 'cad' ? props.result : undefined
+  const surface = result?.type === 'surface' ? result.surface : undefined
+  const assets = implicit ? exporter.summary : undefined
+  const valid = implicit ? assets?.valid : result?.type === 'surface' ? result.valid : undefined
+  const issue: { reason?: 'triangle-budget' } | undefined = implicit ? exporter.error ?? (props.failed ? {} : undefined)
+    : result?.type === 'error' ? result : undefined
   useLayoutEffect(() => { dialog.current?.showModal() }, [])
   const triangles = assets?.triangles ?? (surface?.triangles.length ?? 0) / 3
   const vertices = assets?.vertices ?? (surface?.vertices.length ?? 0) / 3
-  function save(format: 'stl' | 'obj' | '3mf') {
-    if (!(format === 'stl' ? valid?.stl : valid?.obj)) return
-    const mime = { stl: 'model/stl', obj: 'model/obj', '3mf': 'model/3mf' }[format]
+  function deliver(format: ImplicitExportFormat, files: ImplicitExportResult) {
+    const file = files[format]
+    // An invalid precision builds no file; the validity message below explains why.
+    if (!file) return
+    const extension = implicitDownload3D[format]
     try {
-      const file = format === '3mf' ? assets?.threeMf : assets?.[format]
-      if (file) {
-        download(file, format, mime, 'topostudio-implicit')
-        return
-      }
-      if (!surface || implicit) return
+      download(file, extension, downloadMime3D[extension], 'topostudio-implicit')
+    } catch {
+      setExportError(true)
+    }
+  }
+  function save(format: DownloadFormat3D) {
+    setExportError(false)
+    if (implicit) {
+      const key = implicitExportFormat3D[format]
+      const cached = exporter.results[key]
+      if (cached) deliver(key, cached)
+      else exporter.request(key)
+      return
+    }
+    if (!surface || !(format === 'stl' ? valid?.stl : valid?.obj)) return
+    try {
       const data = format === '3mf' ? export3mf3D(surface, true) : format === 'stl' ? exportStl3D(surface, true)
         : props.elementType === 'adaptiveTet4' ? exportObj3D(surface, true, 50) : exportObj3D(surface, true)
-      download(data, format, mime, 'topostudio-3d')
+      download(data, format, downloadMime3D[format], 'topostudio-3d')
     } catch {
       setExportError(true)
     }
@@ -218,6 +292,14 @@ function ExportDialog3D(props: ExportDialogProps) {
     setExportError(false)
     if (props.source === 'cad') props.change(next)
   }
+  // Validity does not depend on the format: once any file is known, an invalid precision disables its buttons.
+  const ready = implicit ? !!props.base && !exporter.pending : true
+  const canStl = ready && (implicit ? valid?.stl !== false : !!valid?.stl)
+  const canObj = ready && (implicit ? valid?.obj !== false : !!valid?.obj)
+  const summary = (surface || assets) && t('meshSummary3d').replace('{vertices}', number(vertices)).replace('{triangles}', number(triangles))
+  const status = !implicit ? pending ? t('computingSurface3d') : summary
+    : exporter.pending ? t('implicitExportPreparing3d').replace('{format}', `.${implicitDownload3D[exporter.pending].toUpperCase()}`)
+    : pending ? t('implicitExportWaiting3d') : summary || (props.base && !issue ? t('implicitExportSingle3d') : undefined)
   const titleId = implicit ? 'implicit-export-title-3d' : 'export-title-3d'
   return <dialog ref={dialog} className="export-dialog panel" onClose={close} aria-labelledby={titleId}>
     <form method="dialog" className="export-header">
@@ -249,16 +331,15 @@ function ExportDialog3D(props: ExportDialogProps) {
     <input id="taubin-3d" type="range" min={0} max={maxSmoothingPasses3D} value={props.settings.smoothing}
       onChange={event => adjust({ ...props.settings, smoothing: event.target.valueAsNumber })} />
     </>}
-    <p className="contour-summary" aria-live="polite">{pending ? t(implicit ? 'computingImplicitExport3d' : 'computingSurface3d') :
-      (surface || assets) && t('meshSummary3d').replace('{vertices}', number(vertices)).replace('{triangles}', number(triangles))}</p>
+    <p className="contour-summary" aria-live="polite">{status}</p>
     {(surface || assets) && !triangles && <p className="hint">{t('noMaterial')} {!implicit && t('helpThreshold')}</p>}
     {(exportError || issue || (triangles > 0 && (!valid?.obj || !valid?.stl))) &&
       <p className="error" role="alert">{t(issue && issue.reason === 'triangle-budget' ?
         implicit ? 'implicitBudget3dError' : 'cadBudget3dError' : implicit ? 'implicitMeshError3d' : 'meshError3d')}</p>}
     <div className="action-row export-actions">
-      <Tooltip message="hint3dStl"><button type="button" className="tool-button" disabled={!valid?.stl} onClick={() => save('stl')}>{t('download').replace('{format}', '.STL')}</button></Tooltip>
-      <Tooltip message="hint3dObj"><button type="button" className="tool-button" disabled={!valid?.obj} onClick={() => save('obj')}>{t('download').replace('{format}', '.OBJ')}</button></Tooltip>
-      <Tooltip message="tipExport3mf"><button type="button" className="tool-button" disabled={!valid?.obj} onClick={() => save('3mf')}>{t('download').replace('{format}', '.3MF')}</button></Tooltip>
+      <Tooltip message="hint3dStl"><button type="button" className="tool-button" disabled={!canStl} onClick={() => save('stl')}>{t('download').replace('{format}', '.STL')}</button></Tooltip>
+      <Tooltip message="hint3dObj"><button type="button" className="tool-button" disabled={!canObj} onClick={() => save('obj')}>{t('download').replace('{format}', '.OBJ')}</button></Tooltip>
+      <Tooltip message="tipExport3mf"><button type="button" className="tool-button" disabled={!canObj} onClick={() => save('3mf')}>{t('download').replace('{format}', '.3MF')}</button></Tooltip>
     </div>
   </dialog>
 }
@@ -287,6 +368,8 @@ export type ImplicitSetupProps = {
   renderQuality: RenderQuality3D
   changeRenderQuality: (quality: RenderQuality3D) => void
   branching: BranchingControlProps
+  /** Opt-in stress limit (skeletal runs only). */
+  stressLimit: StressLimitControlProps
   fill?: number
   frame?: TimedSnapshot3D
   geometry: ReactNode
@@ -354,6 +437,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [renderQuality, setRenderQuality] = useState<RenderQuality3D>('auto')
   const [branchingOn, setBranchingOn] = useState(false)
   const [branchingStrength, setBranchingStrength] = useState(0.5)
+  const [stressLimitOn, setStressLimitOn] = useState(false)
+  // Until edited, the allowable stress follows the material (yield / 1.5).
+  const [stressLimitManual, setStressLimitManual] = useState<number>()
+  const [verification, setVerification] = useState<Verification3D>()
+  const verifyRequest = useRef(0)
   // Until the user drags the slider, the skeletal filter follows the tier (mm floor included).
   const [rminManual, setRminManual] = useState(false)
   // Lite frames carry no stress; keep the newest full frame for the stress map and safety metrics.
@@ -361,7 +449,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [perf, setPerf] = useState<{ iteration: number; iterMs: number; ema: number }>()
   const stateRef = useRef<RunState>('ready')
   const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
-  const [implicitResult, setImplicitResult] = useState<{ request: ImplicitExportRequest3D; event: ImplicitWorkerEvent3D }>()
   const [sections, setSections] = useState([1, 1, 1])
   const [settings, setSettings] = useState<SurfaceSettings>({ threshold: ImplicitSetup ? defaultImplicitThreshold : 0.5, smoothing: 4 })
   const worker = useRef<Worker | null>(null)
@@ -395,6 +482,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   // Phase 16 solver options derived from the UI state: the tier-aware skeletal filter (mm floor), grid
   // sequencing for the fine tiers, and the opt-in local-volume branching (not available on Adaptive Tet4).
   const branchingAllowed = !isAdaptive && (!ImplicitSetup || skeletal)
+  // The stress constraint runs on Hex8, Tet4 and Adaptive Tet4, but only on SIMP runs (FEM and skeletal).
+  const stressLimitAllowed = !ImplicitSetup || skeletal
+  const yieldMPa = materials[material].yieldMPa
+  const stressLimitMPa = stressLimitManual ?? defaultStressLimit3D(yieldMPa)
+  const stressLimitActive = stressLimitOn && stressLimitAllowed
   const solverParams = useMemo<SimpParams3D>(() => {
     let next = params
     if (skeletal && !rminManual) next = { ...next, rmin: skeletalFilterRadius3D(grid) }
@@ -405,8 +497,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (branchingOn && branchingAllowed) {
       next = { ...next, branching: { radiusMm: 3 * next.rmin * Math.min(...cellSize(grid)), alphaMax: branchingAlphaMax3D(branchingStrength) } }
     }
+    if (stressLimitActive) next = { ...next, stressConstraint: { maxStressMPa: stressLimitMPa } }
     return next
-  }, [params, skeletal, rminManual, grid, imported, isAdaptive, preset, branchingOn, branchingAllowed, branchingStrength])
+  }, [params, skeletal, rminManual, grid, imported, isAdaptive, preset, branchingOn, branchingAllowed, branchingStrength,
+    stressLimitActive, stressLimitMPa])
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
     grid, elementType, material: materials[material], params: { ...solverParams, volFrac: solverParams.volFrac * domainFraction, symmetry: 'none' },
     supports: [], loadCases: [{ id: 'case-1', forces: [] }], passive: { void: imported.passiveVoid },
@@ -472,12 +566,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     : implicit.field && estimateImplicitFill(implicit.field, implicitSettings, 4096),
   [organic, frame, domainFraction, implicit.field, implicitSettings])
   const solverBusy = state === 'running' || state === 'pausing' || state === 'stepping' || state === 'refining'
-  const implicitExportRequest = useMemo<ImplicitExportRequest3D | undefined>(() =>
+  const verifying = verification?.status === 'pending'
+  // A new identity (field, settings or resolution) drops every cached single-format export.
+  const implicitExportBase = useMemo<ImplicitExportBase3D | undefined>(() =>
     active && ImplicitSetup && exportOpen && !solverBusy && implicit.current && implicit.field ? {
-      type: 'implicit-export', field: implicit.field, settings: implicitSettings, resolution: implicitResolution,
+      field: implicit.field, settings: implicitSettings, resolution: implicitResolution,
     } : undefined, [active, ImplicitSetup, exportOpen, solverBusy, implicit.current, implicit.field, implicitSettings, implicitResolution])
-  const implicitExported = implicit.failed ? { type: 'error' } as const
-    : implicitResult?.request === implicitExportRequest ? implicitResult?.event : undefined
   const surfaceInput = useMemo<SurfaceInput3D | undefined>(() => density &&
     { density, grid, ...settings, passive, elementType, mesh, cad: true }, [density, grid, settings, passive, elementType, mesh])
   const exported = surfaceResult && surfaceResult.input === surfaceInput ? surfaceResult.result : undefined
@@ -491,14 +585,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const surface = display?.result.type === 'surface' ? display.result.surface : undefined
 
   useEffect(() => {
-    if (!implicitExportRequest) {
-      setImplicitResult(undefined)
-      return
-    }
-    return requestImplicit3D(implicitExportRequest, event => setImplicitResult({ request: implicitExportRequest, event }))
-  }, [implicitExportRequest])
-
-  useEffect(() => {
     if (!solverBlocked) setCanPrepare(true)
   }, [solverBlocked])
 
@@ -508,6 +594,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (!canPrepare) return
     const requestId = ++previewRequest.current
     setEngine(undefined)
+    clearVerification()
     let instance: Worker | undefined
     try {
       instance = new Worker(new URL('../workers/simp3dWorker.ts', import.meta.url), { type: 'module' })
@@ -518,6 +605,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         else if (data.type === 'preview') {
           if (data.requestId === requestId) setPreviewResult({ problem, restart, preview: data })
         } else if (data.type === 'refined') {
+          clearVerification()
           setRefinedMesh(data.mesh)
           setFrame(data.snapshot)
           if (data.snapshot.vonMises.length) setStressFrame(data.snapshot)
@@ -525,6 +613,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             compliance: data.snapshot.compliance, volFrac: data.snapshot.volFrac / domainFraction }])
           setState(data.snapshot.done ? 'complete' : 'paused')
         } else if (data.type === 'frame') {
+          // Any new step supersedes the verified design.
+          clearVerification()
           const { snapshot } = data
           setFrame(snapshot)
           if (snapshot.vonMises.length) setStressFrame(snapshot)
@@ -536,7 +626,22 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           if (snapshot.done) setState('complete')
         } else if (data.type === 'paused') setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
         else if (data.type === 'done') setState('complete')
-        else if (data.type === 'error') {
+        else if (data.type === 'verified') {
+          const { requestId: verified, result } = data
+          if (verified === verifyRequest.current) {
+            setVerification(prior => prior?.requestId === verified ? { requestId: verified, threshold: prior.threshold, status: 'done', result } : prior)
+          }
+        } else if (data.type === 'error') {
+          // A2 review F2: a request-scoped (verification) error is recoverable and belongs to that request only.
+          // It must never raise the run error banner, pause the run or touch the optimization state.
+          if (data.requestId !== undefined) {
+            const failed = data.requestId
+            if (failed === verifyRequest.current) {
+              setVerification(prior => prior?.requestId === failed ? { requestId: failed, threshold: prior.threshold, status: 'error',
+                issue: data.issue, ...(data.relativeResidual !== undefined && { relativeResidual: data.relativeResidual }) } : prior)
+            }
+            return
+          }
           setError(data)
           setState(data.recoverable ? 'paused' : 'error')
         }
@@ -591,10 +696,17 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     }
   }, [active, state])
 
-  const solverOccupied = solverBusy || (canPrepare && (pendingPreview || waitingForEngine))
+  const solverOccupied = solverBusy || verifying || (canPrepare && (pendingPreview || waitingForEngine))
   useEffect(() => onSolverBusyChange?.(solverOccupied), [onSolverBusyChange, solverOccupied])
 
+  /** Invalidate a verification in flight and drop the shown result. */
+  function clearVerification() {
+    verifyRequest.current++
+    setVerification(undefined)
+  }
+
   function clearRun() {
+    clearVerification()
     setFrame(undefined)
     setStressFrame(undefined)
     setPerf(undefined)
@@ -619,6 +731,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     clearRun()
     setBranchingOn(enabled)
     setBranchingStrength(strength)
+  }
+
+  function changeStressLimit(enabled: boolean, valueMPa?: number) {
+    clearRun()
+    setStressLimitOn(enabled)
+    if (valueMPa !== undefined) setStressLimitManual(valueMPa)
   }
 
   function resetBoundaryHistory(caseCount = 1) {
@@ -844,8 +962,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       clearRun()
       const useSimp = next.style === 'skeletalBionic'
       setRminManual(false)
-      // Bone branching exists only for skeletal runs; leaving them must not leave the switch armed.
-      if (!useSimp) setBranchingOn(false)
+      // Bone branching and the stress limit exist only for skeletal runs; leaving them must not leave either switch armed.
+      if (!useSimp) {
+        setBranchingOn(false)
+        setStressLimitOn(false)
+      }
       // Rebuild from the defaults instead of spreading `current`: the Phase 16 skeletal fields
       // (betaMax, continuation, penalStart, solveTolerance, liteFrames, sequencing, branching)
       // would otherwise survive in the liquid and TPMS parameters. Only the symmetry carries over.
@@ -894,6 +1015,22 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     }
   }
 
+  // Verify the part the user sees: the skeletal SDF iso-level, the liquid zero level set (0.5),
+  // or the FEM/TPMS density threshold (A2 review F6).
+  const verifyThreshold = !ImplicitSetup ? settings.threshold : skeletal ? skeletalImplicitThreshold : liquid ? 0.5 : settings.threshold
+  const canVerify = !!frame && (state === 'paused' || state === 'complete') && !verifying && !solverBlocked
+  function verify() {
+    if (!worker.current || !canVerify) return
+    const requestId = ++verifyRequest.current
+    const threshold = verifyThreshold
+    setVerification({ requestId, threshold, status: 'pending' })
+    try {
+      worker.current.postMessage({ type: 'verify', requestId, threshold } satisfies WorkerCommand3D)
+    } catch {
+      setVerification({ requestId, threshold, status: 'error', issue: 'workerError' })
+    }
+  }
+
   function toggleEngine() {
     if (!worker.current || !engine) return
     requestedEngine.current = engine === 'wasm' ? 'js' : 'wasm'
@@ -902,7 +1039,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }
 
   const issue = !stable ? 'support3dError' : preview?.issue ?? (error?.recoverable ? undefined : error?.issue) ?? (currentPreview?.failed ? 'workerError' : undefined)
-  const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && (state === 'ready' || state === 'paused')
+  const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && !verifying
+    && (state === 'ready' || state === 'paused')
   const forceMagnitudeError = t('forceMagnitude3dError')
     .replace('{min}', significant(minForceMagnitude3D)).replace('{max}', number(maxForceMagnitude3D))
   const displayedIssue = issue ?? error?.issue
@@ -925,10 +1063,14 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }, [studio.allowed, resolution])
   const branchingControl: BranchingControlProps = { enabled: branchingOn, strength: branchingStrength,
     change: changeBranching, unavailable: !branchingAllowed && !ImplicitSetup }
+  const stressLimitControl: StressLimitControlProps = { enabled: stressLimitActive, valueMPa: stressLimitMPa, yieldMPa,
+    change: changeStressLimit }
   // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.
   const metricFrame = useMemo(() => frame && stressFrame && !frame.vonMises.length ? { ...frame,
     maxVonMises: stressFrame.maxVonMises, p95VonMises: stressFrame.p95VonMises,
-    metrics: { ...frame.metrics, safetyFactor: stressFrame.metrics.safetyFactor, p95SafetyFactor: stressFrame.metrics.p95SafetyFactor },
+    metrics: { ...frame.metrics, safetyFactor: stressFrame.metrics.safetyFactor, p95SafetyFactor: stressFrame.metrics.p95SafetyFactor,
+      interiorMaxVonMises: stressFrame.metrics.interiorMaxVonMises, interiorSafetyFactor: stressFrame.metrics.interiorSafetyFactor,
+      peakNearBoundary: stressFrame.metrics.peakNearBoundary },
   } : frame, [frame, stressFrame])
   // Perf HUD: the stage grid (coarse frames carry their own), a kernel-memory estimate and an ETA upper bound.
   const stageGrid = frame?.grid ?? grid
@@ -949,9 +1091,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     ['time', 'tipTime', fixed(frame?.iterMs, 1), t('ms')],
     ['peakStress', 'hint3dStress', significant(frame?.maxVonMises), t('MPa')],
   ] as const
-  const kpi = frame?.metrics
+  const kpi = metricFrame?.metrics
   const safety = kpi?.safetyFactor
-  const safetyClass = safety === undefined ? undefined : safety < 1 ? 'fail' : safety < 1.5 ? 'caution' : 'safe'
   const editorId = ImplicitSetup ? 'implicit-3d' : '3d'
   const geometry = <section className={ImplicitSetup ? 'implicit-dimensions-3d' : undefined}>
     <h3>{t('geometry')}</h3>
@@ -1029,7 +1170,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             filterRadius={solverParams.rmin} changeFilterRadius={value => setParam('rmin', value)}
             symmetry={params.symmetry ?? 'none'} changeSymmetry={value => setParam('symmetry', value)}
             settings={implicitSettings} change={changeImplicit} color={implicitColor} changeColor={setImplicitColor}
-            renderQuality={renderQuality} changeRenderQuality={setRenderQuality} branching={branchingControl}
+            renderQuality={renderQuality} changeRenderQuality={setRenderQuality} branching={branchingControl} stressLimit={stressLimitControl}
             fill={implicitFill} frame={metricFrame} threshold={settings.threshold} setThreshold={setThreshold} status={status} geometry={geometry}
             importControls={importControls} importedName={imported?.source.name} importing={importing}
             surfaceTension={surfaceTension} changeSurfaceTension={value => { reset(); setSurfaceTension(value) }} />
@@ -1139,6 +1280,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             {t('heaviside')}
           </label></Tooltip>
           <BoneBranching3D id="bone-branching-3d" {...branchingControl} />
+          <StressLimit3D id="stress-limit-3d" {...stressLimitControl} />
           <LabeledControl id="symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
             <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
@@ -1192,8 +1334,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           applyAt={applyAt} remove={removeFeature} highlight={highlightFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
         </div>
         {exportOpen && (ImplicitSetup
-          ? <ExportDialog3D source="implicit" style={implicitSettings.style} result={implicitExported} resolution={implicitResolution} setResolution={setImplicitResolution}
-              pending={pendingPreview || (!!implicitInput && !implicitExported)} close={() => setExportOpen(false)} />
+          ? <ExportDialog3D source="implicit" style={implicitSettings.style} base={implicitExportBase} failed={implicit.failed}
+              resolution={implicitResolution} setResolution={setImplicitResolution}
+              pending={pendingPreview || (!!implicitInput && !implicitExportBase && !implicit.failed)} close={() => setExportOpen(false)} />
           : <ExportDialog3D source="cad" result={exported} settings={settings} change={setSettings} elementType={elementType}
               pending={pendingPreview || (!!density && !exported)} close={() => setExportOpen(false)} />)}
         {!ImplicitSetup && <>
@@ -1211,12 +1354,15 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             <div><dt><Tooltip message="hint3dDeflection" info={t('deflection')}>{t('deflection')}</Tooltip></dt>
               <dd>{length(kpi?.maxDeflection)} {lengthLabel}</dd></div>
             <div><dt><Tooltip message="hint3dSafety" info={t('safety')}>{t('safety')}</Tooltip></dt>
-              <dd className={safetyClass}>{significant(safety)}</dd>
+              <dd className={safetyClass(safety)}>{significant(safety)}</dd>
               <small><Tooltip message="hint3dP95Safety" info={t('p95Safety')}>{t('p95Safety')} · {significant(kpi?.p95SafetyFactor)}</Tooltip></small>
+              <InteriorStress metrics={kpi} limitMPa={solverParams.stressConstraint?.maxStressMPa} />
               <small>{t('simpSafetyEstimate3d')}</small></div>
           </dl>
         </section>
         </>}
+        {frame && <VerificationCard3D verification={verification} canVerify={canVerify} verify={verify} threshold={verifyThreshold}
+          designFraction={frame.volFrac} domainFraction={domainFraction} limitMPa={solverParams.stressConstraint?.maxStressMPa} />}
         <ConvergenceChart samples={samples} target={params.volFrac} />
       </div>
     </main>

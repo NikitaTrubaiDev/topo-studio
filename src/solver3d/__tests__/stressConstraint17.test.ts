@@ -1,15 +1,16 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { materials } from '../../solver/presets'
 import { buildImplicitField, defaultImplicitSettings, type ImplicitSettings } from '../implicitSdf'
 import { implicitExportFormats, prepareImplicitExport, type ImplicitExportResolution } from '../implicitExport'
 import { Mma3D } from '../mma3d'
 import { defaultParams3D, makePreset3D, presetGrid3D } from '../presets3d'
+import { SequencedSimp3D } from '../sequencing3d'
 import { Analysis3D, Simp3D, validateProblem3D } from '../simp3d'
-import { StressConstraint3D } from '../stressConstraint3d'
+import { StressConstraint3D, stressRelaxation3D, stressRelaxationKnee3D } from '../stressConstraint3d'
 import { elementCount, elementIndex, nodeIndex3D, type Force3D, type LoadCase3D, type SimpParams3D, type SimpProblem3D,
   type Support3D, type Symmetry3D } from '../types3d'
 import { verifyDesign3D } from '../verify3d'
-import { loadWasmBackend3D, type WasmBackend3D } from '../wasmBackend'
+import { loadWasmBackend3D, WasmSolver3D, type WasmBackend3D } from '../wasmBackend'
 
 const report = !!process.env.P17_A3_REPORT
 
@@ -118,9 +119,12 @@ it('keeps the p-norm finite and bounded by the sample count for large exponents 
 
 it('rejects invalid stress settings', () => {
   for (const stressConstraint of [{ maxStressMPa: 0 }, { maxStressMPa: 10, p: 0.5 }, { maxStressMPa: 10, q: 0 },
-    { maxStressMPa: 10, q: 1.5 }, { maxStressMPa: Number.NaN }]) {
+    { maxStressMPa: 10, q: 1.5 }, { maxStressMPa: Number.NaN }, { maxStressMPa: 1e-310 }, { maxStressMPa: 1e300 },
+    { maxStressMPa: 10, warmupIterations: -1 }, { maxStressMPa: 10, warmupIterations: 2.5 }]) {
     expect(() => new Simp3D(cantilever('hex8', 'none', { stressConstraint }))).toThrow('settings3dError')
   }
+  // The class itself rejects limits whose reciprocal or smoothing leaves the double range.
+  expect(() => new StressConstraint3D({ maxStressMPa: 1e-310 }, new Uint8Array(1))).toThrow('settings3dError')
 })
 
 it('solves a three-constraint MMA subproblem and matches the two-constraint path', () => {
@@ -166,7 +170,7 @@ function table(symmetry: Symmetry3D, elementType: 'hex8' | 'tet4', branching: bo
     grid, elementType, material: materials.steel, supports,
     loadCases: [{ id: 'top', forces }, { id: 'weight', forces: [], loads: [{ id: 'g', kind: 'gravity', acceleration: [0, -2000, 0] }] }],
     params: { ...defaultParams3D, rmin: 1.5, volFrac: 0.35, maxIter: 30, changeTol: 0, heaviside: true, betaMax: 8, symmetry,
-      stressConstraint: { maxStressMPa: 12, p: 10 }, ...(branching && { branching: { radiusMm: 8, alphaMax: 0.6 } }) },
+      stressConstraint: { maxStressMPa: 12, p: 10, warmupIterations: 4 }, ...(branching && { branching: { radiusMm: 8, alphaMax: 0.6 } }) },
   }
 }
 
@@ -186,6 +190,9 @@ it.each([
     const state = first.stressConstraintState!
     expect(Number.isFinite(state.value) && state.maxStress > 0 && state.pNorm >= state.maxStress).toBe(true)
     if (i > 0) expect(frame.volFrac).toBeLessThanOrEqual(problem.params.volFrac + 1e-6)
+    // Four compliance warm-up iterations, then the stress MMA with a converged dual.
+    expect(frame.stressConstraint).toMatchObject({ active: i >= 4, peakMPa: state.maxStress, limitMPa: 12 })
+    expect(frame.stressConstraint!.subproblemConverged).toBe(i >= 4 ? true : undefined)
   }
 }, 120_000)
 
@@ -193,10 +200,12 @@ it('runs the stress constraint on adaptive Tet4', () => {
   const problem = makePreset3D('cantilever3d', presetGrid3D([8, 4, 4]),
     { ...defaultParams3D, maxIter: 5, stressConstraint: { maxStressMPa: 5 } }, materials.steel, 'adaptiveTet4')
   const solver = new Simp3D(problem)
+  expect(solver.stressActivation).toBe(2)
   for (let i = 0; i < 3; i++) {
     const frame = solver.step()
     expect(frame.density.every(Number.isFinite) && Number.isFinite(frame.compliance)).toBe(true)
     expect(Number.isFinite(solver.stressConstraintState!.value)).toBe(true)
+    expect(frame.stressConstraint!.active).toBe(i === 2)
   }
 })
 
@@ -267,6 +276,23 @@ it('reinforces the re-entrant corner of a 3D L-bracket and lowers its peak von M
   expect(after.binary.maxVonMises).toBeLessThan(0.85 * before.binary.maxVonMises)
   expect(corner(refined.density)).toBeGreaterThan(corner(frame.density) + 1)
   expect(refined.compliance).toBeLessThan(1.1 * frame.compliance)
+  expect(refined).toMatchObject({ done: true, converged: false, stressConstraint: { active: true, satisfied: true } })
+
+  // From scratch at the same limit: the built-in warm-up runs 50 compliance iterations, then 50 stress iterations.
+  const scratchProblem = lBracket({ stressConstraint: { maxStressMPa: limit } })
+  const scratch = new Simp3D(scratchProblem, undefined, undefined, backend)
+  expect(scratch.stressActivation).toBe(50)
+  let direct
+  do { direct = scratch.step() } while (!direct.done)
+  const fromScratch = { relaxed: relaxedPeak(scratchProblem, direct.density, backend),
+    binary: verifyDesign3D(scratchProblem, direct.density, 0.5, backend) }
+  if (report) console.log('L-bracket from scratch', { relaxedPeak: fromScratch.relaxed, binaryPeak: fromScratch.binary.maxVonMises,
+    compliance: direct.compliance, status: direct.stressConstraint })
+  expect(direct.stressConstraint).toMatchObject({ active: true, satisfied: true, subproblemConverged: true })
+  expect(Math.abs(direct.volFrac - 0.25)).toBeLessThan(1e-3)
+  expect(fromScratch.relaxed).toBeLessThan(0.8 * before.relaxed)
+  expect(fromScratch.binary.maxVonMises).toBeLessThan(0.85 * before.binary.maxVonMises)
+  expect(direct.compliance).toBeLessThan(1.1 * frame.compliance)
 }, 300_000)
 
 function exportField() {
@@ -316,16 +342,18 @@ it.runIf(report)('profiles single-format export memory and time', () => {
 
 /** Main body: the bottom row y = 0 clamped on its x = 0 face. A speck element at (0, 3, 3) touches only the
  * extra support node (0, 4, 4) by a corner and shares no node with the body. */
-function speckProblem(speckLoad: boolean, speckSolid: boolean) {
+function speckProblem(speckLoad: boolean | 'restrained', speckSolid: boolean, gravity = false) {
   const grid = { nelx: 6, nely: 4, nelz: 4, widthMm: 30, heightMm: 20, depthMm: 20 }
   const supports: Support3D[] = []
   for (let z = 0; z <= 4; z++) for (let y = 0; y <= 1; y++) supports.push({ node: nodeIndex3D(grid, 0, y, z), fixX: true, fixY: true, fixZ: true })
   supports.push({ node: nodeIndex3D(grid, 0, 4, 4), fixX: true, fixY: true, fixZ: true })
   const forces: Force3D[] = [{ node: nodeIndex3D(grid, 6, 1, 2), fx: 0, fy: -50, fz: 0 }]
-  if (speckLoad) forces.push({ node: nodeIndex3D(grid, 1, 4, 3), fx: 0, fy: -1, fz: 0 })
+  // 'restrained' loads the speck's only node, the fully restrained corner: the projection removes it from the RHS.
+  if (speckLoad) forces.push({ node: speckLoad === 'restrained' ? nodeIndex3D(grid, 0, 4, 4) : nodeIndex3D(grid, 1, 4, 3), fx: 0, fy: -1, fz: 0 })
   const solid = new Uint8Array(elementCount(grid))
   if (speckSolid) solid[elementIndex(grid, 0, 3, 3)] = 1
-  const problem: SimpProblem3D = { grid, material: materials.steel, supports, loadCases: [{ id: 'tip', forces }],
+  const problem: SimpProblem3D = { grid, material: materials.steel, supports,
+    loadCases: [{ id: 'tip', forces, ...(gravity && { loads: [{ id: 'g', kind: 'gravity' as const, acceleration: [0, -9810, 0] as const }] }) }],
     passive: { solid }, params: { ...defaultParams3D, volFrac: 0.4, preserveBoundaryMaterial: false } }
   const density = new Float64Array(elementCount(grid))
   for (let z = 0; z < 4; z++) for (let x = 0; x < 6; x++) density[elementIndex(grid, x, 0, z)] = 1
@@ -341,9 +369,244 @@ it('drops an unloaded speck hanging on a single support node instead of failing 
   expect(result.density.reduce((a, b) => a + b, 0)).toBe(24)
   expect(result.relativeResidual).toBeLessThanOrEqual(1e-6)
   expect(result.vonMises.every(Number.isFinite) && result.vonMises[speck] === 0 && result.maxVonMises > 0).toBe(true)
-  // A speck that carries load or prescribed solid is a genuine support error.
-  for (const [load, solid] of [[true, false], [false, true]]) {
+  // A speck that carries load or prescribed solid is a genuine support error. That includes an explicit
+  // load on its fully restrained corner, which the constraint projection removes from the RHS.
+  for (const [load, solid] of [[true, false], [false, true], ['restrained', false]] as const) {
     const other = speckProblem(load, solid)
     expect(() => verifyDesign3D(other.problem, other.density, 0.5)).toThrow('componentSupport3dError')
   }
+  // Self-weight does not protect a speck: it is still dropped and the mass accounts for it.
+  const weighted = speckProblem(false, false, true)
+  const light = verifyDesign3D(weighted.problem, weighted.density, 0.5)
+  expect(light).toMatchObject({ disconnectedRemoved: 0, unstableRemoved: 1, solidFraction: 24 / 96 })
+  expect(light.mass).toBeCloseTo(24 * 125 * materials.steel.densityKgM3 * 1e-6, 12)
+  expect(light.relativeResidual).toBeLessThanOrEqual(1e-6)
+})
+
+/** Codex review probe: 20 x 10 x 10 mm Hex8 cantilever, clamped at x = 0, 50 N tip load, 0.001 MPa limit.
+ * On the 2 x 1 x 1 grid every element touches the clamp or the load, so no stress sample exists. */
+function sparseCantilever(nelx: number, nely: number, nelz: number, params: Partial<SimpParams3D> = {}): SimpProblem3D {
+  const grid = { nelx, nely, nelz, widthMm: 20, heightMm: 10, depthMm: 10 }
+  const supports: Support3D[] = []
+  for (let z = 0; z <= nelz; z++) for (let y = 0; y <= nely; y++) supports.push({ node: nodeIndex3D(grid, 0, y, z), fixX: true, fixY: true, fixZ: true })
+  return { grid, material: materials.steel, supports,
+    loadCases: [{ id: 'tip', forces: [{ node: nodeIndex3D(grid, nelx, Math.floor(nely / 2), Math.floor(nelz / 2)), fx: 0, fy: -50, fz: 0 }] }],
+    params: { ...defaultParams3D, volFrac: 0.5, rmin: 1.2, maxIter: 8, changeTol: 0, preserveBoundaryMaterial: false,
+      stressConstraint: { maxStressMPa: 1e-3 }, ...params } }
+}
+
+it('never reports an unsampled stress limit as satisfied, directly or through coarse-to-fine sequencing', () => {
+  const unavailable = { active: false, coverage: 0, peakMPa: 0, pNormMPa: 0, limitMPa: 1e-3, satisfied: false }
+  const direct = new Simp3D(sparseCantilever(2, 1, 1))
+  let frame
+  do {
+    frame = direct.step()
+    expect(frame.stressConstraint).toEqual(unavailable)
+    expect(direct.stressConstraintState!.value).toBeNaN()
+  } while (!frame.done)
+  // The budget ran out: done, but neither converged nor satisfied.
+  expect(frame).toMatchObject({ iteration: 8, done: true, converged: false })
+  for (const liteFrames of [false, true]) {
+    const problem = sparseCantilever(4, 2, 2, { liteFrames, sequencing: { coarseGrid: [2, 1, 1], iterations: 3 } })
+    const sequenced = new SequencedSimp3D(problem)
+    const frames = []
+    do {
+      frame = sequenced.step()
+      // A lite warm-up frame defers its stress measurement to the display frame, like the stress field.
+      if (!frame.vonMises.length) {
+        expect(frame.stressConstraint === undefined).toBe(frame.stage === 'coarse' || frame.iteration <= 4)
+        frames.push(sequenced.displayFrame()!)
+      } else frames.push(frame)
+    } while (!frame.done)
+    expect(frames.map(f => f.stage)).toEqual(['coarse', 'coarse', 'coarse', 'fine', 'fine', 'fine', 'fine', 'fine'])
+    // The coarse stage is an unavailable-constraint compliance warm-up; fine completes the 4-iter warm-up then activates.
+    for (const f of frames.slice(0, 3)) expect(f.stressConstraint).toEqual(unavailable)
+    expect(frames[3].stressConstraint).toMatchObject({ active: false, coverage: 8, limitMPa: 1e-3, satisfied: false })
+    for (const f of frames.slice(4)) {
+      expect(f.stressConstraint).toMatchObject({ active: true, coverage: 8, limitMPa: 1e-3, satisfied: false, subproblemConverged: true })
+    }
+    expect(frame).toMatchObject({ iteration: 8, done: true, converged: false })
+    // The reported peak is the measured relaxed peak of the frame's design, far above the limit.
+    const peak = relaxedPeak(problem, frame.density)
+    expect(peak).toBeGreaterThan(1e4 * 1e-3)
+    expect(Math.abs(frame.stressConstraint!.peakMPa / peak - 1)).toBeLessThan(1e-4)
+  }
+})
+
+it('runs a from-scratch stress run as a compliance warm-up identical to a compliance run, then switches to MMA', () => {
+  const stressed = cantilever('hex8', 'none', { maxIter: 16 })
+  const plain = { ...stressed, params: { ...stressed.params, stressConstraint: undefined } }
+  const a = new Simp3D(stressed), b = new Simp3D(plain)
+  const lite = new Simp3D({ ...stressed, params: { ...stressed.params, liteFrames: true } })
+  // Half of the budget by default.
+  expect(a.stressActivation).toBe(8)
+  expect(a.continuationState().stressStart).toBe(8)
+  for (let i = 1; i <= 12; i++) {
+    const fa = a.step(), fb = b.step()
+    const status = fa.stressConstraint!
+    // Lite frames carry the same status, deferred to the display frame during the warm-up.
+    const fl = lite.step()
+    expect(fl.stressConstraint).toEqual(fl.vonMises.length || i > 8 ? status : undefined)
+    if (!fl.vonMises.length) expect(lite.displayFrame()!.stressConstraint).toEqual(status)
+    expect(fb.stressConstraint).toBeUndefined()
+    expect(status).toMatchObject({ active: i > 8, peakMPa: a.stressConstraintState!.maxStress, limitMPa: 30 })
+    expect(status.coverage).toBeGreaterThan(0)
+    expect(status.satisfied).toBe(status.peakMPa <= 1.01 * 30)
+    if (i <= 8) {
+      expect(fa.density).toEqual(fb.density)
+      expect(fa.compliance).toBe(fb.compliance)
+      expect(status.subproblemConverged).toBeUndefined()
+    } else expect(status.subproblemConverged).toBe(true)
+  }
+  expect(a.designDensity).not.toEqual(b.designDensity)
+
+  // A converged compliance warm-up hands over before half the budget.
+  const early = new Simp3D(cantilever('hex8', 'none', { maxIter: 200, heaviside: false, changeTol: 0.05 }))
+  let frame
+  do frame = early.step(); while (!frame.stressConstraint!.active)
+  expect(frame.iteration).toBeLessThan(100)
+  expect(early.stressActivation).toBe(frame.iteration - 1)
+})
+
+it('reports an infeasible but finite stress limit without claiming convergence', () => {
+  const solver = new Simp3D(cantilever('hex8', 'none', { maxIter: 6, stressConstraint: { maxStressMPa: 1e-3, warmupIterations: 0 } }))
+  let frame
+  do {
+    frame = solver.step()
+    expect(frame.stressConstraint).toMatchObject({ active: true, satisfied: false, subproblemConverged: true, limitMPa: 1e-3 })
+    expect(frame.stressConstraint!.peakMPa).toBeGreaterThan(1)
+    expect(frame.density.every(Number.isFinite) && Number.isFinite(frame.compliance)).toBe(true)
+    expect(frame.volFrac).toBeLessThanOrEqual(0.5 + 1e-6)
+  } while (!frame.done)
+  expect(frame).toMatchObject({ iteration: 6, done: true, converged: false })
+})
+
+it('differentiates a free zero density one-sided for p = 1 and p = 2 next to a passive void', () => {
+  const grid = { nelx: 6, nely: 3, nelz: 3, widthMm: 30, heightMm: 15, depthMm: 15 }
+  const supports: Support3D[] = []
+  for (let z = 0; z <= 3; z++) for (let y = 0; y <= 3; y++) supports.push({ node: nodeIndex3D(grid, 0, y, z), fixX: true, fixY: true, fixZ: true })
+  const voidMask = new Uint8Array(elementCount(grid))
+  const passiveVoid = elementIndex(grid, 3, 2, 2), zero = elementIndex(grid, 2, 1, 1)
+  voidMask[passiveVoid] = 1
+  for (const p of [1, 2]) {
+    // rmin = 1 is the identity filter and there is no projection, so design and physical density coincide.
+    const problem: SimpProblem3D = { grid, material: materials.steel, supports, passive: { void: voidMask },
+      loadCases: [{ id: 'tip', forces: [{ node: nodeIndex3D(grid, 6, 1, 1), fx: 0, fy: -60, fz: 0 }] }],
+      params: { ...defaultParams3D, rmin: 1, volFrac: 0.5, maxIter: 10, preserveBoundaryMaterial: false,
+        stressConstraint: { maxStressMPa: 30, p, q: 0.5 } } }
+    const solver = new Simp3D(problem)
+    const design = Float64Array.from(voidMask, (v, e) => v ? 0 : 0.6 + 0.2 * Math.sin(e))
+    design[zero] = 0
+    const value = (x: Float64Array) => solver.stressConstraintAt(x, { tolerance: 1e-13, gradient: false }).value
+    const gradient = solver.stressConstraintAt(design, { tolerance: 1e-13 }).gradient!
+    const base = value(design)
+    const quotient = (h: number) => {
+      const x = design.slice()
+      x[zero] = h
+      return (value(x) - base) / h
+    }
+    expect(gradient[passiveVoid]).toBe(0)
+    if (report) console.log('zero density', { p, gradient: gradient[zero], quotients: [quotient(1e-6), quotient(1e-8)] })
+    if (p === 1) {
+      // With p = 1 the right derivative η'(0) s is finite and nonzero.
+      expect(gradient[zero]).toBeGreaterThan(1)
+      expect(Math.abs(quotient(1e-6) / gradient[zero] - 1)).toBeLessThan(1e-3)
+      expect(Math.abs(quotient(1e-8) / gradient[zero] - 1)).toBeLessThan(1e-4)
+    } else {
+      // With p > 1 the zero density has zero weight in the p-norm.
+      expect(gradient[zero]).toBe(0)
+      expect(Math.abs(quotient(1e-8))).toBeLessThan(1e-5)
+    }
+  }
+  // The relaxation is exactly ρ^q above the knee, C¹ at the knee and has a finite slope at zero.
+  const knee = stressRelaxationKnee3D
+  for (const q of [0.1, 0.5, 1]) {
+    expect(stressRelaxation3D(0.5, q)).toEqual([0.5 ** q, q * 0.5 ** q / 0.5])
+    const [at, slope] = stressRelaxation3D(knee, q), [below, slopeBelow] = stressRelaxation3D(knee * (1 - 1e-12), q)
+    expect(Math.abs(at - below) / at).toBeLessThan(1e-10)
+    expect(Math.abs(slope - slopeBelow) / slope).toBeLessThan(1e-10)
+    const [origin, initial] = stressRelaxation3D(0, q)
+    expect(origin).toBe(0)
+    expect(initial).toBeCloseTo((2 - q) * knee ** (q - 1), 8)
+  }
+})
+
+it('solves slack-dominated, dependent and ill-scaled MMA duals to a scale-aware KKT residual', () => {
+  // Review probe: one orbit at 0.5, objective gradient -1, move 0.1 and a zero-gradient row with value 1e40.
+  const single = new Mma3D(Int32Array.of(0))
+  const candidate = new Float64Array(1)
+  const status = single.updateGeneral(Float64Array.of(0.5), candidate, Float64Array.of(-1),
+    [{ value: 1e40, gradient: Float64Array.of(0), scale: 1 }], 0.1)
+  expect(status.converged).toBe(true)
+  expect(status.residual).toBeLessThanOrEqual(1e-8)
+  // The elastic optimum: slack y - 100 absorbs the whole violation.
+  expect(single.multipliers[0] / 1e40).toBeCloseTo(1, 6)
+  expect(Math.abs(candidate[0] - 0.5)).toBeLessThanOrEqual(0.1)
+
+  const optimize = (rows: (x: Float64Array) => { value: number; gradient: Float64Array; scale: number }[]) => {
+    const mma = new Mma3D(Int32Array.of(0, 1, 2))
+    const x = Float64Array.of(0.45, 0.45, 0.2), next = new Float64Array(3)
+    for (let i = 0; i < 40; i++) {
+      const result = mma.updateGeneral(x, next, Float64Array.of(-3, -2, 0.1), rows(x), 0.15)
+      expect(result.converged).toBe(true)
+      expect(next.every((v, e) => v >= 0 && v <= 1 && Math.abs(v - x[e]) <= 0.15 + 1e-14)).toBe(true)
+      mma.accept()
+      x.set(next)
+    }
+    return x
+  }
+  const sum = (x: Float64Array) => ({ value: x[0] + x[1] - 0.5, gradient: Float64Array.of(1, 1, 0), scale: 0.5 })
+  const reference = optimize(x => [sum(x)])
+  expect(reference[0] + reference[1]).toBeCloseTo(0.5, 6)
+  // Three copies of the same row at scales 1e-6, 1 and 1e6: the normalized rows are linearly dependent.
+  const dependent = optimize(x => [1e-6, 1, 1e6].map(k => {
+    const row = sum(x)
+    return { value: k * row.value, gradient: row.gradient.map(g => k * g), scale: k * row.scale }
+  }))
+  for (let e = 0; e < 3; e++) expect(dependent[e]).toBeCloseTo(reference[e], 6)
+  // An ill-scaled row with a 1e12 gradient next to the volume row.
+  const scaled = optimize(x => [sum(x), { value: 1e12 * (x[0] - 0.2), gradient: Float64Array.of(1e12, 0, 0), scale: 1 },
+    { value: x[2] - 0.9, gradient: Float64Array.of(0, 0, 1), scale: 0.9 }])
+  expect(scaled[0]).toBeCloseTo(0.2, 6)
+  expect(scaled[0] + scaled[1]).toBeCloseTo(0.5, 6)
+})
+
+it.each(['throws', 'does not converge'] as const)('falls back to JS when the WASM adjoint %s and reports the JS engine', async mode => {
+  const backend = await loadWasmBackend3D()
+  if (!backend) throw new Error('WASM unavailable')
+  const problem = cantilever('hex8', 'none', { maxIter: 4, stressConstraint: { maxStressMPa: 30, warmupIterations: 0 } })
+  const reference = new Simp3D(problem), solver = new Simp3D(problem, undefined, undefined, backend)
+  const solve = WasmSolver3D.prototype.solve
+  let calls = 0
+  // Two forward solves (two load cases) succeed. The first adjoint solve fails.
+  const spy = vi.spyOn(WasmSolver3D.prototype, 'solve').mockImplementation(function (this: WasmSolver3D, ...args) {
+    if (++calls !== 3) return solve.apply(this, args)
+    if (mode === 'throws') throw new Error('trap')
+    return { converged: false, iterations: 4000, relativeResidual: 1, compliance: 0 }
+  })
+  try {
+    expect(solver.engine).toBe('wasm')
+    const frame = solver.step(), expected = reference.step()
+    expect(calls).toBe(3)
+    expect(solver.engine).toBe('js')
+    expect(frame.stressConstraint!.subproblemConverged).toBe(true)
+    expect(Math.abs(frame.compliance / expected.compliance - 1)).toBeLessThan(1e-5)
+    const a = solver.designDensity, b = reference.designDensity
+    expect(Math.max(...a.map((v, e) => Math.abs(v - b[e])))).toBeLessThan(1e-4)
+  } finally {
+    spy.mockRestore()
+    solver.setBackend()
+  }
+})
+
+it('keeps a pending lite frame and the optimizer intact when the stress helper analyzes another design', () => {
+  const problem = cantilever('hex8', 'none', { liteFrames: true, maxIter: 20, stressConstraint: { maxStressMPa: 30, warmupIterations: 0 } })
+  const a = new Simp3D(problem), b = new Simp3D(problem)
+  for (let i = 0; i < 2; i++) expect(a.step()).toEqual(b.step())
+  // Iteration 3 is a lite frame: stress and displacements are deferred to displayFrame().
+  expect(a.step().vonMises.length).toBe(0)
+  b.step()
+  a.stressConstraintAt(Float64Array.from(a.designDensity, () => 0.9))
+  expect(a.displayFrame()).toEqual(b.displayFrame())
+  for (let i = 0; i < 2; i++) expect(a.step()).toEqual(b.step())
 })

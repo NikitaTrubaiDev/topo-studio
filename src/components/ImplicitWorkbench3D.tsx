@@ -7,7 +7,8 @@ import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeleta
 import { isSolidImplicit, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
 import Workbench3D, { BoneBranching3D, implicitFinishes3D, implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
-  renderQualities3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
+  renderQualities3D, StressLimit3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
+import { PeakBoundaryBadge, safetyClass } from './Engineering'
 import { Tooltip } from './Tooltip'
 
 const styles = [
@@ -23,7 +24,7 @@ export default function ImplicitWorkbench3D(props: WorkbenchProps) {
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
   filterRadius, changeFilterRadius, symmetry, changeSymmetry,
   resolution, changeResolution, studio, studioGrid, settings, change, color, changeColor, renderQuality, changeRenderQuality,
-  branching, fill, frame, threshold, setThreshold, status,
+  branching, stressLimit, fill, frame, threshold, setThreshold, status,
   geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
   const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const organic = isSolidImplicit(settings.style)
@@ -41,7 +42,6 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
   const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
   const mass = organic ? metrics?.mass ?? estimate : estimate
   const safety = metrics?.safetyFactor
-  const safetyClass = safety === undefined ? undefined : safety < 1 ? 'fail' : safety < 1.5 ? 'caution' : 'safe'
   return <>
     <section className="implicit-shape-3d">
       <div className="field-3d">
@@ -112,6 +112,7 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
         </Tooltip>}
       </div>}
       {skeletal && <BoneBranching3D id="implicit-bone-branching-3d" {...branching} />}
+      {skeletal && <StressLimit3D id="implicit-stress-limit-3d" {...stressLimit} />}
       {organic && !importedName && <LabeledControl id="implicit-symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
         <select id="implicit-symmetry-3d" value={symmetry} onChange={event => changeSymmetry(event.target.value as Symmetry3D)}>
           {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value, grid)}>
@@ -175,10 +176,14 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
           <div><dt><Tooltip message="hint3dDeflection" info={t('deflection')}>{t('deflection')}</Tooltip></dt>
             <dd>{length(metrics?.maxDeflection)} {lengthLabel}</dd></div>
           <div><dt><Tooltip message="hint3dSafety" info={t('safety')}>{t('safety')}</Tooltip></dt>
-            <dd className={safetyClass}>{significant(safety)}</dd></div>
+            <dd className={safetyClass(safety)}>{significant(safety)}</dd></div>
+          {metrics?.interiorSafetyFactor !== undefined && <div>
+            <dt><Tooltip message="tipInteriorSafety" info={t('interiorSafety')}>{t('interiorSafety')}</Tooltip></dt>
+            <dd className={safetyClass(metrics.interiorSafetyFactor)}>{significant(metrics.interiorSafetyFactor)}</dd></div>}
           {organic && <div><dt><Tooltip message="hint3dOrganicP95" info={t('p95Safety')}>{t('p95Safety')}</Tooltip></dt>
             <dd>{significant(metrics?.p95SafetyFactor)}</dd></div>}
         </dl>
+        {metrics?.peakNearBoundary && <PeakBoundaryBadge />}
         {status}
     </section>
   </>

@@ -308,3 +308,78 @@ it('solves the 67,584-element slender adaptive beam with the same equilibrium in
   expect(Math.max(...differences)).toBeLessThanOrEqual(1e-5)
   if (process.env.PHASE17_BENCH) console.log(JSON.stringify({ adaptive: { js: js.result, wasm: wasm.result, differences } }))
 }, 60_000)
+
+/** 6 x 4 x 4 grid: a strip of six bricks at y = z = 0, clamped on its x = 0 face with a tip load,
+ * plus extra bricks and extra loads (brick and node coordinates). */
+function strip(extra: [number, number, number][], loads: [number, number, number][] = []) {
+  const grid = { nelx: 6, nely: 4, nelz: 4, widthMm: 30, heightMm: 20, depthMm: 20 }
+  const supports = [0, 1].flatMap(y => [0, 1].map(z => ({ node: nodeIndex3D(grid, 0, y, z), fixX: true, fixY: true, fixZ: true })))
+  const forces = [[6, 1, 0] as const, ...loads].map(([x, y, z], i) => ({ node: nodeIndex3D(grid, x, y, z), fx: 0, fy: i ? -5 : -50, fz: 0 }))
+  const problem: SimpProblem3D = { grid, material, supports, loadCases: [{ id: 'tip', forces }],
+    params: { ...defaultParams3D, volFrac: 0.4, preserveBoundaryMaterial: false } }
+  const density = new Float64Array(elementCount(grid))
+  for (let x = 0; x < 6; x++) density[elementIndex(grid, x, 0, 0)] = 1
+  for (const [x, y, z] of extra) density[elementIndex(grid, x, y, z)] = 1
+  return { problem, density, appendage: elementIndex(grid, 3, 1, 1) }
+}
+
+const solidCount = (density: Float64Array) => density.reduce((sum, rho) => sum + rho, 0)
+
+it('prunes an unloaded edge-hinged appendage, keeps a rigid two-edge joint and rejects loaded mechanisms', () => {
+  // Brick (3, 1, 1) shares only the edge x in [3, 4], y = z = 1 with the strip: a hinge about x.
+  const hinge = strip([[3, 1, 1]])
+  for (const engine of [undefined, backend]) {
+    const pruned = verifyDesign3D(hinge.problem, hinge.density, 0.5, engine)
+    expect(pruned).toMatchObject({ disconnectedRemoved: 0, unstableRemoved: 1 })
+    expect(pruned.density[hinge.appendage]).toBe(0)
+    expect(solidCount(pruned.density)).toBe(6)
+    expect(pruned.relativeResidual).toBeLessThanOrEqual(1e-6)
+    expect(pruned.vonMises.every(Number.isFinite) && pruned.maxVonMises > 0).toBe(true)
+  }
+  // A load on the hinge line stays attached to the strip, so the appendage still goes.
+  const onHinge = strip([[3, 1, 1]], [[4, 1, 1]])
+  expect(verifyDesign3D(onHinge.problem, onHinge.density, 0.5)).toMatchObject({ unstableRemoved: 1 })
+  // A load that only the hinged appendage carries is a genuine mechanism.
+  const loaded = strip([[3, 1, 1]], [[3, 2, 2]])
+  expect(() => verifyDesign3D(loaded.problem, loaded.density, 0.5)).toThrow('componentSupport3dError')
+  // With brick (4, 1, 0) the appendage also shares the edge x = 4, z = 1, y in [1, 2]: three non-collinear
+  // shared nodes form a rigid joint, and the loaded appendage is a load path that must stay.
+  const rigid = strip([[4, 1, 0], [3, 1, 1]], [[3, 2, 2]])
+  const kept = verifyDesign3D(rigid.problem, rigid.density, 0.5)
+  expect(kept).toMatchObject({ disconnectedRemoved: 0, unstableRemoved: 0 })
+  expect(kept.density[rigid.appendage]).toBe(1)
+  expect(kept.vonMises[rigid.appendage]).toBeGreaterThan(0)
+  expect(kept.relativeResidual).toBeLessThanOrEqual(1e-6)
+})
+
+it('prunes symmetry orbits together when supports differ across an orbit', () => {
+  const grid = { nelx: 6, nely: 4, nelz: 4, widthMm: 30, heightMm: 20, depthMm: 20 }
+  const fixed = (x: number, y: number, z: number) => ({ node: nodeIndex3D(grid, x, y, z), fixX: true, fixY: true, fixZ: true })
+  const supports = []
+  for (let z = 0; z <= 4; z++) for (const y of [0, 1]) supports.push(fixed(0, y, z))
+  // Mirrored specks (0, 3, 0) and (0, 3, 3): the first is clamped on its x = 0 face, the second hangs on one corner.
+  for (const y of [3, 4]) for (const z of [0, 1]) supports.push(fixed(0, y, z))
+  supports.push(fixed(0, 4, 4))
+  // Mirrored islands (3, 3, 0) and (3, 3, 3): the first is free, the second is clamped on its top face.
+  for (const x of [3, 4]) for (const z of [3, 4]) supports.push(fixed(x, 4, z))
+  const problem: SimpProblem3D = { grid, material, supports,
+    loadCases: [{ id: 'tip', forces: [{ node: nodeIndex3D(grid, 6, 1, 2), fx: 0, fy: -50, fz: 0 }] }],
+    params: { ...defaultParams3D, volFrac: 0.4, preserveBoundaryMaterial: false, symmetry: 'z' } }
+  const density = new Float64Array(elementCount(grid))
+  for (let z = 0; z < 4; z++) for (let x = 0; x < 6; x++) density[elementIndex(grid, x, 0, z)] = 1
+  const pairs = [[elementIndex(grid, 0, 3, 0), elementIndex(grid, 0, 3, 3)], [elementIndex(grid, 3, 3, 0), elementIndex(grid, 3, 3, 3)]]
+  for (const pair of pairs) for (const e of pair) density[e] = 1
+  const { representatives } = validateProblem3D(problem)
+  expect(density.every((rho, e) => rho === density[representatives[e]])).toBe(true)
+
+  const symmetric = verifyDesign3D(problem, density, 0.5)
+  expect(symmetric).toMatchObject({ disconnectedRemoved: 2, unstableRemoved: 2 })
+  for (const pair of pairs) expect(pair.map(e => symmetric.density[e])).toEqual([0, 0])
+  expect(symmetric.density.every((rho, e) => rho === symmetric.density[representatives[e]])).toBe(true)
+  expect(solidCount(symmetric.density) + 4).toBe(solidCount(density))
+  expect(symmetric.relativeResidual).toBeLessThanOrEqual(1e-6)
+  // Without symmetry only the free island and the corner-hung speck go.
+  const plain = verifyDesign3D({ ...problem, params: { ...problem.params, symmetry: 'none' } }, density, 0.5)
+  expect(plain).toMatchObject({ disconnectedRemoved: 1, unstableRemoved: 1 })
+  expect(pairs.map(pair => pair.map(e => plain.density[e]))).toEqual([[1, 0], [0, 1]])
+})

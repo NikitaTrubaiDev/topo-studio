@@ -8,8 +8,8 @@ import { visitActiveCells3D } from './mesh3d'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
 import { DensityFilter3D, projectDensity3D, volumeThreshold3D } from './filter3d'
 import { LocalVolume3D } from './localVolume3d'
-import { Mma3D, type Constraint3D } from './mma3d'
-import { StressConstraint3D, type StressEvaluation3D } from './stressConstraint3d'
+import { Mma3D, type Constraint3D, type MmaStatus3D } from './mma3d'
+import { StressConstraint3D, stressFeasibilityTolerance3D, stressLimitRange3D, type StressEvaluation3D } from './stressConstraint3d'
 import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D,
   type DirectionalConstraints3D, type GravityIntegration3D } from './loads3d'
 import type { Stiffness3D } from './stiffness3d'
@@ -17,13 +17,21 @@ import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
 import {
   cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
-  type SimpProblem3D, type Snapshot3D,
+  type SimpProblem3D, type Snapshot3D, type StressConstraintStatus3D,
 } from './types3d'
 
 /** Brick corner after the x <-> z diagonal swap: corner bits 0 (x) and 2 (z) trade places. */
 const swapCorners = (corner: number) => (corner & 2) | ((corner & 1) << 2) | ((corner >> 2) & 1)
 const positive = (value: number) => Number.isFinite(value) && value > 0
 const clamp = (x: number, low: number, high: number) => Math.min(high, Math.max(low, x))
+/** Largest and smallest MMA move per stress-phase iteration. Like a trust region, the move shrinks
+ * by 0.6 when the measured stress violation grew by more than 0.1% of the limit and otherwise
+ * recovers by 1.15. */
+export const stressMoveLimit3D = 0.05
+const stressMoveFloor3D = 0.005
+/** Measured relaxed peak within the feasibility tolerance of the limit, on a mesh with samples. */
+const stressSatisfied = ({ coverage, maxStress }: StressEvaluation3D, limit: number) =>
+  coverage > 0 && maxStress <= (1 + stressFeasibilityTolerance3D) * limit
 function dot(a: Float64Array, b: Float64Array) {
   let value = 0
   for (let i = 0; i < a.length; i++) value += a[i] * b[i]
@@ -77,9 +85,11 @@ export function validateProblem3D(problem: SimpProblem3D) {
     throw new ProblemError3D('settings3dError')
   }
   const { stressConstraint } = params
-  if (stressConstraint && (!positive(stressConstraint.maxStressMPa)
+  if (stressConstraint && (!(stressConstraint.maxStressMPa >= stressLimitRange3D[0] && stressConstraint.maxStressMPa <= stressLimitRange3D[1])
     || !(stressConstraint.p === undefined || Number.isFinite(stressConstraint.p) && stressConstraint.p >= 1 && stressConstraint.p <= 64)
-    || !(stressConstraint.q === undefined || stressConstraint.q > 0 && stressConstraint.q <= 1))) {
+    || !(stressConstraint.q === undefined || stressConstraint.q > 0 && stressConstraint.q <= 1)
+    || !(stressConstraint.warmupIterations === undefined
+      || Number.isSafeInteger(stressConstraint.warmupIterations) && stressConstraint.warmupIterations >= 0))) {
     throw new ProblemError3D('settings3dError')
   }
   if (Math.max(...size) / Math.min(...size) > maxCellAspectRatio3D) throw new ProblemError3D('aspectRatio3dError')
@@ -319,9 +329,14 @@ export class Analysis3D {
     }
     let result
     if (this.wasm) {
+      // Same policy as the forward solve: a trap, a failed convergence or a nonfinite
+      // result on WASM retries on the JS solver from a zero start.
       try {
         result = this.wasm.solve(force, out, tolerance)
+        if (!result.converged || !out.every(Number.isFinite)) throw new ProblemError3D('solve3dError', result.relativeResidual)
       } catch {
+        result = undefined
+        out.fill(0)
         this.setBackend()
       }
     }
@@ -465,7 +480,10 @@ export class Analysis3D {
 }
 
 type ContinuationState3D = { design: Float64Array; iteration: number; beta?: number; eta?: number;
-  stageIterations?: number; change?: number }
+  stageIterations?: number; change?: number
+  /** Iteration after which the stress constraint is active. Without it, a stress
+   * run continued from this state activates the constraint at once. */
+  stressStart?: number }
 
 export class Simp3D {
   private readonly setup
@@ -502,11 +520,29 @@ export class Simp3D {
     filtered: Float64Array
     lower: Float64Array
     projection: Float64Array
-    /** Adaptive normalization c, updated once per accepted iteration. */
+    /** Adaptive normalization c, updated once per accepted stress-phase iteration. */
     normalization?: number
+    /** Evaluation of the last analyzed design: with gradient while active, otherwise a measurement. */
     last?: StressEvaluation3D
     feasible: boolean
+    /** Constraint enforced in the current iteration. */
+    active: boolean
+    /** Aggregated interior elements of the analysis mesh. */
+    coverage?: number
+    /** Dual status of this iteration's MMA subproblem. */
+    subproblem?: MmaStatus3D
+    /** Activation defaults to half the budget and may start once the compliance warm-up converges. */
+    adaptiveStart: boolean
+    /** Committed stress-phase move and the measured violation max(0, peak / limit − 1) it follows. */
+    move: number
+    violation?: number
+    /** Move and violation of the current iteration, committed when the iteration is accepted. */
+    pending?: { move: number; violation: number }
   }
+  /** Iteration after which the stress constraint is active. */
+  private stressStart = 0
+  /** Isolated analysis for `stressConstraintAt`, so a probe never disturbs a pending frame. */
+  private probe?: { analysis: Analysis3D; constraint: StressConstraint3D }
   private penal = 0
   private tolerance = 1e-6
   private readonly totalVolume: number
@@ -520,6 +556,8 @@ export class Simp3D {
   private iteration = 0
   private liteSnapshot?: Snapshot3D
   private liteStressReady = false
+  /** The pending lite frame still needs its warm-up stress measurement. */
+  private liteStressStatus = false
 
   readonly problem: SimpProblem3D
 
@@ -571,11 +609,17 @@ export class Simp3D {
       }
     }
     if (params.stressConstraint) {
+      const { warmupIterations } = params.stressConstraint
       this.stress = {
         constraint: new StressConstraint3D(params.stressConstraint, this.setup.voidMask),
         gradient: new Float64Array(count), filtered: new Float64Array(count), lower: new Float64Array(count),
-        projection: new Float64Array(count), feasible: false,
+        projection: new Float64Array(count), feasible: false, active: false, move: stressMoveLimit3D,
+        adaptiveStart: !previous && warmupIterations === undefined,
       }
+      // From scratch: a compliance warm-up first. Continuing a compliance design: active at once.
+      // Continuing a stress run (for example after grid sequencing): keep its schedule.
+      this.stressStart = previous ? previous.stressStart ?? previous.iteration
+        : warmupIterations ?? Math.floor(params.maxIter / 2)
     }
     if (params.continuation === 'adaptive' && params.heaviside) {
       this.correction = { anchor: new Float64Array(count), filtered: new Float64Array(count) }
@@ -609,7 +653,8 @@ export class Simp3D {
   get designDensity() { return this.design.slice() }
   continuationState(design = this.designDensity): ContinuationState3D {
     return { design, iteration: this.iteration, beta: this.beta, eta: this.eta,
-      stageIterations: this.stageIterations, change: this.lastChange }
+      stageIterations: this.stageIterations, change: this.lastChange,
+      ...(this.stress && { stressStart: this.stressStart }) }
   }
   get engine(): SolverEngine3D { return this.backend ? 'wasm' : 'js' }
   get adaptiveBytes() {
@@ -623,8 +668,13 @@ export class Simp3D {
       this.analysis!.calculateStress()
       this.liteStressReady = true
     }
+    if (this.liteSnapshot && this.liteStressStatus) {
+      this.liteSnapshot = this.withStressStatus(this.liteSnapshot)
+      this.liteStressStatus = false
+    }
     this.backend = backend
     this.analysis?.setBackend(backend)
+    this.probe?.analysis.setBackend(backend)
     this.filter.setBackend(backend)
   }
 
@@ -632,10 +682,40 @@ export class Simp3D {
     return this.stress?.feasible ?? this.branching?.feasible ?? true
   }
 
-  /** Last stress-constraint evaluation, when the stress constraint is active. */
+  /** Last stress-constraint evaluation, when the stress constraint is set. During the warm-up
+   * and on non-advancing steps it is a measurement at the self normalization. */
   get stressConstraintState() {
     const last = this.stress?.last
     return last && { ...last }
+  }
+
+  /** Iteration after which the stress constraint is active, when it is set. */
+  get stressActivation() { return this.stress ? this.stressStart : undefined }
+
+  /** Decide whether this iteration enforces the stress constraint. Entering the stress
+   * phase restarts the MMA asymptotes, multipliers and p-norm normalization. */
+  private activateStress(stress: NonNullable<Simp3D['stress']>, analysis: Analysis3D) {
+    stress.coverage ??= stress.constraint.coverage(analysis)
+    const active = stress.coverage > 0 && this.iteration > this.stressStart
+    if (active && !stress.active) {
+      this.mma!.reset()
+      stress.normalization = stress.violation = undefined
+      stress.move = stressMoveLimit3D
+    }
+    stress.active = active
+    stress.subproblem = stress.pending = undefined
+    if (!active) stress.feasible = false
+  }
+
+  private stressStatus(): StressConstraintStatus3D | undefined {
+    const stress = this.stress, last = stress?.last
+    if (!stress || !last) return
+    const limit = stress.constraint.limit
+    return {
+      active: stress.active, coverage: last.coverage, peakMPa: last.maxStress, pNormMPa: last.pNorm, limitMPa: limit,
+      satisfied: stressSatisfied(last, limit),
+      ...(stress.subproblem && { subproblemConverged: stress.subproblem.converged }),
+    }
   }
 
   private get adaptiveContinuation() {
@@ -745,7 +825,7 @@ export class Simp3D {
 
   private update(gradient: Float64Array, volume: number) {
     this.sensitivities(gradient)
-    if (this.stress) return this.updateStress(this.stress, volume)
+    if (this.stress?.active) return this.updateStress(this.stress, volume)
     if (this.branching) return this.updateBranching(this.branching, volume)
     const { representatives, solid, voidMask } = this.setup
     const { moveLimit, volFrac } = this.problem.params
@@ -855,22 +935,38 @@ export class Simp3D {
     }
     this.chainToDesign(stress.gradient)
     constraints.push({ value: evaluation.value, gradient: stress.gradient, scale: 1 })
-    // Feasible within 1% of the stress limit and the usual volume tolerances.
-    stress.feasible = volumeError <= 1e-6 && localValue <= 1e-6 && evaluation.value <= 1e-2
-    if (branching) branching.feasible = stress.feasible
-    const move = Math.min(moveLimit, 0.8 / Math.max(1, this.beta))
+    // The relaxed stress is strongly nonlinear in the design. Keep the MMA steps conservative and
+    // shrink them like a trust region when the last step increased the measured violation.
+    const violation = Math.max(0, evaluation.maxStress / stress.constraint.limit - 1)
+    const previous = stress.violation
+    const trust = previous === undefined ? stress.move
+      : violation > previous + 1e-3 ? Math.max(stressMoveFloor3D, 0.6 * stress.move)
+        : Math.min(stressMoveLimit3D, 1.15 * stress.move)
+    stress.pending = { move: trust, violation }
+    const move = Math.min(moveLimit, 0.8 / Math.max(1, this.beta), trust)
     this.candidate.set(solid)
-    this.mma!.updateGeneral(this.design, this.candidate, this.dc, constraints, move)
+    const status = stress.subproblem = this.mma!.updateGeneral(this.design, this.candidate, this.dc, constraints, move)
+    // Feasible when the measured relaxed peak is within 1% of the limit (the lagged p-norm model
+    // certifies a peak only once its normalization has caught up), the volume tolerances hold
+    // and the dual subproblem converged.
+    stress.feasible = status.converged && volumeError <= 1e-6 && localValue <= 1e-6
+      && stressSatisfied(evaluation, stress.constraint.limit)
+    if (branching) branching.feasible = stress.feasible
     for (const e of this.freeElements) this.candidate[e] = this.candidate[representatives[e]]
     // Restore only the volume constraints: removing material cannot relieve stress.
     this.correctVolumeConstraints(stress, branching?.local, stress.projection, move)
     return this.acceptCandidate()
   }
 
-  /** Update the adaptive p-norm normalization c (Le et al. 2010, alpha = 0.5) after an accepted iteration. */
+  /** After an accepted iteration: commit the stress-phase trust move and update the adaptive
+   * p-norm normalization c (Le et al. 2010, alpha = 0.5). */
   private acceptStressNormalization() {
     const stress = this.stress
-    if (!stress?.last || !(stress.last.pNorm > 0)) return
+    if (stress?.pending) {
+      stress.move = stress.pending.move
+      stress.violation = stress.pending.violation
+    }
+    if (!stress?.active || !stress.last || !(stress.last.pNorm > 0)) return
     const ratio = stress.last.maxStress / stress.last.pNorm
     stress.normalization = 0.5 * ratio + 0.5 * (stress.normalization ?? ratio)
   }
@@ -879,7 +975,8 @@ export class Simp3D {
    * Stress constraint value and its exact orbit-summed design gradient at `design`,
    * through the density filter, Heaviside projection at the current beta, symmetry
    * and FEA at the final penalty, with the normalization held at `normalization`.
-   * Verification aid: the optimizer state is unchanged apart from solver warm starts.
+   * Verification aid with its own analysis and constraint state: the optimizer, its
+   * warm starts and a pending lite frame are unchanged.
    */
   stressConstraintAt(design: Float64Array, options: { normalization?: number; tolerance?: number; gradient?: boolean } = {}) {
     const stress = this.stress
@@ -887,11 +984,12 @@ export class Simp3D {
     const { normalization = 1, tolerance = 1e-10 } = options
     const physical = new Float64Array(design.length)
     this.density(design, physical)
-    const analysis = this.analysis ??= this.createAnalysis()
+    const probe = this.probe ??= { analysis: this.createAnalysis(),
+      constraint: new StressConstraint3D(this.problem.params.stressConstraint!, this.setup.voidMask) }
     const { penal } = this.problem.params
-    analysis.solve(physical, penal, tolerance, false)
+    probe.analysis.solve(physical, penal, tolerance, false)
     const gradient = options.gradient === false ? undefined : new Float64Array(design.length)
-    const evaluation = stress.constraint.evaluate(analysis, physical, penal, gradient, tolerance, normalization)
+    const evaluation = probe.constraint.evaluate(probe.analysis, physical, penal, gradient, tolerance, normalization)
     if (gradient) this.chainToDesign(gradient)
     return { ...evaluation, gradient }
   }
@@ -1033,17 +1131,31 @@ export class Simp3D {
   }
 
   displayFrame(): Snapshot3D | undefined {
-    const snapshot = this.liteSnapshot
+    let snapshot = this.liteSnapshot
     if (!snapshot) return
     if (!this.liteStressReady) this.analysis!.calculateStress()
+    if (this.liteStressStatus) snapshot = this.withStressStatus(snapshot)
     this.liteSnapshot = undefined
+    this.liteStressStatus = false
     return this.withStress({ ...snapshot, density: this.physical.slice() })
+  }
+
+  /** Measure the analyzed design's stress for the status of a frame that does not enforce the
+   * constraint (warm-up, unavailable or non-advancing). */
+  private measureStress(stress: NonNullable<Simp3D['stress']>) {
+    stress.last = stress.constraint.evaluate(this.analysis!, this.physical, this.penal, undefined, this.tolerance,
+      stress.active ? stress.normalization : undefined)
+  }
+
+  private withStressStatus(snapshot: Snapshot3D): Snapshot3D {
+    this.measureStress(this.stress!)
+    return { ...snapshot, stressConstraint: this.stressStatus() }
   }
 
   step(advance = true, display = false): Snapshot3D {
     const { params, grid, material, mesh } = this.problem
     this.liteSnapshot = undefined
-    this.liteStressReady = false
+    this.liteStressReady = this.liteStressStatus = false
     if (advance) this.iteration++
     const nextBeta = this.adaptiveContinuation
       ? advance && (this.stageIterations >= 25 || this.stageIterations >= 8 && this.lastChange < 0.02)
@@ -1058,6 +1170,8 @@ export class Simp3D {
     }
     const volume = this.density(this.design, this.physical)
     const analysis = this.analysis ??= this.createAnalysis()
+    const stress = this.stress
+    if (stress) this.activateStress(stress, analysis)
     const penalStart = params.penalStart ?? params.penal
     const penal = this.penal = penalStart + (params.penal - penalStart) * clamp((this.iteration - 1) / 19, 0, 1)
     const final = this.iteration >= params.maxIter
@@ -1080,13 +1194,26 @@ export class Simp3D {
       if (this.backend && analysis.engine === 'js') this.setBackend()
       change = this.update(analysis.gradient, volume)
     }
+    // An adjoint solve can also fall back to JS. Keep the reported engine in step.
+    if (this.backend && analysis.engine === 'js') this.setBackend()
     if (advance) {
       this.mma?.accept()
       this.acceptStressNormalization()
       this.stageIterations++
       this.lastChange = change
     }
-    const done = advance && (final || canConverge && change <= params.changeTol && this.constraintsFeasible)
+    const converged = advance && canConverge && change <= params.changeTol && this.constraintsFeasible
+    const done = advance && (final || converged)
+    // A converged compliance warm-up hands over to the stress phase on the next iteration.
+    if (stress?.adaptiveStart && advance && !stress.active && canConverge && change <= params.changeTol) {
+      this.stressStart = Math.min(this.stressStart, this.iteration)
+    }
+    const full = !params.liteFrames || display || !advance || done || this.iteration % 5 === 0
+    // Frames that do not enforce the stress constraint still report the analyzed design's measured
+    // stress. Like the stress field, a lite frame defers that measurement to displayFrame().
+    const measure = !!stress && !(advance && stress.active)
+    if (measure && full) this.measureStress(stress)
+    const status = measure && !full ? undefined : this.stressStatus()
     const massPerCell = (mesh ? 1 : cellSize(grid).reduce((a, b) => a * b)) * material.densityKgM3 * 1e-6
     const mass = volume * massPerCell
     const initialMass = this.setup.allowed * massPerCell
@@ -1094,13 +1221,15 @@ export class Simp3D {
       iteration: this.iteration, density: this.physical.slice(), vonMises: new Float64Array(0), displacements: [],
       compliance: result.compliance, volFrac: volume / this.totalVolume, change, maxVonMises: 0, p95VonMises: 0,
       metrics: { mass, initialMass, saved: 100 * (1 - mass / initialMass), maxDeflection: result.maxDeflection },
-      beta: this.beta || undefined, done,
+      beta: this.beta || undefined, done, converged,
+      ...(status && { stressConstraint: status }),
     }
-    if (!params.liteFrames || display || !advance || done || this.iteration % 5 === 0) {
+    if (full) {
       analysis.calculateStress()
       return this.withStress(snapshot)
     }
     this.liteSnapshot = { ...snapshot, density: new Float64Array(0) }
+    this.liteStressStatus = measure
     return snapshot
   }
 
