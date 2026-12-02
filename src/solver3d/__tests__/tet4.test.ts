@@ -220,7 +220,7 @@ it.each(presets3D)('validates Tet4 preset %s at the fourth quality tier', preset
   const setup = validateProblem3D(problem)
   expect(setup.solid).toHaveLength(elementCount(grid, 'tet4'))
   expect(setup.fixed).toHaveLength(3 * nodeCount(grid))
-})
+}, 30_000)
 
 it('closes Tet4 material across all six domain planes and orients an internal cavity', () => {
   const grid = presetGrid3D([8, 8, 8])

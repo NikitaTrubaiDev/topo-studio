@@ -9,16 +9,22 @@ import {
   type LoadRegion3D, type SimpParams3D, type SimpProblem3D, type Support3D, type SupportRegion3D, type Symmetry3D, type Vector3D,
 } from './types3d'
 
-export const resolutions3D = [[30, 16, 16], [48, 24, 18], [64, 32, 20], [80, 40, 22]] as const
+// Phase 16 nested multigrid tiers: every count >= 16 is a multiple of 8 and every
+// smaller count a multiple of 4, so three 2:1 Galerkin levels stay nested.
+export const resolutions3D = [[32, 16, 16], [48, 24, 16], [64, 32, 24], [96, 48, 32]] as const
 export const qualityLabels3D = ['implicitFast3d', 'implicitBalanced3d', 'implicitHigh3d', 'implicitUltra3d'] as const
+/** Index of the opt-in Studio tier for `resolvePresetGrid3D`. The four labelled tiers stay 0-3. */
+export const studioTier3D = 4
 export const adaptiveResolutions3D = [[24, 12, 8], [32, 16, 12], [40, 20, 16], [44, 22, 18]] as const
 // Symmetry-conforming faces around dense fixture interfaces can use
 // 24 tetrahedra per fine brick. These budgets leave room for their faces.
 const adaptiveEngineeringResolutions3D = [[24, 12, 8], [28, 14, 10], [30, 16, 10], [34, 16, 12]] as const
+// Steel mass is volFrac x the box volume x 7.85 g/cm3. The drone's 0.052 keeps
+// the frame at 1.26 kg (220 x 64 x 220 mm box) and leaves room for web members.
 const engineeringPresets = {
-  droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.14 },
-  suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 48, defaultVolFrac: 0.20 },
-  aeroBracket: { widthMm: 140, heightMm: 96, depthMm: 92, defaultVolFrac: 0.16 },
+  droneFrame: { widthMm: 220, heightMm: 64, depthMm: 220, defaultVolFrac: 0.052 },
+  suspensionUpright: { widthMm: 110, heightMm: 150, depthMm: 48, defaultVolFrac: 0.14 },
+  aeroBracket: { widthMm: 140, heightMm: 96, depthMm: 92, defaultVolFrac: 0.10 },
 } as const
 type EngineeringPreset3D = keyof typeof engineeringPresets
 export const presets3D = ['cantilever3d', 'boltBracket3d', 'archBridge3d', 'lBracket3d',
@@ -28,9 +34,23 @@ export const defaultLiquidVolume3D = 0.26
 export const defaultParams3D: SimpParams3D = {
   penal: 3, rmin: 1.8, volFrac: 0.45, moveLimit: 0.15, maxIter: 100, changeTol: 0.01, symmetry: 'none', preserveBoundaryMaterial: true,
 }
+/** Converged skeletal SIMP (Phase 16 C1): penal 1.5 -> 3, adaptive beta 1 -> 32 and adaptive PCG tolerances.
+ * `rmin` is the coarse-tier default; use `skeletalFilterRadius3D(grid)` for the per-tier radius. */
 export const skeletalParams3D = {
-  penal: 3, rmin: 1.55, heaviside: true, maxIter: 65, changeTol: 0.003,
+  penal: 3, penalStart: 1.5, rmin: 1.55, heaviside: true, continuation: 'adaptive', betaMax: 32,
+  solveTolerance: 'adaptive', liteFrames: true, maxIter: 140, changeTol: 0.003, moveLimit: 0.15,
 } satisfies Partial<SimpParams3D>
+/** Smallest printable strut x 1.2: the skeletal filter never shrinks below this cone radius. */
+export const skeletalMinFilterMm3D = 2.4
+
+/** Skeletal cone-filter radius in cells (`rmin`): 1.55 cells, floored at 2.4 mm on fine grids.
+ * Grids with fewer than 40 cells along the longest span (the Fast tiers) use 2 cells:
+ * there a one-cell member is a diagonal chain of edge-connected bricks that the SDF
+ * cannot keep connected, and its links flip at high beta. */
+export function skeletalFilterRadius3D(grid: Grid3D) {
+  const cells = Math.max(grid.nelx, grid.nely, grid.nelz) < 40 ? 2 : skeletalParams3D.rmin
+  return Math.max(cells, skeletalMinFilterMm3D / Math.min(...cellSize(grid)))
+}
 
 const defaultSize3D = { widthMm: 120, heightMm: 60, depthMm: 40 }
 
@@ -60,17 +80,50 @@ export function presetGrid3D(resolution: readonly [number, number, number]): Gri
 }
 
 const engineeringResolutions3D = {
-  droneFrame: [[30, 8, 30], [42, 12, 42], [52, 16, 52], [62, 18, 62]],
-  suspensionUpright: [[20, 28, 12], [30, 42, 16], [40, 54, 20], [46, 62, 24]],
-  aeroBracket: [[24, 18, 16], [36, 26, 22], [46, 32, 28], [56, 38, 34]],
+  droneFrame: [[32, 8, 32], [48, 16, 48], [64, 16, 64], [72, 24, 72]],
+  suspensionUpright: [[24, 32, 16], [32, 48, 16], [40, 56, 24], [56, 72, 24]],
+  aeroBracket: [[32, 24, 24], [40, 32, 24], [56, 40, 32], [72, 48, 48]],
 } as const
+
+/** Opt-in Studio tiers (about 220k-400k bricks, nested 2:1 down to the Fast tier). */
+export const studioResolutions3D = {
+  generic: [128, 64, 40],
+  droneFrame: [112, 32, 112],
+  suspensionUpright: [72, 96, 32],
+  aeroBracket: [96, 64, 64],
+} as const
+
+function structuredTier3D(id: Preset3D, resolution: number): readonly [number, number, number] {
+  const engineering = isEngineeringPreset3D(id)
+  if (resolution === studioTier3D) return studioResolutions3D[engineering ? id : 'generic']
+  const tiers = engineering ? engineeringResolutions3D[id] : resolutions3D
+  return tiers[resolution] ?? tiers[0]
+}
+
+/** The Studio grid at the preset's natural size. */
+export function presetStudioGrid3D(id: Preset3D, size = presetSize3D(id)): Grid3D {
+  return resolvePresetGrid3D(id, studioTier3D, false, size).grid
+}
+
+/** Grid-sequencing stage for Ultra and Studio: the 2:1 coarsened grid for the first
+ * iterations. Returns undefined when a count is odd or the coarse grid would be tiny. */
+export function presetCoarseSequencingGrid3D(_id: Preset3D, grid: Grid3D, iterations = 40): SimpParams3D['sequencing'] {
+  const counts = [grid.nelx, grid.nely, grid.nelz]
+  if (elementCount(grid) < 90_000 || counts.some(n => n % 2 || n < 8)) return undefined
+  return { coarseGrid: [grid.nelx / 2, grid.nely / 2, grid.nelz / 2], iterations }
+}
+
+/** Number of load cases a preset defines (new user cases continue after it). */
+export function presetLoadCaseCount3D(id: Preset3D) {
+  return { droneFrame: 6, aeroBracket: 6, suspensionUpright: 3 }[id as EngineeringPreset3D] ?? 1
+}
 
 export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)) {
   const engineering = isEngineeringPreset3D(id)
-  const tiers = adaptive ? (engineering ? adaptiveEngineeringResolutions3D : adaptiveResolutions3D)
-    : engineering ? engineeringResolutions3D[id] : resolutions3D
-  const tier = tiers[resolution] ?? tiers[0]
-  const reference = adaptive ? adaptivePresetGrid3D(resolution, size) : { ...size, nelx: tier[0], nely: tier[1], nelz: tier[2] }
+  const level = adaptive ? Math.min(resolution, 3) : resolution
+  const tiers = adaptive ? (engineering ? adaptiveEngineeringResolutions3D : adaptiveResolutions3D) : undefined
+  const tier = tiers ? tiers[level] ?? tiers[0] : structuredTier3D(id, level)
+  const reference = adaptive ? adaptivePresetGrid3D(level, size) : { ...size, nelx: tier[0], nely: tier[1], nelz: tier[2] }
   const pitch = cellSize(reference)
   const useReference = Math.max(...pitch) / Math.min(...pitch) <= 3
     && elementCount(reference) <= tier[0] * tier[1] * tier[2]
@@ -234,40 +287,65 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
 function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
   const hardware = presetHardware3D(id, grid)
   const supportRegions: SupportRegion3D[] = []
-  const first: LoadRegion3D[] = [], second: LoadRegion3D[] = [], third: LoadRegion3D[] = []
+  const cases: LoadRegion3D[][] = []
+  const loadCase = () => {
+    const loads: LoadRegion3D[] = []
+    cases.push(loads)
+    return loads
+  }
 
   if (id === 'droneFrame') {
-    hardware.box([82, 46, 82], [138, 64, 138], 'solid')
-    // Reserve room below the flight stack and four open service bays
-    // between adjacent motors. Lift loads travel around these clearances.
-    hardware.drill({ axis: 1, center: [110, 0, 110], radius: 34, start: -2, end: 42 })
-    for (const [x, z] of [[47, 110], [173, 110], [110, 47], [110, 173]]) {
-      hardware.drill({ axis: 1, center: [x, 0, z], radius: 24, start: -2, end: 66 })
+    // 14 analytical features: stack plate, wiring clearance, four service bays,
+    // four motor rings and four motor bores.
+    // Thin flight-stack plate on top with a central wiring clearance. The space
+    // below the plate stays open, so the arms can root at full depth.
+    hardware.box([84, 56, 84], [136, 64, 136], 'solid')
+    hardware.drill({ axis: 1, center: [110, 0, 110], radius: 14, start: -2, end: 66 })
+    // Four large service bays centred beyond the domain edges carve the box into
+    // a tapered X. Each arm is 54 mm wide at the motor and widens towards the hub.
+    for (const [x, z] of [[110, -40], [110, 260], [-40, 110], [260, 110]]) {
+      hardware.drill({ axis: 1, center: [x, 0, z], radius: 79, start: -2, end: 66 })
     }
     supportRegions.push({ id: 'stack', kind: 'fixed',
-      target: hardware.face(1, [110, 64, 110], 64, 1, ([x, , z]) => Math.max(Math.abs(x - 110), Math.abs(z - 110)) <= 28) })
+      target: hardware.face(1, [110, 64, 110], 64, 1, ([x, , z]) => Math.max(Math.abs(x - 110), Math.abs(z - 110)) <= 26) })
 
     const motors = [32, 188].flatMap(x => [32, 188].map(z =>
-      ({ axis: 1, center: [x, 9, z], radius: 9, start: 0, end: 18 }) satisfies Ring3D))
+      ({ axis: 1, center: [x, 56, z], radius: 7.5, start: 48, end: 64 }) satisfies Ring3D))
+    const [hover, roll, pitch, sideX, sideZ, landing] = Array.from({ length: 6 }, loadCase)
     motors.forEach((motor, i) => {
-      hardware.ring(motor, 18)
+      hardware.ring(motor, 14)
       hardware.drill({ ...motor, start: -2, end: 66 })
-      const target = hardware.pad(motor, 18, -1)
-      const roll = i < 2 ? 1 : -1, pitch = i % 2 === 0 ? 1 : -1
-      // Yaw is an axial vector. Counter-rotation and lift share the same
-      // mirror parity, while roll and pitch reverse under one reflection.
-      first.push({ id: `motor-${i + 1}-lift`, kind: 'force', target, vector: [0, 25, 0] },
-        { id: `motor-${i + 1}-yaw`, kind: 'torque', target, axis: 'y', momentNm: 0.32 * roll * pitch })
-      second.push({ id: `motor-${i + 1}-roll`, kind: 'force', target, vector: [0, 18 * roll, 0] })
-      third.push({ id: `motor-${i + 1}-pitch`, kind: 'force', target, vector: [0, 18 * pitch, 0] })
+      // Motors mount on the top face. Landing legs plug into the motor-pod bores.
+      const mount = hardware.pad(motor, 14, 1), leg = hardware.bore([motor])
+      const left = i < 2 ? 1 : -1, front = i % 2 === 0 ? 1 : -1
+      const name = `motor-${i + 1}`
+      // Mirror parity under x -> W - x and z -> D - z. Lift, landing and the in-plane
+      // side loads map onto themselves or onto their negatives, which leaves |sigma|
+      // unchanged. Yaw is an axial vector: a reflection reverses it, and the mirrored
+      // motor spins the other way, so counter-rotation keeps the hover case invariant.
+      // Roll and pitch reverse under one reflection only.
+      hover.push({ id: `${name}-lift`, kind: 'force', target: mount, vector: [0, 25, 0] },
+        { id: `${name}-yaw`, kind: 'torque', target: mount, axis: 'y', momentNm: 0.32 * left * front })
+      roll.push({ id: `${name}-roll`, kind: 'force', target: mount, vector: [0, 18 * left, 0] })
+      pitch.push({ id: `${name}-pitch`, kind: 'force', target: mount, vector: [0, 18 * front, 0] })
+      sideX.push({ id: `${name}-side-x`, kind: 'force', target: mount, vector: [15, 0, 0] })
+      sideZ.push({ id: `${name}-side-z`, kind: 'force', target: mount, vector: [0, 0, 15] })
+      // Splayed legs push up and towards the hub on touchdown.
+      landing.push({ id: `${name}-landing`, kind: 'force', target: leg, vector: [8 * left, 30, 8 * front] })
     })
   } else if (id === 'suspensionUpright') {
+    // 14 analytical features: hub, two ball joints, steering arm and two caliper
+    // lugs (ring and bore each), plus two tool-access bores.
     const bore = (x: number, y: number, radius: number, halfLength: number): Ring3D =>
       ({ axis: 2, center: [x, y, 24], radius, start: 24 - halfLength, end: 24 + halfLength })
     const hub = bore(51, 75, 18, 19)
     const upper = bore(36, 135, 6, 12), lower = bore(71, 16, 6, 12)
     const steering = bore(94, 77, 5.5, 10)
-    for (const [feature, radius] of [[hub, 26], [upper, 12], [lower, 12], [steering, 10]] as const) {
+    // Axial brake-caliper lugs (M8) behind the hub, 46 mm apart along the disc tangent.
+    const calipers = [bore(12, 52, 4.25, 9), bore(12, 98, 4.25, 9)]
+    // An 8 mm bearing-seat wall and slim 5 mm lug walls leave most of the 14 % budget to the design.
+    for (const [feature, radius] of [[hub, 26], [upper, 11], [lower, 11], [steering, 9.5],
+      [calipers[0], 8], [calipers[1], 8]] as const) {
       hardware.ring(feature, radius)
       hardware.drill({ ...feature, start: -2, end: 50 })
     }
@@ -278,12 +356,19 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
     supportRegions.push({ id: 'upper-ball-joint', kind: 'fixed', target: hardware.bore([upper]) },
       { id: 'lower-ball-joint', kind: 'pin', restraint: 'xyz', target: hardware.bore([lower]) })
     const target = hardware.bore([hub])
-    first.push({ id: 'bump', kind: 'bearing', target, vector: [0, 1800, 0] },
-      { id: 'cornering', kind: 'force', target, vector: [0, 0, 1200] })
-    second.push({ id: 'braking', kind: 'bearing', target, vector: [-1500, 0, 0] },
-      { id: 'braking-moment', kind: 'torque', target, axis: 'bore', momentNm: 180 },
+    // Bump and braking are mirror-symmetric about the mid-plane z = 24. Cornering
+    // (lateral force plus the overturning moment about x) is antisymmetric, so
+    // its mirror image is its negative and the stress envelope stays symmetric.
+    loadCase().push({ id: 'bump', kind: 'bearing', target, vector: [0, 1800, 0] })
+    loadCase().push({ id: 'braking', kind: 'bearing', target, vector: [-1500, 0, 0] },
+      ...calipers.map((lug, i) => ({ id: `caliper-${i + 1}`, kind: 'bearing', target: hardware.bore([lug]),
+        vector: [0, 900, 0] }) satisfies LoadRegion3D),
       { id: 'steering', kind: 'bearing', target: hardware.bore([steering]), vector: [0, -450, 0] })
+    loadCase().push({ id: 'cornering', kind: 'force', target, vector: [0, 0, 1200] },
+      { id: 'overturning', kind: 'torque', target, axis: 'x', momentNm: -150 })
   } else {
+    // 16 analytical features: four bolt bosses (ring, bore, socket clearance),
+    // two clevis ears, the clevis bore and the slot between the ears.
     const bosses = [19, 121].flatMap(x => [17, 75].map(z =>
       ({ axis: 1, center: [x, 8, z], radius: 6.5, start: 0, end: 16 }) satisfies Ring3D))
     for (const boss of bosses) {
@@ -301,18 +386,32 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
     hardware.ring(rear, 18)
     hardware.drill({ ...front, start: -2, end: 94 })
     hardware.box([-2, 57, 36], [142, 98, 56], 'void')
-    for (const [name, feature, lateral] of [['front', front, -48], ['rear', rear, 48]] as const) {
+    // GE bracket challenge load set scaled by 1 lbf -> 0.0125 N and 1 in -> 19.8 mm:
+    // vertical 8000 lbf, horizontal 8500 lbf and 9500 lbf at 42 deg from vertical. The
+    // torsion is an opposing vertical couple on the two ears (65 N x 38 mm = 2.5 Nm),
+    // twice the scaled 5000 lbf in, which splits the legs into crossed slender members.
+    // A bearing load presses on the half of the bore facing its direction, so a
+    // reversed bearing load is not the negated case. Horizontal and 42 deg pulls
+    // therefore come as explicit +x / -x pairs. The couple is a linear pin force,
+    // and its mirror image is its negative. The stress envelope is exactly XZ-symmetric.
+    const angle = 42 * Math.PI / 180
+    const [vertical, ...pulls] = Array.from({ length: 5 }, loadCase)
+    const torsion = loadCase()
+    for (const [name, feature, side] of [['front', front, 1], ['rear', rear, -1]] as const) {
       const target = hardware.bore([feature])
-      first.push({ id: `pull-${name}`, kind: 'bearing', target, vector: [0, 50, 0] })
-      second.push({ id: `pull-right-${name}`, kind: 'bearing', target, vector: [32, 40, 0] },
-        { id: `lateral-right-${name}`, kind: 'force', target, vector: [0, 0, lateral] })
-      third.push({ id: `pull-left-${name}`, kind: 'bearing', target, vector: [-32, 40, 0] },
-        { id: `lateral-left-${name}`, kind: 'force', target, vector: [0, 0, lateral] })
+      vertical.push({ id: `vertical-${name}`, kind: 'bearing', target, vector: [0, 50, 0] })
+      for (const [sign, cases] of [[1, pulls.slice(0, 2)], [-1, pulls.slice(2)]] as const) {
+        const direction = sign > 0 ? 'right' : 'left'
+        cases[0].push({ id: `horizontal-${direction}-${name}`, kind: 'bearing', target, vector: [53.125 * sign, 0, 0] })
+        cases[1].push({ id: `angled-${direction}-${name}`, kind: 'bearing', target,
+          vector: [59.375 * Math.sin(angle) * sign, 59.375 * Math.cos(angle), 0] })
+      }
+      torsion.push({ id: `torsion-${name}`, kind: 'force', target, vector: [0, 65 * side, 0] })
     }
   }
 
   return { passive: hardware.passive, analyticalFeatures: hardware.analyticalFeatures, supports: [], supportRegions,
-    loadCases: [first, second, third].filter(loads => loads.length).map((loads, i) => ({ id: `case-${i + 1}`, forces: [], loads })) }
+    loadCases: cases.map((loads, i) => ({ id: `case-${i + 1}`, forces: [], loads })) }
 }
 
 export function makePreset3D(

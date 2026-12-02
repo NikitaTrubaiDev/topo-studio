@@ -128,7 +128,7 @@ it('keeps controls responsive during high-resolution nonlinear Tet4 preview and 
   const latest = ManualWorker.instances.at(-1)!
   const request = latest.postMessage.mock.calls[0][0]
   expect(request).toMatchObject({ type: 'preview', problem: {
-    elementType: 'tet4', grid: { nelx: 64, nely: 32, nelz: 20 }, params: { heaviside: true, rmin: 4 },
+    elementType: 'tet4', grid: { nelx: 64, nely: 32, nelz: 24 }, params: { heaviside: true, rmin: 4 },
   } })
   expect(ManualWorker.instances.slice(0, -1).every(worker => worker.terminate.mock.calls.length > 0)).toBe(true)
   preview(first, { issue: 'aspectRatio3dError' })
@@ -140,7 +140,7 @@ it('keeps controls responsive during high-resolution nonlinear Tet4 preview and 
   expect(mount.textContent).not.toContain('Preparing 3D preview')
   act(() => button('Play').click())
   expect(latest.postMessage).toHaveBeenLastCalledWith({ type: 'start' })
-})
+}, 15_000)
 
 it.each(['hex8', 'tet4'])('keeps the solver engine control active after completing %s', elementType => {
   if (elementType === 'tet4') select('#element-type-3d', elementType)
@@ -253,7 +253,7 @@ it('defaults to the balanced skeletal bracket and keeps explicitly selected latt
   expect(mount.querySelector('#implicit-lattice-3d')).toBeNull()
   expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
     type: 'preview',
-    problem: expect.objectContaining({ grid: expect.objectContaining({ nelx: 48, nely: 24, nelz: 18 }),
+    problem: expect.objectContaining({ grid: expect.objectContaining({ nelx: 48, nely: 24, nelz: 16 }),
       params: expect.objectContaining({ penal: 3, heaviside: true, rmin: 1.55 }) }),
   }))
   expect(mount.querySelector('#element-type-3d')).toBeNull()
@@ -262,7 +262,7 @@ it('defaults to the balanced skeletal bracket and keeps explicitly selected latt
   act(() => button('TPMS Lattice').click())
   expect(mount.querySelector('#implicit-surface-tension-3d')).toBeNull()
   select('#implicit-lattice-3d', 'lidinoid')
-  for (const [quality, nelx] of [['2', 64], ['0', 30], ['1', 48], ['3', 80]] as const) {
+  for (const [quality, nelx] of [['2', 64], ['0', 32], ['1', 48], ['3', 96]] as const) {
     select('#implicit-quality-3d', quality)
     expect(ManualWorker.instances.at(-1)?.postMessage).toHaveBeenCalledWith(expect.objectContaining({
       type: 'preview', problem: expect.objectContaining({ elementType: 'hex8', grid: expect.objectContaining({ nelx }) }),

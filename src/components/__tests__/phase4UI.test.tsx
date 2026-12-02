@@ -78,7 +78,7 @@ it('shows the physical filter radius and adapts stretched cells before running',
   const width = mount.querySelector<HTMLInputElement>('#widthMm-3d')!
   const play = mount.querySelector<HTMLButtonElement>('button.play')!
   const step = Array.from(mount.querySelectorAll<HTMLButtonElement>('.transport button')).find(button => button.textContent?.includes('Step'))!
-  expect(mount.querySelector('#rmin-3d')?.getAttribute('aria-valuetext')).toBe('4 mm')
+  expect(mount.querySelector('#rmin-3d')?.getAttribute('aria-valuetext')).toBe('4.5 mm')
   expect(document.getElementById(width.getAttribute('aria-describedby')!)?.textContent).toContain('4:1')
   expect(play.disabled || step.disabled).toBe(false)
   act(() => {
@@ -149,12 +149,12 @@ it.each(languages)('shows the three element modes, the high resolution, and mesh
   const type = mount.querySelector<HTMLSelectElement>('#element-type-3d')!
   const resolution = mount.querySelector<HTMLSelectElement>('#resolution-3d')!
   expect(Array.from(type.options, option => option.textContent)).toEqual([dictionary.hex8Elements3d, dictionary.tet4Elements3d, dictionary.adaptiveTet4Elements3d])
-  expect(Array.from(resolution.options, option => option.textContent?.endsWith('64 × 32 × 20'))).toContain(true)
+  expect(Array.from(resolution.options, option => option.textContent?.endsWith('64 × 32 × 24'))).toContain(true)
   choose(resolution, '2')
   const count = () => mount.querySelector('.telemetry dd')?.textContent?.replace(/[^\d]/g, '')
-  expect(count()).toBe('40960')
+  expect(count()).toBe('49152')
   choose(type, 'tet4')
-  expect(count()).toBe('204800')
+  expect(count()).toBe('245760')
   const labels = Array.from(mount.querySelectorAll('label, button'), element => element.textContent)
   expect(labels).toContain(dictionary.meshWireframe3d)
   expect(labels).toContain(dictionary.femMesh3d)

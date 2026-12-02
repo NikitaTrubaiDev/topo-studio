@@ -70,7 +70,7 @@ it.each(['boltBracket3d', 'droneFrame', 'aeroBracket', 'suspensionUpright'] as c
           }
         }
       }
-      expect(checkedBores).toBe(preset === 'aeroBracket' ? 5 : 4)
+      expect(checkedBores).toBe(preset === 'aeroBracket' ? 5 : preset === 'suspensionUpright' ? 6 : 4)
     }
   }, 30_000)
 

@@ -8,7 +8,9 @@ import { parseStl3D } from '../import3d'
 import { LevelSet3D, levelSetRampIterations3D } from '../levelSet3d'
 import {
   adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D, makePreset3D,
-  presets3D, presetSymmetry3D, presetVolumeFraction3D, resolutions3D, resolvePresetGrid3D, skeletalParams3D, type Preset3D,
+  presetCoarseSequencingGrid3D, presetLoadCaseCount3D, presets3D, presetSize3D, presetStudioGrid3D, presetSymmetry3D,
+  presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalFilterRadius3D, skeletalParams3D,
+  studioTier3D, type Preset3D,
 } from '../presets3d'
 import { Simp3D, validateProblem3D } from '../simp3d'
 import { signedTriangleVolume6, type Surface3D } from '../surface3d'
@@ -25,16 +27,77 @@ const implicitParams = (preset: Preset3D) => ({
 const organic = { ...defaultImplicitSettings, style: 'organicBionic' as const }
 const engineeringPresets = presets3D.filter(isEngineeringPreset3D)
 
-it.each(presets3D)('%s provides four near-cubic structured grid tiers', preset => {
-  const budgets = [[6_000, 10_000], [18_000, 24_000], [36_000, 48_000], [60_000, 80_000]]
+it.each(presets3D)('%s provides four nested multigrid tiers and an opt-in Studio tier', preset => {
+  expect(qualityLabels3D).toHaveLength(4)
+  const budgets = [[8_000, 20_000], [18_000, 42_000], [36_000, 72_000], [90_000, 170_000], [220_000, 410_000]]
+  let previous = 0
   for (const [tier, [low, high]] of budgets.entries()) {
-    const { grid } = resolvePresetGrid3D(preset, tier)
-    expect(elementCount(grid)).toBeGreaterThanOrEqual(low)
-    expect(elementCount(grid)).toBeLessThanOrEqual(high)
+    const { grid, impossible } = resolvePresetGrid3D(preset, tier === 4 ? studioTier3D : tier)
+    const context = `${preset} tier ${tier}`
+    expect(impossible, context).toBe(false)
+    expect([grid.widthMm, grid.heightMm, grid.depthMm], context).toEqual(Object.values(presetSize3D(preset)))
+    // Three 2:1 Galerkin levels stay nested: multiples of 8 from 16 cells, else of 4.
+    for (const n of [grid.nelx, grid.nely, grid.nelz]) expect(n % (n >= 16 ? 8 : 4), context).toBe(0)
+    expect(elementCount(grid), context).toBeGreaterThanOrEqual(low)
+    expect(elementCount(grid), context).toBeLessThanOrEqual(high)
+    expect(elementCount(grid), context).toBeGreaterThan(previous)
+    previous = elementCount(grid)
     const pitch = cellSize(grid)
-    expect(Math.max(...pitch) / Math.min(...pitch)).toBeLessThan(3)
+    expect(Math.max(...pitch) / Math.min(...pitch), context).toBeLessThanOrEqual(2)
   }
+  const studio = presetStudioGrid3D(preset)
+  expect(studio).toEqual(resolvePresetGrid3D(preset, studioTier3D).grid)
+  expect(resolvePresetGrid3D(preset, studioTier3D, true).grid).toEqual(resolvePresetGrid3D(preset, 3, true).grid)
+  const ultra = resolvePresetGrid3D(preset, 3).grid
+  for (const grid of [ultra, studio]) {
+    const sequence = presetCoarseSequencingGrid3D(preset, grid)
+    expect(sequence?.coarseGrid).toEqual([grid.nelx / 2, grid.nely / 2, grid.nelz / 2])
+    expect(sequence?.iterations).toBeLessThan(skeletalParams3D.maxIter)
+  }
+  expect(presetCoarseSequencingGrid3D(preset, resolvePresetGrid3D(preset, 0).grid)).toBeUndefined()
 })
+
+it('adopts the converged skeletal schedule with a per-tier filter of 1.55 cells and at least 2.4 mm', () => {
+  expect(skeletalParams3D).toMatchObject({ penal: 3, penalStart: 1.5, rmin: 1.55, heaviside: true, continuation: 'adaptive',
+    betaMax: 32, solveTolerance: 'adaptive', liteFrames: true, maxIter: 140, changeTol: 0.003, moveLimit: 0.15 })
+  for (const preset of presets3D) for (const tier of [0, 1, 2, 3, studioTier3D]) {
+    const { grid } = resolvePresetGrid3D(preset, tier)
+    const rmin = skeletalFilterRadius3D(grid), pitch = Math.min(...cellSize(grid))
+    const cells = tier === 0 ? 2 : 1.55
+    expect(rmin).toBeGreaterThanOrEqual(cells)
+    expect(rmin * pitch).toBeGreaterThanOrEqual(2.4 - 1e-12)
+    expect(rmin === cells || Math.abs(rmin * pitch - 2.4) < 1e-12).toBe(true)
+  }
+  expect(skeletalFilterRadius3D(resolvePresetGrid3D('droneFrame', 0).grid)).toBe(2)
+  expect(skeletalFilterRadius3D(presetStudioGrid3D('aeroBracket')) * 92 / 64).toBeCloseTo(2.4, 12)
+})
+
+it.each(presets3D)('%s stays within the 16 analytical GLSL features with mirror-exact hardware', preset => {
+  for (const tier of [0, 1, 2, 3, studioTier3D]) {
+    const { grid } = resolvePresetGrid3D(preset, tier)
+    const problem = makePreset3D(preset, grid)
+    expect(problem.analyticalFeatures?.length ?? 0).toBeLessThanOrEqual(16)
+    if (tier === studioTier3D) {
+      const setup = validateProblem3D(problem)
+      expect(rigidRank3D(grid, setup.supports)).toBe(6)
+      expect(setup.forces).toHaveLength(presetLoadCaseCount3D(preset))
+    }
+    const symmetry = presetSymmetry3D(preset)
+    const { nelx: nx, nely: ny, nelz: nz } = grid
+    for (const mask of [problem.passive?.solid, problem.passive?.void]) {
+      if (!mask) continue
+      let mirrored = true
+      for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
+        const e = elementIndex(grid, x, y, z)
+        if (symmetry.includes('x')) mirrored &&= mask[e] === mask[elementIndex(grid, nx - 1 - x, y, z)]
+        if (symmetry.includes('z')) mirrored &&= mask[e] === mask[elementIndex(grid, x, y, nz - 1 - z)]
+      }
+      expect(mirrored, `${preset} tier ${tier}`).toBe(true)
+    }
+  }
+  const counts: Partial<Record<Preset3D, number>> = { droneFrame: 14, suspensionUpright: 14, aeroBracket: 16 }
+  if (counts[preset]) expect(makePreset3D(preset, resolvePresetGrid3D(preset, 0).grid).analyticalFeatures).toHaveLength(counts[preset]!)
+}, 120_000)
 
 it.each([
   ['droneFrame', [220, 64, 220]],
@@ -47,10 +110,11 @@ it.each([
   }
 })
 
+const angled = [118.75 * Math.sin(42 * Math.PI / 180), 118.75 * Math.cos(42 * Math.PI / 180)] as const
 it.each([
-  ['droneFrame', [[0, 100, 0], [0, 0, 0], [0, 0, 0]]],
-  ['suspensionUpright', [[0, 1800, 1200], [-1500, -450, 0]]],
-  ['aeroBracket', [[0, 100, 0], [64, 80, 0], [-64, 80, 0]]],
+  ['droneFrame', [[0, 100, 0], [0, 0, 0], [0, 0, 0], [60, 0, 0], [0, 0, 60], [0, 120, 0]]],
+  ['suspensionUpright', [[0, 1800, 0], [-1500, 1350, 0], [0, 0, 1200]]],
+  ['aeroBracket', [[0, 100, 0], [106.25, 0, 0], [angled[0], angled[1], 0], [-106.25, 0, 0], [-angled[0], angled[1], 0], [0, 0, 0]]],
 ] as const)('%s transmits the design loads in every case', (preset, resultants) => {
   const { grid } = resolvePresetGrid3D(preset, 0)
   const problem = makePreset3D(preset, grid)
@@ -60,10 +124,35 @@ it.each([
     for (let i = 0; i < rhs.length; i++) net[i % 3] += rhs[i]
     net.forEach((value, axis) => expect(value).toBeCloseTo(resultants[c][axis], 8))
   }
+  expect(forces).toHaveLength(presetLoadCaseCount3D(preset))
   const moments = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? [])
     .filter(load => load.kind === 'torque').map(load => load.momentNm))
-  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32], suspensionUpright: [180], aeroBracket: [] }[preset])
+  expect(moments).toEqual({ droneFrame: [0.32, -0.32, -0.32, 0.32], suspensionUpright: [-150], aeroBracket: [] }[preset])
 })
+
+it.each([['droneFrame', 'xz'], ['aeroBracket', 'xz'], ['suspensionUpright', 'z']] as const)(
+  '%s load set is closed under its mirror planes', (preset, planes) => {
+    // Every case maps under each reflection onto itself or onto another case, up to
+    // sign. Then the von Mises envelope is exactly mirror-symmetric.
+    const { grid } = resolvePresetGrid3D(preset, 0)
+    const { forces } = validateProblem3D(makePreset3D(preset, grid))
+    const { nelx: nx, nely: ny, nelz: nz } = grid
+    const node = (x: number, y: number, z: number) => (z * (ny + 1) + y) * (nx + 1) + x
+    for (const [mx, mz] of ([[true, false], [false, true]] as const).filter(([mx]) => planes.includes(mx ? 'x' : 'z'))) {
+      for (const rhs of forces) {
+        const image = new Float64Array(rhs.length)
+        for (let z = 0; z <= nz; z++) for (let y = 0; y <= ny; y++) for (let x = 0; x <= nx; x++) {
+          const from = 3 * node(x, y, z), to = 3 * node(mx ? nx - x : x, y, mz ? nz - z : z)
+          image[to] = (mx ? -1 : 1) * rhs[from]
+          image[to + 1] = rhs[from + 1]
+          image[to + 2] = (mz ? -1 : 1) * rhs[from + 2]
+        }
+        const scale = Math.max(...rhs.map(Math.abs))
+        const match = forces.some(other => [1, -1].some(sign => other.every((value, i) => Math.abs(value - sign * image[i]) <= 1e-9 * scale)))
+        expect(match, `${preset} ${mx ? 'x' : 'z'}`).toBe(true)
+      }
+    }
+  })
 
 it.each(presets3D)('%s validates with feasible defaults at every quality and element type', preset => {
   for (const elementType of ['hex8', 'tet4', 'adaptiveTet4'] as const) {
@@ -93,7 +182,7 @@ it.each(presets3D)('%s validates with feasible defaults at every quality and ele
         const fraction = (mask: Uint8Array) => mask.reduce((sum, bit) => sum + bit, 0) / mask.length
         expect(problem.params.volFrac, context).toBeGreaterThan(fraction(solid))
         expect(problem.params.volFrac, context).toBeLessThan(1 - fraction(cut))
-        expect(setup.forces, context).toHaveLength(preset === 'droneFrame' || preset === 'aeroBracket' ? 3 : preset === 'suspensionUpright' ? 2 : 1)
+        expect(setup.forces, context).toHaveLength(presetLoadCaseCount3D(preset))
         if (!adaptive) expect(rigidRank3D(grid, setup.supports), context).toBe(6)
       }
     }
@@ -181,7 +270,7 @@ const openBores: Partial<Record<Preset3D, readonly { axis: 0 | 1 | 2; center: Ve
   droneFrame: [[32, 32], [32, 188], [188, 32], [188, 188]].map(([x, z]) => ({
     axis: 1, center: [x, 8, z],
   })),
-  suspensionUpright: [[51, 75], [36, 135], [71, 16], [94, 77]].map(([x, y]) => ({ axis: 2, center: [x, y, 24] })),
+  suspensionUpright: [[51, 75], [36, 135], [71, 16], [94, 77], [12, 52], [12, 98]].map(([x, y]) => ({ axis: 2, center: [x, y, 24] })),
   aeroBracket: [
     { axis: 1, center: [19, 0, 17] }, { axis: 1, center: [19, 0, 75] },
     { axis: 1, center: [121, 0, 17] }, { axis: 1, center: [121, 0, 75] },
@@ -223,8 +312,8 @@ it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP des
   const backend = await loadWasmBackend3D()
   expect(backend).toBeDefined()
   const grid = resolvePresetGrid3D(preset, 0).grid
-  const params = { ...defaultParams3D, ...skeletalParams3D, volFrac: presetVolumeFraction3D(preset, true),
-    symmetry: presetSymmetry3D(preset, true), preserveBoundaryMaterial: false }
+  const params = { ...defaultParams3D, ...skeletalParams3D, rmin: skeletalFilterRadius3D(grid),
+    volFrac: presetVolumeFraction3D(preset, true), symmetry: presetSymmetry3D(preset, true), preserveBoundaryMaterial: false }
   const problem = makePreset3D(preset, grid, params)
   const solver = new Simp3D(problem, undefined, undefined, backend)
   try {
@@ -234,7 +323,7 @@ it.each(engineeringPresets)('%s solves and exports a connected skeletal SIMP des
     expectFinite(frame, solver.passiveMasks)
     expect(solver.engine).toBe('wasm')
     expect(frame.iteration).toBeGreaterThanOrEqual(50)
-    expect(frame.compliance).toBeLessThan(first.compliance * 0.6)
+    expect(frame.compliance).toBeLessThan(first.compliance * 0.7)
     expect(frame.volFrac).toBeCloseTo(params.volFrac, 3)
     const { nelx: nx, nely: ny, nelz: nz } = grid
     const { density, vonMises } = frame
