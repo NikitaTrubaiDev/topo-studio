@@ -7,7 +7,7 @@ import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D }
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import type { VerificationResult3D } from '../solver3d/verify3d'
 import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from '../solver3d/implicitSdf'
-import type { ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
+import type { ImplicitExportFormat, ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
 import type { LevelSetSettings3D, LevelSetSnapshot3D } from '../solver3d/levelSet3d'
 
 export type TimedSnapshot3D = Snapshot3D & Partial<Pick<LevelSetSnapshot3D, 'phi' | 'targetVolFrac' | 'lambda'>> & {
@@ -73,6 +73,8 @@ export type FemEvent3D = FemGeometry3D & { ghost?: FemGeometry3D }
 export type ImplicitFieldRequest3D = { type: 'implicit-field'; input: ImplicitFieldInput }
 export type ImplicitExportRequest3D = ({
   type: 'implicit-export'
+  /** Serialize only these formats. Defaults to STL, OBJ and 3MF. */
+  formats?: readonly ImplicitExportFormat[]
 } | {
   type: 'implicit-mesh'
   sectionMax?: Point3

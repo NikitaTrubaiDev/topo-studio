@@ -54,9 +54,25 @@ export interface SimpParams3D {
   liteFrames?: boolean
   /** Optional local volume constraint for bone branching. */
   branching?: { radiusMm: number; alphaMax: number; p?: number }
+  /** Optional von Mises stress constraint (Le et al. 2010). When set, the update
+   * is MMA with the global volume, the optional branching constraint and this one. */
+  stressConstraint?: StressConstraintParams3D
   symmetry?: Symmetry3D
   /** Preserve one layer of material at regional loads and supports. Defaults to true. */
   preserveBoundaryMaterial?: boolean
+}
+
+/** qp-relaxed, p-norm aggregated von Mises stress constraint `c σ_PN <= maxStressMPa`.
+ * The relaxed element stress is ρ^q σ(E0, u_e) at every QM6 corner (Hex8) or the
+ * constant-strain point (Tet4), over all load cases. Elements touching a support,
+ * a nodal load or a directional restraint are excluded (their peaks are singular). */
+export interface StressConstraintParams3D {
+  /** Allowable von Mises stress in MPa. */
+  maxStressMPa: number
+  /** p-norm aggregation exponent, 1 to 64. Defaults to 8. */
+  p?: number
+  /** Stress relaxation exponent, 0 < q <= 1. Defaults to 0.5. */
+  q?: number
 }
 
 export interface Support3D {

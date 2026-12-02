@@ -23,7 +23,7 @@ scope.onmessage = ({ data }: MessageEvent<SurfaceRequest3D | FemRequest3D | Impl
         const surface = extractImplicitSurface(data.field, data.settings, data.resolution, data.sectionMax)
         send({ type: data.type, surface }, [surface.vertices.buffer, surface.triangles.buffer])
       } else {
-        const result = prepareImplicitExport(data.field, data.settings, data.resolution)
+        const result = prepareImplicitExport(data.field, data.settings, data.resolution, data.formats)
         send({ type: data.type, result }, [result.stl, result.obj, result.threeMf].filter(buffer => buffer !== undefined))
       }
     } catch (error) {

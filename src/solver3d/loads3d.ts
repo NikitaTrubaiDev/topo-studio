@@ -449,7 +449,8 @@ export function gravityIntegration3D(problem: SimpProblem3D, voidMask: Uint8Arra
     }
   }
 
-  function addGradient(caseIndex: number, gradient: Float64Array, displacement: Float64Array) {
+  /** Adds factor * displacement^T df/drho_e. Compliance uses factor 2; an adjoint term uses 1. */
+  function addGradient(caseIndex: number, gradient: Float64Array, displacement: Float64Array, factor = 2) {
     const [ax, ay, az] = accelerations[caseIndex]
     if (!(ax || ay || az)) return
     for (let e = 0; e < masses.length; e++) {
@@ -459,7 +460,7 @@ export function gravityIntegration3D(problem: SimpProblem3D, voidMask: Uint8Arra
         const d = vertices[e * corners + j]
         work += ax * displacement[d] + ay * displacement[d + 1] + az * displacement[d + 2]
       }
-      gradient[e] += 2 * masses[e] * work
+      gradient[e] += factor * masses[e] * work
     }
   }
 

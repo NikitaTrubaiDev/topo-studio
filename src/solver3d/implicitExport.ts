@@ -121,12 +121,16 @@ function projectOntoZeroSet(vertices: Float64Array, evaluate: (x: number, y: num
   }
 }
 
+export const implicitExportFormats = ['stl', 'obj', 'threeMf'] as const
+export type ImplicitExportFormat = typeof implicitExportFormats[number]
+
 export interface ImplicitExportResult {
   vertices: number
   triangles: number
   valid: SurfaceValidity3D
   /** Whether the export kept the Newton-projected vertices. */
   projected?: boolean
+  /** Undefined when the format was not requested or its precision is not valid. */
   stl: ArrayBuffer | undefined
   obj: ArrayBuffer | undefined
   threeMf: ArrayBuffer | undefined
@@ -163,11 +167,19 @@ export function prepareImplicitSurface(field: ImplicitField, settings: ImplicitS
   return { surface: base, valid: check(base.vertices), projected: false }
 }
 
+/** Serialize the export surface. `formats` (default: all three) selects which
+ * buffers are built; the others stay undefined, so a single-format export holds
+ * one serialized file in memory instead of three. The surface and its validity
+ * do not depend on `formats`, so every built buffer is byte-identical to the
+ * same buffer of a full export. */
 export function prepareImplicitExport(field: ImplicitField, settings: ImplicitSettings,
-  resolution: ImplicitExportResolution): ImplicitExportResult {
+  resolution: ImplicitExportResolution, formats: readonly ImplicitExportFormat[] = implicitExportFormats): ImplicitExportResult {
+  if (!formats.length || formats.some(format => !implicitExportFormats.includes(format))) {
+    throw new RangeError('Unsupported implicit export format')
+  }
   const { surface, valid, projected } = prepareImplicitSurface(field, settings, resolution)
-  const stl = valid.stl ? exportStl3D(surface, true) : undefined
-  const obj = valid.obj ? new TextEncoder().encode(exportObj3D(surface, true)).buffer : undefined
-  const threeMf = valid.obj ? export3mf3D(surface, true) : undefined
+  const stl = valid.stl && formats.includes('stl') ? exportStl3D(surface, true) : undefined
+  const obj = valid.obj && formats.includes('obj') ? new TextEncoder().encode(exportObj3D(surface, true)).buffer : undefined
+  const threeMf = valid.obj && formats.includes('threeMf') ? export3mf3D(surface, true) : undefined
   return { vertices: surface.vertices.length / 3, triangles: surface.triangles.length / 3, valid, projected, stl, obj, threeMf }
 }
