@@ -6,6 +6,7 @@ import { continueSimp3D, Simp3D, validateProblem3D } from '../solver3d/simp3d'
 import { SequencedSimp3D } from '../solver3d/sequencing3d'
 import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
 import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
+import { overhangStatus3D } from '../solver3d/overhang3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
 import { loadWasmBackend3D, type SolverEngine3D, type WasmBackend3D } from '../solver3d/wasmBackend'
 import { verifyDesign3D } from '../solver3d/verify3d'
@@ -75,8 +76,14 @@ function report(error: unknown, recoverable = false, requestId?: number) {
   } else send({ type: 'error', issue: 'workerError', ...recovery })
 }
 
+function levelSetProblem(next: SimpProblem3D) {
+  const { overhang: _overhang, ...params } = next.params
+  return { ...next, params }
+}
+
 function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D, levelSet?: LevelSetSettings3D) {
   reset()
+  if (levelSet) next = levelSetProblem(next)
   problem = next
   const { grid, params, passive, elementType = 'hex8' } = next
   let event: Preview3D
@@ -86,7 +93,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
       solver = organic
       event = { type: 'preview', requestId, phi: organic.initialPhi(), density: organic.initialDensity(), passive: organic.passiveMasks }
     } else if (elementType === 'adaptiveTet4') {
-      if (params.sequencing) throw new ProblemError3D('settings3dError')
+      if (params.sequencing || params.overhang !== undefined) throw new ProblemError3D('settings3dError')
       const mesh = generateAdaptiveMesh3D(next)
       problem = { ...next, mesh }
       try {
@@ -98,10 +105,12 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
         event = { type: 'preview', requestId, mesh, density, passive: { solid: masks.solid, void: masks.voidMask },
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
-    } else if (passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
+    } else if (params.overhang !== undefined || passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
       const fine = new Simp3D(next)
       if (!params.sequencing) solver = fine
-      event = { type: 'preview', requestId, density: fine.initialDensity(), passive: fine.passiveMasks }
+      const density = fine.initialDensity()
+      event = { type: 'preview', requestId, density, passive: fine.passiveMasks,
+        ...(params.overhang && { overhang: overhangStatus3D(grid, density, params.overhang, 0.5, fine.passiveMasks) }) }
     } else {
       // With zero prescribed solids, the exact initial field is constant on all allowed elements.
       const setup = validateProblem3D(next)
@@ -249,7 +258,7 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         break
       case 'init':
         reset()
-        problem = data.problem
+        problem = data.levelSet ? levelSetProblem(data.problem) : data.problem
         if (data.levelSet) solver = new LevelSet3D(problem, data.levelSet)
         else ensureSolver()
         break

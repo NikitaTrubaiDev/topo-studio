@@ -3,6 +3,7 @@ import { rigidComponents3D, rigidComponentsStable3D, supportDirections3D } from 
 import { tetVolumeFraction } from './elementT4'
 import { compileBoundaryRegions3D, gravityIntegration3D } from './loads3d'
 import { elementTopology3D } from './mesh3d'
+import { overhangStatus3D } from './overhang3d'
 import { Analysis3D, validateProblem3D } from './simp3d'
 import { cellSize, nodePosition, ProblemError3D, type SimpProblem3D, type Support3D } from './types3d'
 import type { WasmBackend3D } from './wasmBackend'
@@ -136,6 +137,7 @@ function externalLoadNodes3D(problem: SimpProblem3D, mesh: AdaptiveMesh3D | unde
  * island removal is an `attachment3dError`. */
 export function verifyDesign3D(problem: SimpProblem3D, density: Float64Array, threshold: number, backend?: WasmBackend3D) {
   const { grid, material, elementType = 'hex8' } = problem
+  if (problem.params.overhang !== undefined && elementType === 'adaptiveTet4') throw new ProblemError3D('settings3dError')
   const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
   const input = mesh ? { ...problem, mesh } : problem
   const setup = validateProblem3D(input)
@@ -273,7 +275,8 @@ export function verifyDesign3D(problem: SimpProblem3D, density: Float64Array, th
     return { density: binary, disconnectedRemoved, unstableRemoved, vonMises: analysis.vonMises,
       ...equilibrium, ...analysis.stressSummary(binary, voidMask), engine: analysis.engine,
       solidFraction: volume / (grid.widthMm * grid.heightMm * grid.depthMm),
-      mass: volume * material.densityKgM3 * 1e-6 }
+      mass: volume * material.densityKgM3 * 1e-6,
+      ...(problem.params.overhang && { overhang: overhangStatus3D(grid, binary, problem.params.overhang, 0.5, setup.brickMasks) }) }
   } finally {
     analysis.setBackend()
   }

@@ -1,5 +1,6 @@
 import type { Material, PassiveMasks } from '../solver/types'
 import type { AdaptiveMesh3D, AdaptiveOptions3D } from './adaptiveMesh3d'
+import type { OverhangStatus3D } from './overhang3d'
 
 export interface Grid3D {
   nelx: number
@@ -11,6 +12,9 @@ export interface Grid3D {
 }
 
 export type ElementType3D = 'hex8' | 'tet4' | 'adaptiveTet4'
+
+export const buildDirections3D = ['+Y', '-Y', '+X', '-X', '+Z', '-Z'] as const
+export type BuildDirection3D = typeof buildDirections3D[number]
 
 /** `xzDiag` is the 8-way square symmetry of the X-Z footprint (D4): both mirror planes plus
  * the x <-> z diagonal. It needs a square footprint and silently acts as `xz` otherwise. */
@@ -58,6 +62,8 @@ export interface SimpParams3D {
    * is MMA with the global volume, the optional branching constraint and this one. */
   stressConstraint?: StressConstraintParams3D
   symmetry?: Symmetry3D
+  /** 45° additive-manufacturing overhang filter (Langelaar 2017) with this build direction. Structured Hex8 only. */
+  overhang?: BuildDirection3D
   /** Preserve one layer of material at regional loads and supports. Defaults to true. */
   preserveBoundaryMaterial?: boolean
 }
@@ -200,6 +206,7 @@ export interface Snapshot3D {
   /** Present when the stress constraint is set. A lite frame that does not enforce it (warm-up or
    * unavailable) defers the measurement to its display frame, like the stress field. */
   stressConstraint?: StressConstraintStatus3D
+  overhang?: OverhangStatus3D
 }
 
 export const maxCellAspectRatio3D = 4

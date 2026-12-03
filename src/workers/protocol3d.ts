@@ -6,6 +6,7 @@ import type { SurfaceValidity3D } from '../solver3d/surfaceValidation3d'
 import type { ElementType3D, Grid3D, ProblemIssue3D, SimpProblem3D, Snapshot3D, StressConstraintParams3D } from '../solver3d/types3d'
 import type { SolverEngine3D } from '../solver3d/wasmBackend'
 import type { VerificationResult3D } from '../solver3d/verify3d'
+import type { OverhangStatus3D } from '../solver3d/overhang3d'
 import type { ImplicitField, ImplicitFieldInput, ImplicitSettings, Point3 } from '../solver3d/implicitSdf'
 import type { ImplicitExportFormat, ImplicitExportResolution, prepareImplicitExport } from '../solver3d/implicitExport'
 import type { LevelSetSettings3D, LevelSetSnapshot3D } from '../solver3d/levelSet3d'
@@ -45,6 +46,7 @@ export type Preview3D = {
   phi?: Float64Array
   passive?: PassiveMasks
   mesh?: AdaptiveMesh3D
+  overhang?: OverhangStatus3D
   issue?: WorkerIssue3D
 }
 

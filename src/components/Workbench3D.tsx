@@ -17,13 +17,15 @@ import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
 import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
+import { overhangAngles3D, overhangSymmetryConflict3D, type OverhangStatus3D } from '../solver3d/overhang3d'
 import { defaultAdaptiveOptions3D, type AdaptiveMesh3D, type AdaptiveOptions3D } from '../solver3d/adaptiveMesh3d'
 import { adaptiveResolutions3D, defaultLiquidVolume3D, defaultParams3D, isEngineeringPreset3D,
   makePreset3D, presetAdaptiveOptions3D, presetCoarseSequencingGrid3D, presetLoadCaseCount3D, presets3D, presetSize3D,
   presetStudioGrid3D, presetSymmetry3D, presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D,
   skeletalFilterRadius3D, skeletalParams3D, studioTier3D, type Preset3D } from '../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D, translatedSurface3D } from '../solver3d/surfacePicking3d'
-import { cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, squareFootprint3D, type BoundaryTarget3D, type ElementType3D,
+import { buildDirections3D, cellSize, elementCount, maxCellAspectRatio3D, nodeCount, ProblemError3D, squareFootprint3D,
+  type BoundaryTarget3D, type BuildDirection3D, type ElementType3D,
   type Grid3D, type LoadRegion3D, type ProblemIssue3D, type SelectionMode3D, type SimpParams3D, type SimpProblem3D,
   type SupportRegion3D, type Symmetry3D, type Vector3D } from '../solver3d/types3d'
 import { norm3D, perpendicular3D, scale3D, unit3D } from '../solver3d/vectors3d'
@@ -207,6 +209,56 @@ export function StressLimit3D({ id, enabled, valueMPa, yieldMPa, change, heavisi
   </div>
 }
 
+const buildDirectionLabels3D = {
+  '+Y': 'buildUp3d', '-Y': 'buildDown3d', '+X': 'buildPosX3d', '-X': 'buildNegX3d',
+  '+Z': 'buildPosZ3d', '-Z': 'buildNegZ3d',
+} as const
+
+export type OverhangControlProps = {
+  direction?: BuildDirection3D
+  grid: Grid3D
+  symmetry?: Symmetry3D
+  unavailable: boolean
+  status?: OverhangStatus3D
+  change: (direction?: BuildDirection3D) => void
+}
+
+export function Overhang3D({ id, direction, grid, symmetry, unavailable, status, change }: OverhangControlProps & { id: string }) {
+  const { t, fixed, number } = useTranslation()
+  const allowed = buildDirections3D.find(value => !overhangSymmetryConflict3D(value, symmetry, grid))
+  const disabled = unavailable || !allowed
+  const hint = unavailable ? 'hint3dOverhangUnavailable' : !allowed ? 'hint3dOverhangSymmetry' : undefined
+  const angles = direction && (status?.anglesDeg ?? overhangAngles3D(grid, direction))
+  return <div className="overhang-3d">
+    <Tooltip message={hint ?? 'hint3dOverhang'} info={t('overhang3d')}>
+      <label className="check-field">
+        <input id={`${id}-toggle`} type="checkbox" checked={!disabled && !!direction} disabled={disabled}
+          aria-describedby={hint ? `${id}-hint` : undefined}
+          onChange={event => change(event.target.checked ? allowed : undefined)} />
+        {t('overhang3d')}
+      </label>
+    </Tooltip>
+    {hint && <p className="hint" id={`${id}-hint`}>{t(hint)}</p>}
+    {!disabled && direction && <>
+      <LabeledControl id="build-direction-3d" name={t('buildDirection3d')} tip="hint3dBuildDirection">
+        <select id="build-direction-3d" value={direction} onChange={event => change(event.target.value as BuildDirection3D)}>
+          {buildDirections3D.map(value => <option key={value} value={value}
+            disabled={overhangSymmetryConflict3D(value, symmetry, grid)}>{t(buildDirectionLabels3D[value])}</option>)}
+        </select>
+      </LabeledControl>
+      {status && <p className={`overhang-readout-3d ${status.violationPct <= 2 ? 'ok' : 'warn'}`}>
+        {t('unsupportedOverhangs3d').replace('{percent}', fixed(status.violationPct, 1))}
+      </p>}
+      {!!status?.passiveUnsupported && <p className="hint">
+        {t('unsupportedPassive3d').replace('{count}', number(status.passiveUnsupported))}
+      </p>}
+      {angles && angles.some(angle => Math.abs(angle - 45) > 0.5) && <p className="hint">
+        {t('overhangAngles3d').replace('{first}', fixed(angles[0], 1)).replace('{second}', fixed(angles[1], 1))}
+      </p>}
+    </>}
+  </div>
+}
+
 const sliders = [
   ['volFrac', 'volumeFraction', 'tipVolumeFraction', 0.02, 1, 0.01],
   ['rmin', 'radius', 'hint3dRadius', 1, 4, 0.1],
@@ -387,6 +439,7 @@ export type ImplicitSetupProps = {
   branching: BranchingControlProps
   /** Opt-in stress limit (skeletal runs only). */
   stressLimit: StressLimitControlProps
+  overhang: OverhangControlProps
   fill?: number
   frame?: TimedSnapshot3D
   geometry: ReactNode
@@ -456,6 +509,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [branchingOn, setBranchingOn] = useState(false)
   const [branchingStrength, setBranchingStrength] = useState(0.5)
   const [stressLimitOn, setStressLimitOn] = useState(false)
+  const [overhang, setOverhang] = useState<BuildDirection3D>()
   // Until edited, the allowable stress follows the material (yield / 1.5).
   const [stressLimitManual, setStressLimitManual] = useState<number>()
   // In-place stress continuation: while the selected limit differs from a paused or finished run, the problem keeps
@@ -510,6 +564,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const branchingAllowed = !isAdaptive && (!ImplicitSetup || skeletal)
   // The stress constraint runs on Hex8, Tet4 and Adaptive Tet4, but only on SIMP runs (FEM and skeletal).
   const stressLimitAllowed = !ImplicitSetup || skeletal
+  const overhangAllowed = elementType === 'hex8' && (!ImplicitSetup || skeletal)
+  const activeOverhang = overhangAllowed && overhang && !overhangSymmetryConflict3D(overhang, params.symmetry, grid)
+    ? overhang : undefined
   const yieldMPa = materials[material].yieldMPa
   const stressLimitMPa = stressLimitManual ?? defaultStressLimit3D(yieldMPa)
   const stressLimitActive = stressLimitOn && stressLimitAllowed
@@ -526,9 +583,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       next = { ...next, branching: { radiusMm: 3 * next.rmin * Math.min(...cellSize(grid)), alphaMax: branchingAlphaMax3D(branchingStrength) } }
     }
     if (problemStressMPa !== undefined) next = { ...next, stressConstraint: { maxStressMPa: problemStressMPa } }
+    if (activeOverhang) next = { ...next, overhang: activeOverhang }
     return next
   }, [params, skeletal, rminManual, grid, imported, isAdaptive, preset, branchingOn, branchingAllowed, branchingStrength,
-    problemStressMPa])
+    problemStressMPa, activeOverhang])
   // The limit the solver actually runs with, after any in-place continuation.
   const runStressMPa = continuedStress ? continuedStress.maxStressMPa : problemStressMPa
   const presetProblem = useMemo<SimpProblem3D>(() => imported ? {
@@ -763,6 +821,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     clearRun()
     setBranchingOn(enabled)
     setBranchingStrength(strength)
+  }
+
+  function changeOverhang(direction?: BuildDirection3D) {
+    clearRun()
+    setOverhang(direction)
   }
 
   function changeStressLimit(enabled: boolean, valueMPa?: number) {
@@ -1007,10 +1070,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       clearRun()
       const useSimp = usesSkeletalSolver(next.style)
       setRminManual(false)
-      // Bone branching and the stress limit exist only for skeletal runs; leaving them must not leave either switch armed.
+      // Disarm the skeletal constraints and print filter when changing solver styles.
       if (!useSimp) {
         setBranchingOn(false)
         setStressLimitOn(false)
+        setOverhang(undefined)
       }
       // Rebuild from the defaults instead of spreading `current`: the Phase 16 skeletal fields
       // (betaMax, continuation, penalStart, solveTolerance, liteFrames, sequencing, branching)
@@ -1122,6 +1186,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     change: changeStressLimit, heavisideHint: !ImplicitSetup && !params.heaviside,
     ...(stressPending && { continuation: { label: selectedStressMPa === undefined ? 'continueNoStress3d' : 'continueStress3d',
       disabled: !canContinueStress, run: () => send('start') } }) }
+  const overhangControl: OverhangControlProps = { direction: activeOverhang, grid, symmetry: params.symmetry,
+    unavailable: !overhangAllowed, status: frame?.overhang ?? preview?.overhang, change: changeOverhang }
   // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.
   const metricFrame = useMemo(() => frame && stressFrame && !frame.vonMises.length ? { ...frame,
     maxVonMises: stressFrame.maxVonMises, p95VonMises: stressFrame.p95VonMises,
@@ -1233,6 +1299,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
             symmetry={params.symmetry ?? 'none'} changeSymmetry={value => setParam('symmetry', value)}
             settings={implicitSettings} change={changeImplicit} color={implicitColor} changeColor={setImplicitColor}
             renderQuality={renderQuality} changeRenderQuality={setRenderQuality} branching={branchingControl} stressLimit={stressLimitControl}
+            overhang={overhangControl}
             fill={implicitFill} frame={metricFrame} threshold={settings.threshold} setThreshold={setThreshold} status={status} geometry={geometry}
             importControls={importControls} importedName={imported?.source.name} importing={importing}
             surfaceTension={surfaceTension} changeSurfaceTension={value => { reset(); setSurfaceTension(value) }} />
@@ -1348,11 +1415,13 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           </label></Tooltip>
           <BoneBranching3D id="bone-branching-3d" {...branchingControl} />
           <StressLimit3D id="stress-limit-3d" {...stressLimitControl} />
+          <Overhang3D id="overhang-3d" {...overhangControl} />
           <LabeledControl id="symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
             <select id="symmetry-3d" value={params.symmetry} disabled={!!imported} aria-describedby={symmetryNote ? 'symmetry-note-3d' : undefined}
               onChange={event => setParam('symmetry', event.target.value as Symmetry3D)}>
               {(Object.keys(symmetryLabels3D) as Symmetry3D[]).map(value => <option key={value} value={value}
-                disabled={incompatibleSymmetry(preset, value, grid)}>{t(symmetryLabels3D[value])}</option>)}
+                disabled={incompatibleSymmetry(preset, value, grid) ||
+                  !!activeOverhang && overhangSymmetryConflict3D(activeOverhang, value, grid)}>{t(symmetryLabels3D[value])}</option>)}
             </select>
           </LabeledControl>
           {symmetryNote && <p id="symmetry-note-3d" className="hint">{t(symmetryNote)}</p>}
@@ -1363,6 +1432,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       <div className="results">
         <div className="result-header">
           <h2>{imported?.source.name ?? t(preset)}</h2>
+          {activeOverhang && <span className="build-chip-3d">{t('buildCue3d').replace('{direction}', activeOverhang)}</span>}
           {ImplicitSetup && frame && <Tooltip message="hint3dPerfHud"><dl className="perf-hud-3d" aria-label={t('perfHud3d')}>
             <div><dt>{t('perfIterMs3d')}</dt><dd>{fixed(perf?.iterMs, 0)} {t('ms')}</dd></div>
             {kernelMb !== undefined && <div><dt>{t('perfKernel3d')}</dt><dd>≈{number(Math.round(kernelMb))} {t('MB')}</dd></div>}
@@ -1425,6 +1495,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
               <small><Tooltip message="hint3dP95Safety" info={t('p95Safety')}>{t('p95Safety')} · {significant(kpi?.p95SafetyFactor)}</Tooltip></small>
               <InteriorStress metrics={kpi} limitMPa={runStressMPa} />
               <small>{t('simpSafetyEstimate3d')}</small></div>
+            {frame?.overhang && <div>
+              <dt>{t('printability3d').replace('{direction}', frame.overhang.direction)}</dt>
+              <dd>{fixed(frame.overhang.violationPct, 1)} %</dd>
+            </div>}
           </dl>
           <StressConstraintStatus status={metricFrame?.stressConstraint} />
         </section>

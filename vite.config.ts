@@ -27,6 +27,7 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: { groups: [
+          { name: 'dictionaries', test: /[\\/]src[\\/]i18n[\\/]dictionaries\.ts$/ },
           { name: 'three-core', test: /three[\\/]build[\\/]three\.core\.js$/ },
           { name: 'three-renderer', test: /three[\\/]build[\\/]three\.module\.js$/ },
         ] },

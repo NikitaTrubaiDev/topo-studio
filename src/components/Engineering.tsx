@@ -140,6 +140,8 @@ export function VerificationCard3D({ verification, canVerify, verify, threshold,
       {row(t('solidFraction3d'), 'hint3dSolidFraction', <>{percent(result.solidFraction)}%</>,
         designFraction !== undefined && <small>{t('verifyDesign3d')} · {percent(designFraction)}% · {t(thresholdLabel)} {fixed(verification!.threshold, 2)}</small>)}
       {row(t('currentMass3d'), 'hint3dVerifiedMass', <>{significant(result.mass)} {t('g')}</>)}
+      {result.overhang && row(t('printability3d').replace('{direction}', result.overhang.direction),
+        'hint3dOverhangReadout', <>{fixed(result.overhang.violationPct, 1)} %</>)}
       {row(t('verifyResidual3d'), 'hint3dVerifyResidual', significant(result.relativeResidual, 3),
         <small>{number(result.iterations)} {t('verifyIterations3d')} · {t(result.engine === 'wasm' ? 'wasmEngine3d' : 'jsEngine3d')}</small>)}
       {pruned > 0 && row(t('prunedFragments3d'), 'hint3dPrunedFragments',

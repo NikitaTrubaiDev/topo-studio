@@ -111,6 +111,12 @@ output { color: var(--accent); font: 11px var(--mono); white-space: nowrap; }
 .result-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 27px; }
 .result-header { flex-wrap: wrap; }
 .result-header h2 { font-size: 18px; font-weight: 650; letter-spacing: -0.015em; }
+.build-chip-3d { padding: 2px 8px; border: 1px solid #3d4c55; border-radius: 99px; color: var(--muted); font-size: 11px; }
+.overhang-3d { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.overhang-3d .check-field input { flex-shrink: 0; }
+.overhang-readout-3d { font-size: 11px; font-variant-numeric: tabular-nums; }
+.overhang-readout-3d.ok { color: #91ecc1; }
+.overhang-readout-3d.warn { color: #ffc478; }
 .status { display: flex; align-items: center; gap: 6px; font: 11px var(--mono); color: var(--muted); }
 .status i { width: 7px; height: 7px; border-radius: 50%; background: #8a9caa; }
 .status-running i, .status-stepping i, .status-complete i { background: var(--accent); }

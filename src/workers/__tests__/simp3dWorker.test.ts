@@ -220,6 +220,59 @@ it('tags sequenced frames and recovers lite displays on request, pause and step'
   expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 6, stage: 'fine', done: true } })
 })
 
+it('previews the printed field and publishes printability through the run and continuation', async () => {
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[] = []) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  const { Simp3D } = await import('../../solver3d/simp3d')
+  const problem = makePreset3D('cantilever3d', presetGrid3D([8, 4, 4]),
+    { ...defaultParams3D, heaviside: true, overhang: '+Y', maxIter: 3, changeTol: 0 })
+  expect(problem.passive?.solid?.some(Boolean)).toBeFalsy()
+  const expected = new Simp3D(problem)
+  await import('../simp3dWorker')
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', problem, requestId: 18 })
+  expect(events[0]).toMatchObject({ type: 'preview', requestId: 18, density: expected.initialDensity(), overhang: { direction: '+Y' } })
+  send({ type: 'step' })
+  expect(events[1]).toMatchObject({ type: 'frame', snapshot: { iteration: 1, density: expected.step().density, overhang: { direction: '+Y' } } })
+  for (const stressConstraint of [{ maxStressMPa: 200 }, undefined]) {
+    send({ type: 'continue', stressConstraint })
+    expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: {
+      iteration: 1, density: expected.initialDensity(), overhang: { direction: '+Y' },
+    } })
+  }
+})
+
+it('strips a conflicting build filter from level-set preview and init commands', async () => {
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[] = []) {
+      events.push(structuredClone(event, { transfer }))
+    },
+  }
+  vi.stubGlobal('self', scope)
+  const problem = makePreset3D('cantilever3d', presetGrid3D([8, 4, 4]),
+    { ...defaultParams3D, volFrac: 0.35, symmetry: 'y', overhang: '+Y' })
+  const levelSet = { surfaceTension: 0.24 }
+  await import('../simp3dWorker')
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', requestId: 19, problem, levelSet })
+  expect(events[0]).toMatchObject({ type: 'preview', requestId: 19, phi: expect.any(Float64Array) })
+  expect(events[0]).not.toHaveProperty('issue')
+  expect(events[0]).not.toHaveProperty('overhang')
+  send({ type: 'init', problem, levelSet })
+  send({ type: 'step' })
+  const frame = events.find(event => event.type === 'frame')
+  expect(frame).toMatchObject({ type: 'frame', snapshot: { phi: expect.any(Float64Array) } })
+  expect(frame).not.toHaveProperty('snapshot.overhang')
+})
+
 it('transfers the tagged nonlinear Tet4 starting field and reuses solver state for Step', async () => {
   const events: WorkerEvent3D[] = []
   const scope = {

@@ -8,6 +8,7 @@ import { visitActiveCells3D } from './mesh3d'
 import { tet4Templates, tetCorners, tetVolumeFraction } from './elementT4'
 import { DensityFilter3D, projectDensity3D, volumeThreshold3D } from './filter3d'
 import { LocalVolume3D } from './localVolume3d'
+import { OverhangFilter3D, overhangSymmetryConflict3D } from './overhang3d'
 import { Mma3D, type Constraint3D, type MmaStatus3D } from './mma3d'
 import { StressConstraint3D, stressFeasibilityTolerance3D, stressLimitRange3D, type StressEvaluation3D } from './stressConstraint3d'
 import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D, gravityIntegration3D,
@@ -16,7 +17,7 @@ import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
 import {
-  cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
+  buildDirections3D, cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
   type SimpParams3D, type SimpProblem3D, type Snapshot3D, type StressConstraintParams3D, type StressConstraintStatus3D,
 } from './types3d'
 
@@ -78,6 +79,10 @@ export function validateProblem3D(problem: SimpProblem3D) {
     throw new ProblemError3D('settings3dError')
   }
   const size = cellSize(grid)
+  if (params.overhang !== undefined && (!buildDirections3D.includes(params.overhang) ||
+    elementType !== 'hex8' || problem.mesh || overhangSymmetryConflict3D(params.overhang, params.symmetry, grid))) {
+    throw new ProblemError3D('settings3dError')
+  }
   const { branching } = params
   if (branching && (elementType === 'adaptiveTet4' || problem.mesh || !positive(branching.radiusMm) ||
     !positive(branching.alphaMax) || branching.alphaMax > 1 ||
@@ -107,7 +112,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
     allowed += 1 - voidMask[e]
   }
   const target = count * params.volFrac
-  if (target < solids - 1e-9 || target > allowed + 1e-9) throw new ProblemError3D('volume3dError')
+  if (target < solids - 1e-9 || (!params.overhang && target > allowed + 1e-9)) throw new ProblemError3D('volume3dError')
   const validNode = (node: number) => Number.isInteger(node) && node >= 0 && node < nodes
   for (const support of supports) {
     if (!validNode(support.node)) throw new ProblemError3D('support3dError')
@@ -481,6 +486,8 @@ export class Analysis3D {
 
 type ContinuationState3D = { design: Float64Array; iteration: number; beta?: number; eta?: number;
   stageIterations?: number; change?: number
+  /** Same solver grid and density parameters, so the design can be resumed exactly. */
+  preserveDesign?: boolean
   /** Iteration after which the stress constraint is active. Without it, a stress
    * run continued from this state activates the constraint at once. */
   stressStart?: number }
@@ -488,6 +495,13 @@ type ContinuationState3D = { design: Float64Array; iteration: number; beta?: num
 export class Simp3D {
   private readonly setup
   private readonly filter: DensityFilter3D | UnstructuredConeFilter3D
+  private readonly overhang?: OverhangFilter3D
+  private readonly overhangBuffers?: {
+    projected: Float64Array
+    printed: Float64Array
+    derivative: Float64Array
+    adjoint: Float64Array
+  }
   private analysis?: Analysis3D
   private backend?: WasmBackend3D
   private readonly design: Float64Array
@@ -543,10 +557,12 @@ export class Simp3D {
   private stressStart = 0
   /** Isolated analysis for `stressConstraintAt`, so a probe never disturbs a pending frame. */
   private probe?: { analysis: Analysis3D; constraint: StressConstraint3D }
+  private complianceProbe?: Analysis3D
   private penal = 0
   private tolerance = 1e-6
   private readonly totalVolume: number
   private minimumVolume = 0
+  private maximumPrintedVolume?: number
   private readonly orbitVolume?: Float64Array
   private readonly orbitValues?: Float64Array
   private beta: number
@@ -566,6 +582,9 @@ export class Simp3D {
   constructor(input: SimpProblem3D, previous?: ContinuationState3D,
     prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D) {
     if (input.params.branching && (input.elementType === 'adaptiveTet4' || input.mesh)) throw new ProblemError3D('settings3dError')
+    if (input.params.overhang !== undefined && (input.elementType === 'adaptiveTet4' || input.mesh)) {
+      throw new ProblemError3D('settings3dError')
+    }
     this.problem = input.elementType === 'adaptiveTet4' && !input.mesh ? { ...input, mesh: generateAdaptiveMesh3D(input) } : input
     const { grid, params, elementType = 'hex8', mesh } = this.problem
     const count = mesh?.stats.elements ?? elementCount(grid, elementType)
@@ -582,6 +601,11 @@ export class Simp3D {
     this.physical = new Float64Array(count)
     this.scratch = new Float64Array(count)
     this.derivative = new Float64Array(count)
+    if (params.overhang) {
+      this.overhang = new OverhangFilter3D(grid, params.overhang, this.setup.brickMasks)
+      this.overhangBuffers = { projected: new Float64Array(count), printed: new Float64Array(count),
+        derivative: new Float64Array(count), adjoint: new Float64Array(count) }
+    }
     this.dc = new Float64Array(count)
     this.dv = new Float64Array(count)
     this.totalVolume = mesh ? grid.widthMm * grid.heightMm * grid.depthMm : elementCount(grid)
@@ -636,12 +660,15 @@ export class Simp3D {
     this.lastChange = previous?.change ?? Infinity
     if (previous) {
       this.design.set(previous.design)
-      if (this.orbitValues && this.orbitVolume) {
-        for (let e = 0; e < count; e++) this.orbitValues[representatives[e]] += this.design[e] * this.volumes[e]
-        for (let e = 0; e < count; e++) this.design[e] = this.orbitValues[representatives[e]] / this.orbitVolume[representatives[e]]
+      if (this.overhang && previous.preserveDesign) this.printedVolumeBounds()
+      else {
+        if (this.orbitValues && this.orbitVolume) {
+          for (let e = 0; e < count; e++) this.orbitValues[representatives[e]] += this.design[e] * this.volumes[e]
+          for (let e = 0; e < count; e++) this.design[e] = this.orbitValues[representatives[e]] / this.orbitVolume[representatives[e]]
+        }
+        this.matchVolume()
       }
-      this.matchVolume()
-    } else if (this.setup.solid.some(Boolean)) this.matchVolume()
+    } else if (this.overhang || this.setup.solid.some(Boolean)) this.matchVolume()
     else {
       const physical = params.volFrac * this.totalVolume / this.setup.allowed
       const value = this.beta ? 0.5 + Math.atanh((2 * physical - 1) * Math.tanh(this.beta / 2)) / this.beta : physical
@@ -675,6 +702,7 @@ export class Simp3D {
     this.backend = backend
     this.analysis?.setBackend(backend)
     this.probe?.analysis.setBackend(backend)
+    this.complianceProbe?.setBackend(backend)
     this.filter.setBackend(backend)
   }
 
@@ -745,15 +773,30 @@ export class Simp3D {
   private density(input: Float64Array, output: Float64Array) {
     this.filterDesign(input, output)
     projectDensity3D(output, this.derivative, this.beta, this.setup.solid, this.setup.voidMask, this.eta)
+    if (this.overhang) {
+      const { projected } = this.overhangBuffers!
+      projected.set(output)
+      this.overhang.apply(projected, output)
+    }
     return dot(output, this.volumes)
   }
+
+  private printedVolumeBounds() {
+    this.candidate.set(this.setup.solid)
+    this.minimumVolume = this.density(this.candidate, this.scratch)
+    for (const e of this.freeElements) this.candidate[e] = 1
+    this.maximumPrintedVolume = this.density(this.candidate, this.scratch)
+    return this.maximumPrintedVolume
+  }
+
+  private get nonlinearVolume() { return this.beta > 0 || !!this.overhang }
 
   private matchVolume(target = this.problem.params.volFrac * this.totalVolume) {
     const { solid, voidMask } = this.setup
     for (let e = 0; e < this.design.length; e++) {
       if (solid[e] || voidMask[e]) this.design[e] = solid[e]
     }
-    if (this.adaptiveContinuation && this.beta >= 8) {
+    if (!this.overhang && this.adaptiveContinuation && this.beta >= 8) {
       this.filterDesign(this.design, this.scratch)
       const eta = volumeThreshold3D(this.scratch, this.freeVolumes, this.beta, target - this.solidVolume, this.eta, target * 1e-8)
       if (eta !== undefined) {
@@ -764,9 +807,14 @@ export class Simp3D {
       }
     }
     // Prescribed solid cells also contribute to their free neighbors through H.
+    if (this.overhang && target >= this.printedVolumeBounds()) {
+      this.design.set(this.candidate)
+      return
+    }
     this.candidate.set(solid)
-    const minimum = this.minimumVolume = this.density(this.candidate, this.scratch)
-    const linearOffset = this.beta ? 0 : minimum - dot(this.candidate, this.volumeWeights)
+    const minimum = this.overhang ? this.minimumVolume : (this.minimumVolume = this.density(this.candidate, this.scratch))
+    const nonlinear = this.nonlinearVolume
+    const linearOffset = nonlinear ? 0 : minimum - dot(this.candidate, this.volumeWeights)
     if (target < minimum - 1e-10 * this.totalVolume) throw new ProblemError3D('volume3dError')
     let low = -1, high = 1
     for (let i = 0; i < 40; i++) {
@@ -774,7 +822,7 @@ export class Simp3D {
       for (let e = 0; e < this.design.length; e++) {
         this.candidate[e] = solid[e] ? 1 : voidMask[e] ? 0 : clamp(this.design[e] + shift, 0, 1)
       }
-      const volume = this.beta ? this.density(this.candidate, this.scratch) : linearOffset + dot(this.candidate, this.volumeWeights)
+      const volume = nonlinear ? this.density(this.candidate, this.scratch) : linearOffset + dot(this.candidate, this.volumeWeights)
       if (volume > target) high = shift
       else low = shift
     }
@@ -792,7 +840,7 @@ export class Simp3D {
   }
 
   get volumeRange() {
-    return [this.minimumVolume / this.totalVolume, this.setup.allowed / this.totalVolume] as const
+    return [this.minimumVolume / this.totalVolume, (this.maximumPrintedVolume ?? this.setup.allowed) / this.totalVolume] as const
   }
 
   private transposeDensity(input: Float64Array, output: Float64Array) {
@@ -809,12 +857,16 @@ export class Simp3D {
     this.filter.transpose(input, output)
   }
 
+  private pullBack(gradient: Float64Array, output: Float64Array) {
+    const projectedGradient = this.overhang ? this.overhang.transpose(gradient, this.overhangBuffers!.adjoint) : gradient
+    for (let e = 0; e < gradient.length; e++) this.scratch[e] = projectedGradient[e] * this.derivative[e]
+    this.transposeDensity(this.scratch, output)
+  }
+
   private sensitivities(gradient: Float64Array) {
     const { representatives } = this.setup
-    for (let e = 0; e < gradient.length; e++) this.scratch[e] = gradient[e] * this.derivative[e]
-    this.transposeDensity(this.scratch, this.dc)
-    for (let e = 0; e < gradient.length; e++) this.scratch[e] = this.volumes[e] * this.derivative[e]
-    this.transposeDensity(this.scratch, this.dv)
+    this.pullBack(gradient, this.dc)
+    this.pullBack(this.volumes, this.dv)
     for (let e = 0; e < representatives.length; e++) {
       const rep = representatives[e]
       if (rep === e) continue
@@ -853,7 +905,8 @@ export class Simp3D {
       this.linearizedUpdate(volume, target, moveLimit)
       return this.acceptCandidate()
     }
-    const linearOffset = this.beta ? 0 : volume - dot(this.design, this.volumeWeights)
+    const nonlinear = this.nonlinearVolume
+    const linearOffset = nonlinear ? 0 : volume - dot(this.design, this.volumeWeights)
     // The normalized sensitivity ratio is at most one, so this upper
     // endpoint cannot increase the current volume.
     let low = 0, high = 1
@@ -869,7 +922,7 @@ export class Simp3D {
         this.candidate[e] = clamp(Math.max(x, 1e-9) * Math.sqrt(ratio / multiplier),
           Math.max(0, x - moveLimit), Math.min(1, x + moveLimit))
       }
-      const volume = this.beta ? this.density(this.candidate, this.scratch) : linearOffset + dot(this.candidate, this.volumeWeights)
+      const volume = nonlinear ? this.density(this.candidate, this.scratch) : linearOffset + dot(this.candidate, this.volumeWeights)
       const error = volume - target
       if (Math.abs(error) <= this.totalVolume * 1e-8) break
       if (error > 0) low = multiplier
@@ -886,12 +939,7 @@ export class Simp3D {
     const volumeError = volume / this.totalVolume - volFrac
     branching.feasible = value <= 1e-6 && volumeError <= 1e-6
     for (const e of this.freeElements) this.dv[e] /= this.totalVolume
-    for (let e = 0; e < gradient.length; e++) this.scratch[e] = gradient[e] * this.derivative[e]
-    this.transposeDensity(this.scratch, gradient)
-    for (const e of this.freeElements) {
-      const rep = representatives[e]
-      if (rep !== e) gradient[rep] += gradient[e]
-    }
+    this.chainToDesign(gradient)
     // At steep projection slopes limit moves in design space so the convex
     // approximations stay local in physical density space.
     const move = Math.min(moveLimit, 0.8 / Math.max(1, this.beta))
@@ -903,12 +951,11 @@ export class Simp3D {
     return this.acceptCandidate()
   }
 
-  /** Chain a physical-density gradient through the projection, filter and
+  /** Chain a physical-density gradient through the overhang, projection, filter and
    * symmetry transposes into orbit-summed design sensitivities, in place. */
   private chainToDesign(gradient: Float64Array) {
     const { representatives } = this.setup
-    for (let e = 0; e < gradient.length; e++) this.scratch[e] = gradient[e] * this.derivative[e]
-    this.transposeDensity(this.scratch, gradient)
+    this.pullBack(gradient, gradient)
     for (const e of this.freeElements) {
       const rep = representatives[e]
       if (rep !== e) gradient[rep] += gradient[e]
@@ -994,6 +1041,36 @@ export class Simp3D {
     return { ...evaluation, gradient }
   }
 
+  /** Printed volume in the solver's volume units and its orbit-summed gradient. */
+  volumeAt(design: Float64Array, { gradient = true } = {}) {
+    if (design.length !== this.design.length) throw new ProblemError3D('settings3dError')
+    const density = new Float64Array(design.length)
+    const value = this.density(design, density)
+    const derivative = gradient ? this.volumes.slice() : undefined
+    if (derivative) this.chainToDesign(derivative)
+    return { value, density, gradient: derivative }
+  }
+
+  /** Verification probe at the current projection and final stiffness penalty. */
+  complianceAt(design: Float64Array, { tolerance = 1e-10, gradient = true } = {}) {
+    const { density } = this.volumeAt(design, { gradient: false })
+    const analysis = this.complianceProbe ??= this.createAnalysis()
+    const { compliance: value } = analysis.solve(density, this.problem.params.penal, tolerance, false)
+    const derivative = gradient ? analysis.gradient.slice() : undefined
+    if (derivative) this.chainToDesign(derivative)
+    return { value, gradient: derivative }
+  }
+
+  /** Wu local-volume constraint evaluated on the printed field. */
+  localVolumeAt(design: Float64Array, { gradient = true } = {}) {
+    if (!this.branching) throw new ProblemError3D('settings3dError')
+    const { density } = this.volumeAt(design, { gradient: false })
+    const derivative = gradient ? new Float64Array(design.length) : undefined
+    const { value } = this.branching.local.evaluate(density, derivative)
+    if (derivative) this.chainToDesign(derivative)
+    return { value, gradient: derivative }
+  }
+
   /** Orbit representative of every element (the element itself without symmetry). */
   get orbitRepresentatives() { return this.setup.representatives.slice() }
 
@@ -1003,20 +1080,27 @@ export class Simp3D {
       this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined)
   }
 
+  /** Trial projection for the volume corrections. Keep the analysis-point
+   * derivatives intact while testing candidate steps. */
+  private projectTrial(filtered: Float64Array, derivative: Float64Array) {
+    projectDensity3D(filtered, derivative, this.beta, this.setup.solid, this.setup.voidMask, this.eta)
+    return this.overhang ? this.overhang.apply(filtered, this.overhangBuffers!.printed, false) : filtered
+  }
+
   /** Pull the candidate toward the lower move bound until the projected global
    * and, when present, local volume constraints hold. */
   private correctVolumeConstraints(buffers: { filtered: Float64Array; lower: Float64Array },
     local: LocalVolume3D | undefined, gradient: Float64Array, move: number) {
     const { candidate, design, scratch, freeElements, volumes } = this
-    const { solid, voidMask } = this.setup
+    const { solid } = this.setup
     const { filtered, lower } = buffers
     const volFrac = this.problem.params.volFrac
     const tolerance = 1e-8
     this.filterDesign(candidate, filtered)
     scratch.set(filtered)
-    projectDensity3D(scratch, gradient, this.beta, solid, voidMask, this.eta)
-    const globalError = dot(scratch, volumes) / this.totalVolume - volFrac
-    const localError = local ? local.evaluate(scratch).value : -Infinity
+    const physical = this.projectTrial(scratch, gradient)
+    const globalError = dot(physical, volumes) / this.totalVolume - volFrac
+    const localError = local ? local.evaluate(physical).value : -Infinity
     const error = Math.max(globalError, localError)
     if (error <= tolerance) return
 
@@ -1027,9 +1111,9 @@ export class Simp3D {
     this.filterDesign(scratch, lower)
     const residual = (fraction: number) => {
       for (let e = 0; e < scratch.length; e++) scratch[e] = filtered[e] + fraction * (lower[e] - filtered[e])
-      projectDensity3D(scratch, gradient, this.beta, solid, voidMask, this.eta)
-      const global = globalError > tolerance ? dot(scratch, volumes) / this.totalVolume - volFrac : -Infinity
-      const localValue = local && localError > tolerance ? local.evaluate(scratch).value : -Infinity
+      const printed = this.projectTrial(scratch, gradient)
+      const global = globalError > tolerance ? dot(printed, volumes) / this.totalVolume - volFrac : -Infinity
+      const localValue = local && localError > tolerance ? local.evaluate(printed).value : -Infinity
       return Math.max(global, localValue)
     }
     let low = 0, high = 1, highError = residual(high), lowError = error
@@ -1092,9 +1176,17 @@ export class Simp3D {
     const weights = this.orbitVolume ?? freeVolumes
     const { anchor, filtered } = this.correction!
     this.filterDesign(candidate, scratch)
+    const overhangBuffers = this.overhangBuffers
     const left = Math.tanh(beta * this.eta)
     const span = left + Math.tanh(beta * (1 - this.eta))
     const residual = (fraction: number) => {
+      if (overhangBuffers) {
+        const { projected, derivative } = overhangBuffers
+        for (let e = 0; e < scratch.length; e++) {
+          projected[e] = fraction === 0 ? scratch[e] : scratch[e] + fraction * (filtered[e] - scratch[e])
+        }
+        return { error: dot(this.projectTrial(projected, derivative), this.volumes) - target }
+      }
       let projected = 0, slope = 0
       for (const e of freeOrbits) {
         const delta = fraction ? filtered[e] - scratch[e] : 0
@@ -1112,12 +1204,13 @@ export class Simp3D {
     for (const e of freeElements) anchor[e] = clamp(design[e] + (error > 0 ? -move : move), 0, 1)
     this.filterDesign(anchor, filtered)
     let low = 0, high = 1, fraction = 1
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < (this.overhang ? 40 : 32); i++) {
       const current = residual(fraction)
       if (Math.abs(current.error) <= tolerance) break
+      if (this.overhang && i === 0 && current.error * error > 0) break
       if (current.error * error > 0) low = fraction
       else high = fraction
-      const next = fraction - current.error / current.slope
+      const next = current.slope ? fraction - current.error / current.slope : (low + high) / 2
       fraction = next > low && next < high ? next : (low + high) / 2
     }
     for (const e of freeElements) candidate[e] += fraction * (anchor[e] - candidate[e])
@@ -1223,6 +1316,7 @@ export class Simp3D {
       metrics: { mass, initialMass, saved: 100 * (1 - mass / initialMass), maxDeflection: result.maxDeflection },
       beta: this.beta || undefined, done, converged,
       ...(status && { stressConstraint: status }),
+      ...(this.overhang && { overhang: this.overhang.status(this.physical) }),
     }
     if (full) {
       analysis.calculateStress()
@@ -1267,5 +1361,6 @@ export function continueSimp3D(solver: Simp3D, options: Continuation3D = {}, bac
   const { stressConstraint: _previous, ...base } = solver.problem.params
   const params: SimpParams3D = { ...base, maxIter: Math.max(base.maxIter, state.iteration + extra),
     ...(options.stressConstraint && { stressConstraint: { ...options.stressConstraint, warmupIterations: 0 } }) }
-  return new Simp3D({ ...solver.problem, params }, { ...state, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend)
+  return new Simp3D({ ...solver.problem, params },
+    { ...state, preserveDesign: true, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend)
 }

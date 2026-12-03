@@ -6,8 +6,9 @@ import { presets3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeleta
   type Preset3D } from '../solver3d/presets3d'
 import { isSolidImplicit, shellInfillLimits, shellInfillWalls, usesSkeletalSolver, type ImplicitSettings } from '../solver3d/implicitSdf'
 import { cellSize, symmetries3D, type Symmetry3D } from '../solver3d/types3d'
+import { overhangSymmetryConflict3D } from '../solver3d/overhang3d'
 import Workbench3D, { BoneBranching3D, implicitFinishes3D, implicitStyleLabels3D, incompatibleSymmetry, LabeledControl, materialIds,
-  renderQualities3D, StressLimit3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
+  Overhang3D, renderQualities3D, StressLimit3D, symmetryLabels3D, type ImplicitSetupProps } from './Workbench3D'
 import { PeakBoundaryBadge, safetyClass, StressConstraintStatus } from './Engineering'
 import { Tooltip } from './Tooltip'
 
@@ -26,7 +27,7 @@ export default function ImplicitWorkbench3D(props: WorkbenchProps) {
 function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial, volFrac, changeVolume,
   filterRadius, changeFilterRadius, symmetry, changeSymmetry,
   resolution, changeResolution, studio, studioGrid, settings, change, color, changeColor, renderQuality, changeRenderQuality,
-  branching, stressLimit, fill, frame, threshold, setThreshold, status,
+  branching, stressLimit, overhang, fill, frame, threshold, setThreshold, status,
   geometry, surfaceTension, changeSurfaceTension, importControls, importedName, importing }: ImplicitSetupProps) {
   const { t, number, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   // Shell + TPMS runs the skeletal solve and shows the solid-style controls, plus its own lattice section.
@@ -119,9 +120,11 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       </div>}
       {skeletal && <BoneBranching3D id="implicit-bone-branching-3d" {...branching} />}
       {skeletal && <StressLimit3D id="implicit-stress-limit-3d" {...stressLimit} />}
+      <Overhang3D id="implicit-overhang-3d" {...overhang} />
       {organic && !importedName && <LabeledControl id="implicit-symmetry-3d" name={t('symmetry')} tip="hint3dSymmetry">
         <select id="implicit-symmetry-3d" value={symmetry} onChange={event => changeSymmetry(event.target.value as Symmetry3D)}>
-          {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value, grid)}>
+          {symmetries3D.map(value => <option key={value} value={value} disabled={incompatibleSymmetry(preset, value, grid) ||
+            !!overhang.direction && overhangSymmetryConflict3D(overhang.direction, value, grid)}>
             {t(symmetryLabels3D[value])}
           </option>)}
         </select>
