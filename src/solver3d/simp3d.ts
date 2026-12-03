@@ -217,7 +217,7 @@ export class Analysis3D {
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
     backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, readonly gravity?: GravityIntegration3D,
-    passiveVoid?: Uint8Array, private readonly reproducibleSteps = false) {
+    passiveVoid?: Uint8Array) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
@@ -449,9 +449,6 @@ export class Analysis3D {
         this.gravity.addForce(c, force, density)
         for (let d = 0; d < force.length; d++) if (fixed[d]) force[d] = 0
       }
-      // Checkpoint-enabled runs reproduce this solve from the design alone.
-      // Keep warm starts on the standalone WASM analysis path.
-      if (!wasm || this.reproducibleSteps) u.fill(0)
       const wasmResult = wasm?.solve(force, u, tolerance)
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
@@ -588,8 +585,7 @@ export class Simp3D {
   private readonly estimatedAdaptiveBytes: number
 
   constructor(input: SimpProblem3D, previous?: ContinuationState3D,
-    prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D,
-    readonly reproducibleSteps = false) {
+    prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D) {
     if (input.params.branching && (input.elementType === 'adaptiveTet4' || input.mesh)) throw new ProblemError3D('settings3dError')
     if (input.params.overhang !== undefined && (input.elementType === 'adaptiveTet4' || input.mesh)) {
       throw new ProblemError3D('settings3dError')
@@ -1092,8 +1088,7 @@ export class Simp3D {
   private createAnalysis() {
     return new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend,
       this.setup.directions, this.setup.gravity,
-      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined,
-      this.reproducibleSteps)
+      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined)
   }
 
   /** Trial projection for the volume corrections. Keep the analysis-point
@@ -1377,6 +1372,7 @@ export function continueSimp3D(solver: Simp3D, options: Continuation3D = {}, bac
   const { stressConstraint: _previous, ...base } = solver.problem.params
   const params: SimpParams3D = { ...base, maxIter: Math.max(base.maxIter, state.iteration + extra),
     ...(options.stressConstraint && { stressConstraint: { ...options.stressConstraint, warmupIterations: 0 } }) }
+  // Stress continuation keeps its volume initialization, including the printed-volume path for overhang.
   return new Simp3D({ ...solver.problem, params },
-    { ...state, preserveDesign: true, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend, solver.reproducibleSteps)
+    { ...state, preserveDesign: params.overhang !== undefined, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend)
 }

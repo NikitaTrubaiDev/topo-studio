@@ -61,6 +61,13 @@ async function encode(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D):
   return { ...page, image: { width, height, filter: 'DCTDecode', data } }
 }
 
+export function reportFilenameStamp3D(timestamp: Date) {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const year = String(timestamp.getFullYear()).padStart(4, '0')
+  return year + pad(timestamp.getMonth() + 1) + pad(timestamp.getDate()) +
+    '-' + pad(timestamp.getHours()) + pad(timestamp.getMinutes())
+}
+
 export async function generateReport3D(data: ReportData3D, images: { primary?: string; secondary?: string }, timestamp: Date) {
   const [primary, secondary] = await Promise.all([load(images.primary), load(images.secondary)])
   const canvases: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D }[] = []
@@ -76,6 +83,6 @@ export async function generateReport3D(data: ReportData3D, images: { primary?: s
   })
   const pages = await Promise.all(canvases.map(({ canvas, context }) => encode(canvas, context)))
   const bytes = writePdf(pages, { title: data.header.title + ' · ' + data.header.heading, creationDate: timestamp })
-  const stamp = timestamp.toISOString().slice(0, 16).replace(/-/g, '').replace('T', '-').replace(':', '')
+  const stamp = reportFilenameStamp3D(timestamp)
   download(bytes, 'pdf', 'application/pdf', `topostudio-report-${projectSlug3D(data.header.title)}-${stamp}`)
 }

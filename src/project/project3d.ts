@@ -56,7 +56,7 @@ export interface Solved3D {
   // Displacements are the largest frame arrays, unused in the 3D UI, and recomputed at the next analysis.
   frame: Omit<TimedSnapshot3D, 'displacements' | 'iterMs' | 'stage' | 'grid'> & { stage?: 'fine' }
   state: 'paused' | 'complete'
-  samples: (Sample & { maxVonMises?: number })[]
+  samples: (Sample & { maxVonMises?: number; stressPeakMPa?: number })[]
   solver?: (Omit<ContinuationState3D, 'preserveDesign'> & { kind: 'simp'; maxIter: number })
     | { kind: 'levelSet'; phi: Float64Array; iteration: number }
   refinedMesh?: AdaptiveMesh3D
@@ -251,7 +251,8 @@ const metrics = record({ initialMass: nonNegative, mass: nonNegative, saved: fin
   { ...stressSummary, peakNearBoundary: bool })
 const stressStatus = record({ active: bool, coverage: index, peakMPa: nonNegative, pNormMPa: nonNegative, limitMPa: limit, satisfied: bool },
   { subproblemConverged: bool })
-const sample = record({ iteration: index, compliance: finite, volFrac: nonNegative }, { maxVonMises: nonNegative })
+const sample = record({ iteration: index, compliance: finite, volFrac: nonNegative },
+  { maxVonMises: nonNegative, stressPeakMPa: nonNegative })
 
 function refinedMesh(value: unknown, path: string, grid: Grid3D) {
   record({ positions: () => {}, tetrahedra: () => {}, neighbors: () => {}, levels: () => {}, bricks: () => {},

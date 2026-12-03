@@ -473,8 +473,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const pendingRestore = useRef<Solved3D | undefined>(undefined)
   const [restoring, setRestoring] = useState(false)
   const [loadingProject, setLoadingProject] = useState(false)
-  const [restoredComplete, setRestoredComplete] = useState(false)
-  const replay = useRef<'start' | 'step' | undefined>(undefined)
   const [saving, setSaving] = useState(false)
   const [reporting, setReporting] = useState(false)
   const [reportNotice, setReportNotice] = useState<'reportSaved3d' | 'reportFailed3d'>()
@@ -739,16 +737,13 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         else if (data.type === 'preview') {
           if (data.requestId === requestId) {
             setPreviewResult({ problem, restart, preview: data })
-            if (data.issue) replay.current = undefined
           }
         } else if (data.type === 'refined') {
           clearVerification()
           setRefinedMesh(data.mesh)
           setFrame(data.snapshot)
           if (data.snapshot.vonMises.length) setStressFrame(data.snapshot)
-          setSamples(values => [...values.slice(0, -1), { iteration: data.snapshot.iteration,
-            compliance: data.snapshot.compliance, volFrac: data.snapshot.volFrac / domainFraction,
-            maxVonMises: data.snapshot.vonMises.length ? data.snapshot.maxVonMises : undefined }])
+          setSamples(values => [...values.slice(0, -1), convergenceSample(data.snapshot)])
           setState(data.snapshot.done ? 'complete' : 'paused')
         } else if (data.type === 'frame') {
           // Any new step supersedes the verified design.
@@ -759,8 +754,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           // A display frame repeats the iteration of the lite frame it upgrades: keep that frame's iteration time.
           setPerf(prior => prior?.iteration === snapshot.iteration ? prior : { iteration: snapshot.iteration,
             iterMs: snapshot.iterMs, ema: prior ? 0.7 * prior.ema + 0.3 * snapshot.iterMs : snapshot.iterMs })
-          const sample = { iteration: snapshot.iteration, compliance: snapshot.compliance, volFrac: snapshot.volFrac / domainFraction,
-            maxVonMises: snapshot.vonMises.length ? snapshot.maxVonMises : undefined }
+          const sample = convergenceSample(snapshot)
           setSamples(values => values.at(-1)?.iteration === sample.iteration ? [...values.slice(0, -1), sample] : [...values, sample])
           if (snapshot.done) setState('complete')
         } else if (data.type === 'paused') setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
@@ -857,12 +851,16 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setVerification(undefined)
   }
 
+  function convergenceSample(snapshot: TimedSnapshot3D): Solved3D['samples'][number] {
+    return { iteration: snapshot.iteration, compliance: snapshot.compliance, volFrac: snapshot.volFrac / domainFraction,
+      maxVonMises: snapshot.vonMises.length ? snapshot.maxVonMises : undefined,
+      stressPeakMPa: snapshot.stressConstraint?.peakMPa }
+  }
+
   function clearRun() {
     pendingRestore.current = undefined
     setRestoring(false)
     clearVerification()
-    replay.current = undefined
-    setRestoredComplete(false)
     setHeldStress(undefined)
     setContinuedStress(undefined)
     setFrame(undefined)
@@ -1179,16 +1177,10 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function send(type: 'start' | 'pause' | 'step' | 'refine') {
     if (!worker.current || restoring || loadingProject || (solverBlocked && type !== 'pause')) return
-    if (restoredComplete && !stressPending && state === 'complete' && (type === 'start' || type === 'step')) {
-      reset()
-      replay.current = type
-      return
-    }
     if (error?.recoverable) setError(undefined)
     try {
       if (type === 'start' || type === 'step') chooseTool('orbit')
       if ((type === 'start' || type === 'step') && stressPending && frame) {
-        setRestoredComplete(false)
         // Continue the current design in place under the selected limit, then run or step it.
         worker.current.postMessage({ type: 'continue', extraIterations: continueStressIterations3D,
           ...(selectedStressMPa !== undefined && { stressConstraint: { maxStressMPa: selectedStressMPa } }) } satisfies WorkerCommand3D)
@@ -1234,13 +1226,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     && !verifying && !restoring && !loadingProject && !solverBlocked && !issue && !!worker.current
   const stressPending = !!(heldStress || continuedStress) && runStressMPa !== selectedStressMPa
   const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && !verifying && !restoring && !loadingProject
-    && (state === 'ready' || state === 'paused' || (restoredComplete && state === 'complete'))
-  useEffect(() => {
-    if (!replay.current || !canRun || !engine) return
-    const action = replay.current
-    replay.current = undefined
-    send(action)
-  }, [canRun, engine])
+    && (state === 'ready' || state === 'paused')
   const forceMagnitudeError = t('forceMagnitude3dError')
     .replace('{min}', significant(minForceMagnitude3D)).replace('{max}', number(maxForceMagnitude3D))
   const displayedIssue = issue ?? error?.issue
@@ -1399,7 +1385,6 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     pendingRestore.current = solved
     setRestoring(!!solved)
     setLoadingProject(false)
-    setRestoredComplete(solved?.state === 'complete')
     if (solved) {
       const selected = controls.stressLimit.enabled ? controls.stressLimit.manualMPa ?? defaultStressLimit3D(materials[project.material].yieldMPa) : undefined
       const maxIter = solved.solver?.kind === 'simp' ? solved.solver.maxIter : project.params.maxIter

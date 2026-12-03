@@ -40,7 +40,7 @@ const loadInfo = {
 } as const
 const symmetryKeys = { none: 'none', x: 'mirrorX', y: 'mirrorY', z: 'mirrorZ3d', xz: 'mirrorXZ3d',
   yz: 'mirrorYZ3d', xyz: 'mirrorXYZ3d', xzDiag: 'mirrorXZDiag3d' } as const
-const sigma = (sub: string): RichText => [{ text: 'σ' }, { text: sub, sub: true }]
+const sigma = (sub: string) => [{ text: 'σ' }, { text: sub, sub: true }] as const
 const ms = (value: string): RichText => [{ text: value + ' · σ' }, { text: 'vM', sub: true }]
 const loadMagnitude = (load: LoadRegion3D) => {
   switch (load.kind) {
@@ -146,14 +146,21 @@ export function buildReportData3D(input: ReportInput3D, language: Language) {
     volume: unit(sizes.reduce((a, b) => a * b) * input.domainFraction, 'mm³') },
     visual: { primary: d.reportPrimary3d, secondary: input.secondary === 'stress' ? d.stressMap3d
       : input.secondary === 'cutaway' ? d.reportCutaway3d : undefined,
-    placeholder: d.reportMissingImage3d, stress: input.secondary === 'stress' ? unit(input.stressReference, 'MPa') : undefined },
+    placeholder: d.reportMissingImage3d,
+    stress: input.secondary === 'stress' && input.stressReference !== undefined ? {
+      label: [...sigma('vM'), { text: ' · ' + d.reportStressColorScale3d }] as RichText,
+      upper: '≥ ' + unit(input.stressReference, 'MPa'),
+    } : undefined },
     kpiTitle: d.reportKpis3d, kpis,
     tableTitle: d.reportParameters3d, groups: [
       { title: d.material, rows: material }, { title: d.reportBoundary3d, rows: loads }, { title: d.reportConstraints3d, rows },
       ...(lattice.length ? [{ title: d.shellInfill3d, rows: lattice }] : []),
     ],
     chart: { title: d.reportConvergence3d, x: d.iteration, left: d.compliance, right: d.volumeFraction + ' (%)',
-      stress: d.reportStressAxis3d, empty: d.reportChartEmpty3d, samples: input.samples },
+      stress: input.runStressMPa === undefined ? undefined : {
+        limit: input.runStressMPa, reference: sigma(d.reportStressAllowSubscript3d),
+        label: [...sigma(d.reportStressPeakSubscript3d), { text: ' / ' }, ...sigma(d.reportStressAllowSubscript3d)] as RichText,
+      }, empty: d.reportChartEmpty3d, samples: input.samples },
     verification: { title: d.verifyTitle3d, rows: verified, note: d.reportNotVerified3d },
     footer: { page: d.reportPage3d, engine: `TopoStudio ${appVersion} · ${engineName(input.engine)}`, disclaimer: d.reportDisclaimer3d },
   }

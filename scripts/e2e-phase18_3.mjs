@@ -6,20 +6,24 @@ import { tmpdir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-// Run npm run build before invoking this script. Artifacts stay in the OS temp directory.
+// Run npm run build before invoking this script. Pass the configured base path for a subpath build.
 const out = await mkdtemp(join(tmpdir(), 'topostudio-phase18-3-'))
 const profile = await mkdtemp(join(tmpdir(), 'topostudio-chrome-'))
 const root = resolve('dist')
+const base = process.argv[2] ?? '/'
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.wasm': 'application/wasm' }
 const server = createServer(async (req, res) => {
-  const path = resolve(root, new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html')
   try {
+    const request = new URL(req.url, 'http://localhost').pathname
+    assert(request.startsWith(base))
+    const path = resolve(root, request.slice(base.length) || 'index.html')
     assert(path.startsWith(root + sep))
-    res.writeHead(200, { 'Content-Type': mime[extname(path)] ?? 'application/octet-stream' }).end(await readFile(path))
+    const bytes = await readFile(path)
+    res.writeHead(200, { 'Content-Type': mime[extname(path)] ?? 'application/octet-stream' }).end(bytes)
   } catch { res.writeHead(404).end() }
 })
 await new Promise(ready => server.listen(0, '127.0.0.1', ready))
-const url = 'http://127.0.0.1:' + server.address().port
+const url = 'http://127.0.0.1:' + server.address().port + base
 const chrome = spawn(process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
   '--headless', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-sandbox',
   '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--remote-debugging-port=0',
@@ -49,7 +53,7 @@ function instrument() {
           qa.frames.push({ iteration, volFrac, compliance, done })
         }
         if (data.type === 'verified') qa.verified.push(data.result.mass)
-      if (data.type === 'surface' && data.surface.triangles.length) qa.surfaceReady = true
+        if (data.type === 'surface' && data.surface.triangles.length) qa.surfaceReady = true
         if (data.type === 'restored') qa.restored.push(data.requestId)
         if (data.type === 'error') qa.errors.push(data.issue)
       })
@@ -200,14 +204,27 @@ try {
       await evaluate(lang => [...document.querySelectorAll('.language-switcher button')].find(btn => btn.textContent === lang).click(), lang)
       await sleep(220)
       const violations = await evaluate(() => [...document.querySelectorAll(
-        '.result-header, .result-actions, .project-actions-3d, .recovery-banner-3d, .project-button-3d',
+        '.app-header, .result-header, .result-actions, .project-actions-3d, .recovery-banner-3d, .project-button-3d',
       )].filter(el => el.clientWidth && el.scrollWidth > el.clientWidth)
         .map(el => [el.className, el.scrollWidth, el.clientWidth]))
+      const header = await evaluate(() => {
+        const banner = document.querySelector('.recovery-banner-3d')
+        const header = document.querySelector('.app-header')
+        const rect = header.getBoundingClientRect()
+        const bannerIsFollowingRow = header.nextElementSibling === banner && banner.getBoundingClientRect().top === rect.bottom
+        const languageY = header.querySelector('.language-switcher').getBoundingClientRect().y
+        banner.style.display = 'none'
+        const withoutBanner = header.getBoundingClientRect().height
+        banner.style.removeProperty('display')
+        return { withBanner: rect.height, withoutBanner, bannerIsFollowingRow, languageY }
+      })
       const path = join(out, tab + '-' + lang + '.png')
       const image = await send('Page.captureScreenshot', { format: 'png' })
       await writeFile(path, Buffer.from(image.data, 'base64'))
-      summary.screenshots.push({ tab, lang, path, violations })
+      summary.screenshots.push({ tab, lang, path, violations, header })
       assert.deepEqual(violations, [], tab + ' ' + lang)
+      assert.equal(header.withBanner, header.withoutBanner, 'Recovery banner does not change the header height')
+      assert(header.bannerIsFollowingRow, 'Recovery banner follows the header in its own row')
     }
     await evaluate(() => document.querySelector('.language-switcher button').click())
   }
@@ -216,7 +233,7 @@ try {
   await activate('implicit')
   await screenshots('implicit')
   await click('.recovery-banner-3d button')
-  await wait(() => __qa.restored.length === 1 && !document.querySelector('button.play').disabled &&
+  await wait(() => __qa.restored.length === 1 && document.querySelector('button.play').disabled &&
     !document.querySelector('#panel-fem .verify-button-3d').disabled, 'recovered actions')
   const after = await evaluate(() => ({ iteration: __qa.restores[0].iteration, frames: __qa.frames.length,
     telemetry: [...document.querySelectorAll('#panel-fem .telemetry dd')].filter(cell => !cell.textContent.endsWith('ms')).map(cell => cell.textContent) }))

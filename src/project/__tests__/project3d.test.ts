@@ -89,29 +89,52 @@ it('round-trips an adaptive mesh and rejects inconsistent neighbor and stress ar
   }))
 })
 
-it.each([false, true])('continues projected SIMP bit-exactly on JS (stress=%s)', stress => {
+it('round-trips the optional constrained stress sample and validates its range', () => {
+  const project = projectFixture()
+  const sample = project.solved!.samples[0]
+  sample.maxVonMises = 20
+  sample.stressPeakMPa = 12
+  expect(parseProject3D(serializeProject3D(project)).solved!.samples[0]).toEqual(sample)
+  sample.stressPeakMPa = -1
+  expect(() => parseProject3D(serializeProject3D(project))).toThrow(expect.objectContaining({
+    code: 'field', field: 'solved.samples[0].stressPeakMPa',
+  }))
+})
+
+const maxDelta = (a: Float64Array, b: Float64Array) => a.reduce((max, value, i) => Math.max(max, Math.abs(value - b[i])), 0)
+
+it.each([false, true])('round-trips a projected SIMP checkpoint and resumes on JS (stress=%s)', stress => {
   const params = { ...defaultParams3D, heaviside: true, continuation: 'adaptive' as const,
+    solveTolerance: 'strict' as const, changeTol: 0,
     ...(stress && { stressConstraint: { maxStressMPa: 30, warmupIterations: 0 } }) }
   const problem = makePreset3D('cantilever3d', fixtureGrid, params)
   const original = new Simp3D(problem)
   let frame = original.step()
-  for (let i = 0; i < 4; i++) frame = original.step()
+  for (let i = 1; i < 10; i++) frame = original.step()
   const { displacements: _unused, ...storedFrame } = frame
   const p = projectFixture(true)
   p.params = params
-  p.solved = { state: 'paused', frame: storedFrame, samples: [], solver: { kind: 'simp', ...original.continuationState(), maxIter: params.maxIter } }
+  const checkpoint = { kind: 'simp' as const, ...original.continuationState(), maxIter: params.maxIter }
+  p.solved = { state: 'paused', frame: storedFrame, samples: [], solver: checkpoint }
   const { solver } = parseProject3D(serializeProject3D(p)).solved!
   if (solver?.kind !== 'simp') throw new Error('Missing SIMP state')
-  const a = original.step()
+  expect(encodeValue(solver)).toEqual(encodeValue(checkpoint))
   const restored = new Simp3D(problem, { ...solver, preserveDesign: true })
-  const b = restored.step()
-  expect(b.iteration).toBe(a.iteration)
-  expect(b.density).toEqual(a.density)
-  expect(b.compliance).toBe(a.compliance)
-  expect(restored.designDensity).toEqual(original.designDensity)
+  expect(encodeValue(restored.continuationState())).toEqual(encodeValue(original.continuationState()))
+  if (stress) expect(solver.optimizer?.mma).toBeDefined()
+  // Strict PCG uses a 1e-6 residual tolerance after iteration 10.
+  for (let i = 0; i < 2; i++) {
+    const a = original.step(), b = restored.step()
+    expect(b.iteration).toBe(a.iteration)
+    expect(b.beta).toBe(a.beta)
+    expect(restored.continuationState().stressStart).toBe(original.continuationState().stressStart)
+    expect(maxDelta(a.density, b.density)).toBeLessThanOrEqual(1e-6)
+    expect(maxDelta(original.designDensity, restored.designDensity)).toBeLessThanOrEqual(1e-6)
+    expect(Math.abs(b.compliance / a.compliance - 1)).toBeLessThanOrEqual(1e-6)
+  }
 })
 
-it('continues an organic level set bit-exactly on JS', () => {
+it('round-trips an organic level-set checkpoint and resumes on JS', () => {
   const problem = makePreset3D('cantilever3d', fixtureGrid)
   const original = new LevelSet3D(problem)
   original.step()
@@ -120,13 +143,19 @@ it('continues an organic level set bit-exactly on JS', () => {
   p.mode = 'implicit3d'
   p.implicit = { settings: { ...defaultImplicitSettings, style: 'organicBionic' }, latticeMemory: {},
     surfaceTension: 0.24, color: 'bone', exportResolution: 64 }
-  p.solved = { state: 'paused', frame, samples: [], solver: { kind: 'levelSet', ...original.resumeState() } }
+  const checkpoint = { kind: 'levelSet' as const, ...original.resumeState() }
+  p.solved = { state: 'paused', frame, samples: [], solver: checkpoint }
   const { solver } = parseProject3D(serializeProject3D(p)).solved!
   if (solver?.kind !== 'levelSet') throw new Error('Missing level-set state')
-  const a = original.step()
-  const b = new LevelSet3D(problem, undefined, undefined, solver).step()
-  expect(b.iteration).toBe(a.iteration)
-  expect(b.density).toEqual(a.density)
-  expect(b.phi).toEqual(a.phi)
-  expect(b.compliance).toBe(a.compliance)
+  expect(encodeValue(solver)).toEqual(encodeValue(checkpoint))
+  const restored = new LevelSet3D(problem, undefined, undefined, solver)
+  expect(encodeValue(restored.resumeState())).toEqual(encodeValue(original.resumeState()))
+  // Level-set analysis uses a 1e-8 PCG residual tolerance.
+  for (let i = 0; i < 2; i++) {
+    const a = original.step(), b = restored.step()
+    expect(b.iteration).toBe(a.iteration)
+    expect(maxDelta(a.density, b.density)).toBeLessThanOrEqual(1e-8)
+    expect(maxDelta(a.phi!, b.phi!)).toBeLessThanOrEqual(1e-8)
+    expect(Math.abs(b.compliance / a.compliance - 1)).toBeLessThanOrEqual(1e-8)
+  }
 })

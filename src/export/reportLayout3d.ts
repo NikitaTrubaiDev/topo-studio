@@ -98,7 +98,7 @@ function cover(p: Painter, data: ReportData3D, images: ReportImages) {
     p.text(visual.secondary, margin, top + 428, secondaryWidth, 10, muted)
     if (visual.stress) {
       const x = margin + secondaryWidth + 18, bar = width - secondaryWidth - 18
-      p.text(visual.secondary, x, top + 316, bar, 10, ink, 650)
+      p.text(visual.stress.label, x, top + 316, bar, 10, ink, 650)
       for (let i = 0; i < 100; i++) {
         const color = i / 99 * (implicitStressPalette.length - 1)
         const left = Math.floor(color)
@@ -107,7 +107,7 @@ function cover(p: Painter, data: ReportData3D, images: ReportImages) {
         p.rect(x + i * bar / 100, top + 328, bar / 100 + 0.2, 9, '#' + hex)
       }
       p.text('0', x, top + 351, 12, 9, muted)
-      p.text(visual.stress, x + 18, top + 351, bar - 18, 9, muted)
+      p.text(visual.stress.upper, x + 18, top + 351, bar - 18, 9, muted)
     }
   }
 
@@ -147,14 +147,19 @@ function chart(p: Painter, data: ReportData3D, y: number) {
     p.text(chart.empty, margin, y + 33, width, 10, muted)
     return y + 50
   }
-  const hasStress = chart.samples.some(sample => (sample.maxVonMises ?? 0) > 0)
+  const { stress } = chart
+  const stressRatio = (sample: typeof chart.samples[number]) => {
+    const peak = sample.stressPeakMPa ?? sample.maxVonMises
+    return stress && peak !== undefined ? peak / stress.limit : undefined
+  }
+  const maxRatio = chart.samples.reduce((max, sample) => Math.max(max, stressRatio(sample) ?? 0), 1)
   const maxComp = chart.samples.reduce((max, sample) => Math.max(max, sample.compliance), 1e-12)
-  const maxStress = chart.samples.reduce((max, sample) => Math.max(max, sample.maxVonMises ?? 0), 1e-12)
   const maxVol = Math.max(100, chart.samples.reduce((max, sample) => Math.max(max, 100 * sample.volFrac), 0))
   const l = margin + 42, r = a4Width - margin - 36, top = y + 49, bottom = y + 133
   const start = chart.samples[0].iteration, end = chart.samples.at(-1)!.iteration
   const atX = (i: number) => l + (i - start) / Math.max(1, end - start) * (r - l)
-  const atY = (value: number) => bottom - value * (bottom - top)
+  // Keep the 0–1 grid and leave room above the allowable stress for any overshoot.
+  const atY = (value: number) => bottom - value / maxRatio * (bottom - top)
   p.text(chart.left, margin, top - 8, width / 2, 9, colors[0])
   p.text(chart.right, margin + width * 0.69, top - 8, width * 0.31, 9, colors[1])
   for (let i = 0; i <= 4; i++) {
@@ -168,12 +173,17 @@ function chart(p: Painter, data: ReportData3D, y: number) {
     }
   }
   p.text(chart.x, margin + width / 2 - 35, bottom + 25, 115, 8, muted)
+  if (stress) {
+    p.ctx.setLineDash([4, 3])
+    p.rule(l, atY(1), r, atY(1), colors[2])
+    p.ctx.setLineDash([])
+  }
   const series = [
     { label: chart.left, value: (sample: typeof chart.samples[number]) => sample.compliance / maxComp },
     { label: chart.right, value: (sample: typeof chart.samples[number]) => 100 * sample.volFrac / maxVol },
-    ...(hasStress ? [{ label: chart.stress + ' ' + number(maxStress) + ' MPa',
-      value: (sample: typeof chart.samples[number]) => sample.maxVonMises === undefined ? undefined : sample.maxVonMises / maxStress }] : []),
+    ...(stress ? [{ label: stress.label, value: stressRatio }] : []),
   ]
+  const legendWidth = width / (stress ? 4 : 3)
   series.forEach(({ label, value }, i) => {
     p.ctx.beginPath()
     p.ctx.strokeStyle = colors[i]
@@ -187,10 +197,17 @@ function chart(p: Painter, data: ReportData3D, y: number) {
       p.ctx.lineTo(x, yy)
     }
     p.ctx.stroke()
-    const x = margin + i * width / 3
+    const x = margin + i * legendWidth
     p.rule(x, bottom + 37, x + 13, bottom + 37, colors[i])
-    p.text(label, x + 17, bottom + 40, width / 3 - 21, 8, colors[i])
+    p.text(label, x + 17, bottom + 40, legendWidth - 21, 8, colors[i])
   })
+  if (stress) {
+    const x = margin + 3 * legendWidth
+    p.ctx.setLineDash([4, 3])
+    p.rule(x, bottom + 37, x + 13, bottom + 37, colors[2])
+    p.ctx.setLineDash([])
+    p.text(stress.reference, x + 17, bottom + 40, legendWidth - 21, 8, colors[2])
+  }
   return bottom + 55
 }
 

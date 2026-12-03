@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { decodeValue, encodeValue } from '../../project/codec3d'
 import { defaultParams3D, makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D } from '../../solver3d/surfacePicking3d'
 import { nodeIndex3D, type SimpProblem3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
-async function restoreHarness(engine: 'js' | 'wasm' = 'js') {
+async function restoreHarness(engine: 'js' | 'wasm' = 'js', steps = 1) {
   const events: WorkerEvent3D[] = []
   const scope = {
     onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
@@ -13,7 +14,7 @@ async function restoreHarness(engine: 'js' | 'wasm' = 'js') {
   vi.stubGlobal('self', scope)
   await import('../simp3dWorker')
   const problem = makePreset3D('cantilever3d', presetGrid3D([6, 4, 4]),
-    { ...defaultParams3D, heaviside: true, changeTol: 0 })
+    { ...defaultParams3D, heaviside: true, changeTol: 0, solveTolerance: 'strict' })
   const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
   const frame = () => {
     const event = events.filter(event => event.type === 'frame').at(-1)
@@ -28,7 +29,7 @@ async function restoreHarness(engine: 'js' | 'wasm' = 'js') {
   }
   send({ type: 'preview', problem, requestId: 50, engine })
   await Promise.resolve()
-  send({ type: 'step' })
+  for (let i = 0; i < steps; i++) send({ type: 'step' })
   const initial = frame()
   send({ type: 'capture', requestId: 51 })
   const captured = events.at(-1)
@@ -37,21 +38,35 @@ async function restoreHarness(engine: 'js' | 'wasm' = 'js') {
   return { events, frame, initial, problem, send, captured }
 }
 
-it.each(['js', 'wasm'] as const)('restores a captured %s worker, verifies it and steps to the exact next frame', async engine => {
-  const { events, frame, initial, problem, send, captured } = await restoreHarness(engine)
+it.each(['js', 'wasm'] as const)('round-trips a %s worker checkpoint and continues within PCG tolerance', async engine => {
+  const { events, frame, initial, problem, send, captured } = await restoreHarness(engine, 10)
+  const encoded = encodeValue(captured.solver)
+  const solver = decodeValue(JSON.parse(JSON.stringify(encoded))) as typeof captured.solver
+  expect(encodeValue(solver)).toEqual(encoded)
   send({ type: 'step' })
   const expected = frame()
+  send({ type: 'step' })
+  const expectedNext = frame()
   send({ type: 'preview', problem, requestId: 52, engine })
   await Promise.resolve()
-  send({ type: 'restore', requestId: 53, frame: initial, solver: captured.solver })
+  send({ type: 'restore', requestId: 53, frame: initial, solver })
   expect(events.at(-1)).toEqual({ type: 'restored', requestId: 53, engine })
   send({ type: 'verify', requestId: 54, threshold: 0.3 })
   expect(events.at(-1)).toMatchObject({ type: 'verified', requestId: 54 })
-  send({ type: 'step' })
-  const actual = frame()
-  expect(actual.density).toEqual(expected.density)
-  expect(actual.compliance).toBe(expected.compliance)
-  expect(actual.iteration).toBe(expected.iteration)
+  send({ type: 'capture', requestId: 55 })
+  const restored = events.at(-1)
+  if (restored?.type !== 'captured') throw new Error('Missing restored capture')
+  expect(encodeValue(restored.solver)).toEqual(encoded)
+  for (const reference of [expected, expectedNext]) {
+    send({ type: 'step' })
+    const actual = frame()
+    expect(actual.iteration).toBe(reference.iteration)
+    expect(actual.beta).toBe(reference.beta)
+    const densityDelta = reference.density.reduce((max, value, i) => Math.max(max, Math.abs(value - actual.density[i])), 0)
+    // Strict PCG uses a 1e-6 residual tolerance after iteration 10.
+    expect(densityDelta).toBeLessThanOrEqual(1e-6)
+    expect(Math.abs(actual.compliance / reference.compliance - 1)).toBeLessThanOrEqual(1e-6)
+  }
 })
 
 it('keeps the preview usable after a scoped restore dimension error', async () => {

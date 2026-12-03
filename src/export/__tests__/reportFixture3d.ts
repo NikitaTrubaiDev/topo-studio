@@ -16,7 +16,8 @@ export function reportFixture(): ReportInput3D {
     boundary: { supports: problem.supports, supportRegions: problem.supportRegions, loadCases: problem.loadCases },
     implicit: { ...defaultImplicitSettings, ...shellInfillDefaults, style: 'shellInfill' },
     cutaway: false, secondary: 'stress', stressReference: 12, engine: 'wasm', runStressMPa: 10,
-    samples: [...run.samples.slice(0, 1), { ...run.samples[1], maxVonMises: 12 }], domainFraction: 1,
+    samples: [{ ...run.samples[0], maxVonMises: 25, stressPeakMPa: 8 }, { ...run.samples[1], maxVonMises: 12 }],
+    domainFraction: 1,
     verification: run.verification,
   }
 }

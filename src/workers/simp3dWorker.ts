@@ -13,8 +13,6 @@ import { verifyDesign3D } from '../solver3d/verify3d'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
-// Worker runs can be checkpointed at any iteration, with either analysis engine.
-const reproducibleSteps = true
 let problem: SimpProblem3D | undefined
 let solver: Simp3D | SequencedSimp3D | LevelSet3D | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -102,7 +100,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
       const mesh = generateAdaptiveMesh3D(next)
       problem = { ...next, mesh }
       try {
-        solver = new Simp3D(problem, undefined, undefined, undefined, reproducibleSteps)
+        solver = new Simp3D(problem)
         event = { type: 'preview', requestId, mesh, density: solver.initialDensity(), passive: solver.passiveMasks }
       } catch (error) {
         const masks = effectiveBrickMasks3D(next)
@@ -111,7 +109,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
     } else if (params.overhang !== undefined || passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
-      const fine = new Simp3D(next, undefined, undefined, undefined, reproducibleSteps)
+      const fine = new Simp3D(next)
       if (!params.sequencing) solver = fine
       const density = fine.initialDensity()
       event = { type: 'preview', requestId, density, passive: fine.passiveMasks,
@@ -170,7 +168,7 @@ function restore({ requestId, frame, solver: saved, mesh, runStress, phi }: Extr
     if (runStress) params.stressConstraint = runStress.maxStressMPa === undefined ? undefined
       : { ...params.stressConstraint, maxStressMPa: runStress.maxStressMPa }
     next = new Simp3D({ ...target, params }, saved ? { ...saved, preserveDesign: true }
-      : { design: frame.density, iteration: frame.iteration }, undefined, backend, reproducibleSteps)
+      : { design: frame.density, iteration: frame.iteration }, undefined, backend)
   }
 
   solver?.setBackend()
@@ -184,8 +182,8 @@ function restore({ requestId, frame, solver: saved, mesh, runStress, phi }: Extr
 }
 
 function ensureSolver() {
-  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend, reproducibleSteps)
-    : new Simp3D(problem, undefined, undefined, backend, reproducibleSteps)
+  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend)
+    : new Simp3D(problem, undefined, undefined, backend)
   return solver
 }
 
@@ -210,7 +208,7 @@ function refine(threshold?: number) {
   const start = performance.now()
   const plan = preflightAdaptiveSolver3D(solver.problem, mesh, solver.adaptiveBytes)
   const design = transferAdaptiveDensity3D(mesh, previous, solver.designDensity)
-  const next = new Simp3D({ ...solver.problem, mesh }, solver.continuationState(design, false), plan, undefined, reproducibleSteps)
+  const next = new Simp3D({ ...solver.problem, mesh }, solver.continuationState(design, false), plan)
   let snapshot: TimedSnapshot3D
   try {
     next.setBackend(backend)

@@ -139,6 +139,42 @@ it('restores the display immediately and saves a validated project after capturi
   expect(saved.params.volFrac).toBe(0.33)
 })
 
+it('keeps restored complete transport controls disabled and continues stress on the same worker', () => {
+  const project = projectFixture()
+  project.solved!.state = 'complete'
+  project.solved!.frame.done = true
+  project.solved!.runStressMPa = 30
+  project.controls.stressLimit = { enabled: true, manualMPa: 30 }
+  render({ projectRequest: { id: 1, project } })
+  const worker = ready()
+  const transport = [...mount.querySelectorAll<HTMLButtonElement>('.transport button')]
+  expect(get<HTMLButtonElement>('button.play').disabled).toBe(true)
+  expect(transport.find(button => button.textContent?.endsWith(dictionaries.en.step))?.disabled).toBe(true)
+  expect(transport.find(button => button.textContent?.endsWith(dictionaries.en.reset))?.disabled).toBe(false)
+  expect(get<HTMLButtonElement>('.verify-button-3d').disabled).toBe(false)
+  expect(mount.querySelector('#stress-limit-3d-continue')).toBeNull()
+  const limit = get<HTMLInputElement>('#stress-limit-3d-mpa')
+  act(() => {
+    limit.focus()
+    limit.value = '25'
+    limit.blur()
+  })
+  expect(get<HTMLButtonElement>('#stress-limit-3d-continue').disabled).toBe(false)
+  click('#stress-limit-3d-continue')
+  expect(latest().worker).toBe(worker)
+  expect(latest().commands.map(command => command.type)).toEqual(['preview', 'restore', 'continue', 'start'])
+  expect(latest().commands[2]).toMatchObject({ stressConstraint: { maxStressMPa: 25 } })
+})
+
+it('plays a restored paused checkpoint on the existing worker', () => {
+  render({ projectRequest: { id: 1, project: projectFixture() } })
+  const worker = ready()
+  expect(get<HTMLButtonElement>('button.play').disabled).toBe(false)
+  click('button.play')
+  expect(latest().worker).toBe(worker)
+  expect(latest().commands.map(command => command.type)).toEqual(['preview', 'restore', 'start'])
+})
+
 it.each(languages)('localizes a malformed-load alert and preserves settings in %s', async language => {
   render({}, language)
   const before = latest().worker
