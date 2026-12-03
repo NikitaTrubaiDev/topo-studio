@@ -1,3 +1,4 @@
+import type { Solved3D } from '../project/project3d'
 import type { AdaptiveMesh3D } from '../solver3d/adaptiveMesh3d'
 import type { PassiveMasks } from '../solver/types'
 import type { elementSurface3D } from '../solver3d/mesh3d'
@@ -20,6 +21,9 @@ export type TimedSnapshot3D = Snapshot3D & Partial<Pick<LevelSetSnapshot3D, 'phi
 export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?: LevelSetSettings3D }
   | { type: 'preview'; requestId: number; problem: SimpProblem3D; engine?: SolverEngine3D; levelSet?: LevelSetSettings3D }
   | { type: 'engine'; engine: SolverEngine3D }
+  | { type: 'capture'; requestId: number }
+  | { type: 'restore'; requestId: number; frame: Pick<Solved3D['frame'], 'density' | 'vonMises' | 'iteration' | 'done'>
+      solver?: Solved3D['solver']; mesh?: AdaptiveMesh3D; runStress?: { maxStressMPa?: number }; phi?: Float64Array }
   | { type: 'start' | 'step'; display?: boolean }
   | { type: 'pause' | 'reset' }
   | { type: 'refine'; threshold?: number }
@@ -31,6 +35,8 @@ export type WorkerCommand3D = { type: 'init'; problem: SimpProblem3D; levelSet?:
   | { type: 'continue'; stressConstraint?: StressConstraintParams3D; extraIterations?: number }
 export type WorkerEvent3D = { type: 'frame'; snapshot: TimedSnapshot3D }
   | Preview3D
+  | { type: 'captured'; requestId: number; solver?: Solved3D['solver'] }
+  | { type: 'restored'; requestId: number; engine: SolverEngine3D }
   | { type: 'engine'; engine: SolverEngine3D }
   | { type: 'refined'; mesh: AdaptiveMesh3D; snapshot: TimedSnapshot3D }
   | { type: 'verified'; requestId: number; result: VerificationResult3D }

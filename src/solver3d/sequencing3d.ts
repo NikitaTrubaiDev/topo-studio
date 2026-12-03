@@ -64,12 +64,12 @@ export class SequencedSimp3D {
   /** Fine problem; a continuation replaces its parameters. */
   problem: SimpProblem3D
 
-  constructor(problem: SimpProblem3D, backend?: WasmBackend3D) {
+  constructor(problem: SimpProblem3D, backend?: WasmBackend3D, private readonly reproducibleSteps = false) {
     this.problem = problem
     const coarse = coarseProblem3D(problem)
     validateProblem3D(problem)
     this.backend = backend
-    this.solver = new Simp3D(coarse, undefined, undefined, backend)
+    this.solver = new Simp3D(coarse, undefined, undefined, backend, reproducibleSteps)
   }
 
   get engine() { return this.solver.engine }
@@ -93,7 +93,7 @@ export class SequencedSimp3D {
     }) : coarseDesign
     const brickDesign = prolongDesign3D(coarse, fine, bricks)
     const design = tet ? Float64Array.from({ length: 5 * brickDesign.length }, (_, e) => brickDesign[Math.floor(e / 5)]) : brickDesign
-    const next = new Simp3D(this.problem, this.solver.continuationState(design))
+    const next = new Simp3D(this.problem, this.solver.continuationState(design, false), undefined, undefined, this.reproducibleSteps)
     this.solver.setBackend()
     next.setBackend(this.backend)
     this.solver = next

@@ -1,4 +1,4 @@
-﻿import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import {
   ACESFilmicToneMapping, ArrowHelper, BackSide, BoxGeometry, BufferAttribute, BufferGeometry, Color, ConeGeometry, CylinderGeometry,
   DirectionalLight, DoubleSide, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LineSegments,
@@ -28,11 +28,8 @@ const views = [
   ['iso', 'iso3d', 'hint3dIso'], ['front', 'front3d', 'hint3dFront'], ['top', 'top3d', 'hint3dTop'],
   ['right', 'right3d', 'hint3dRight'], ['fit', 'fit3d', 'hint3dFit'],
 ] as const
-const choices = [
-  ['auto', 'auto3d', 'hint3dAuto'], ['cad', 'smoothCad3d', 'hint3dCAD'],
-  ['stress', 'implicitStress3d', 'hint3dStress'], ['voxels', 'femMesh3d', 'hint3dFemMesh'],
-  ['density', 'meshDensity3d', 'hint3dMeshDensity'],
-] as const
+import { viewChoices3D as choices } from './workbenchOptions3d'
+export interface ViewportCapture3D { capture(): string | undefined }
 export type ViewMode3D = typeof choices[number][0]
 
 const refinementPalette = ['#607fa5', '#34c5dd', '#f1ab49']
@@ -347,6 +344,19 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
   return { model, implicitLayer, ghost, stock, selection, hover, keepIn, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
+    captureFrame() {
+      if (!canvas.clientWidth || !canvas.clientHeight) return undefined
+      cancelAnimationFrame(pendingRender)
+      const requested = quality.requested
+      quality.requested = 'studio'
+      try {
+        draw()
+        return canvas.width && canvas.height ? canvas.toDataURL('image/png') : undefined
+      } finally {
+        quality.requested = requested
+        render()
+      }
+    },
     get raymarch() { return layers.raymarch },
     set raymarch(value) { layers.raymarch = value },
     get picker() { return layers.picker },
@@ -531,7 +541,10 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
 }
 
 export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit,
-  importedModel, showMountingFace, renderQuality = 'auto' }: {
+  importedModel, showMountingFace, renderQuality = 'auto', captureRef, viewSections, onSectionsChange }: {
+  captureRef?: React.Ref<ViewportCapture3D | null>
+  viewSections?: number[]
+  onSectionsChange?: (sections: number[]) => void
   active: boolean
   problem: SimpProblem3D
   density: Float64Array | undefined
@@ -556,6 +569,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const canvas = useRef<HTMLCanvasElement>(null)
   const backend = useRef<ReturnType<typeof createViewportBackend> | undefined>(undefined)
   const scene = useRef<ReturnType<typeof setupScene> | null>(null)
+  useImperativeHandle(captureRef, () => ({ capture: () => scene.current?.captureFrame() }), [])
   const [failed, setFailed] = useState(false)
   const [fallbackNeeded, setFallbackNeeded] = useState(false)
   const [cameraMode, setCameraMode] = useState<CameraMode3D>('nx')
@@ -572,7 +586,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     if (importedModel) { setShowSupports(true); setShowLoads(true) }
   }, [importedModel])
   const [localSections, setSections] = useState([1, 1, 1])
-  const sections = implicit?.sections ?? localSections
+  const sections = implicit?.sections ?? viewSections ?? localSections
   const sectioned = sections.some(value => value < 1)
   const [fem, setFem] = useState<{ request: FemRequest3D; geometry: FemEvent3D }>()
   const femThreshold = problem.mesh && !frame && !showGhost ? Number.MIN_VALUE
@@ -1033,7 +1047,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
         </div>}
       </div>
       <div className="viewport-tools inspection-3d">
-        {!implicit && <SectionPlanes3D sections={sections} setSections={setSections} grid={grid} />}
+        {!implicit && <SectionPlanes3D sections={sections} setSections={onSectionsChange ?? setSections} grid={grid} />}
         {!implicitView && (mode === 'voxels' || refinementView || showGhost) && <div className="mesh-threshold-3d">
           <Tooltip message="hint3dMeshThreshold">
             <label htmlFor="mesh-threshold-3d">{t('threshold')}</label>

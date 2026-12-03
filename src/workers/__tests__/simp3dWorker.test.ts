@@ -4,6 +4,78 @@ import { SurfacePicking3D, stockSurface3D } from '../../solver3d/surfacePicking3
 import { nodeIndex3D, type SimpProblem3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
+async function restoreHarness(engine: 'js' | 'wasm' = 'js') {
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) { events.push(structuredClone(event, { transfer })) },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  const problem = makePreset3D('cantilever3d', presetGrid3D([6, 4, 4]),
+    { ...defaultParams3D, heaviside: true, changeTol: 0 })
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  const frame = () => {
+    const event = events.filter(event => event.type === 'frame').at(-1)
+    if (event?.type !== 'frame') throw new Error('Missing frame')
+    return event.snapshot
+  }
+  if (engine === 'wasm') {
+    const wasm = await import('../../solver3d/wasmBackend')
+    const backend = await wasm.loadWasmBackend3D()
+    if (!backend) throw new Error('Missing WASM backend')
+    vi.spyOn(wasm, 'loadWasmBackend3D').mockResolvedValue(backend)
+  }
+  send({ type: 'preview', problem, requestId: 50, engine })
+  await Promise.resolve()
+  send({ type: 'step' })
+  const initial = frame()
+  send({ type: 'capture', requestId: 51 })
+  const captured = events.at(-1)
+  if (captured?.type !== 'captured') throw new Error('Missing capture')
+  expect(captured.requestId).toBe(51)
+  return { events, frame, initial, problem, send, captured }
+}
+
+it.each(['js', 'wasm'] as const)('restores a captured %s worker, verifies it and steps to the exact next frame', async engine => {
+  const { events, frame, initial, problem, send, captured } = await restoreHarness(engine)
+  send({ type: 'step' })
+  const expected = frame()
+  send({ type: 'preview', problem, requestId: 52, engine })
+  await Promise.resolve()
+  send({ type: 'restore', requestId: 53, frame: initial, solver: captured.solver })
+  expect(events.at(-1)).toEqual({ type: 'restored', requestId: 53, engine })
+  send({ type: 'verify', requestId: 54, threshold: 0.3 })
+  expect(events.at(-1)).toMatchObject({ type: 'verified', requestId: 54 })
+  send({ type: 'step' })
+  const actual = frame()
+  expect(actual.density).toEqual(expected.density)
+  expect(actual.compliance).toBe(expected.compliance)
+  expect(actual.iteration).toBe(expected.iteration)
+})
+
+it('keeps the preview usable after a scoped restore dimension error', async () => {
+  vi.useFakeTimers()
+  const { events, frame, initial, problem, send } = await restoreHarness()
+  send({ type: 'preview', problem, requestId: 52 })
+  send({ type: 'restore', requestId: 53, frame: { ...initial, density: initial.density.slice(1) } })
+  expect(events.at(-1)).toEqual({ type: 'error', issue: 'settings3dError', requestId: 53, recoverable: true })
+  send({ type: 'start' })
+  vi.advanceTimersToNextTimer()
+  expect(frame().iteration).toBe(1)
+  send({ type: 'reset' })
+})
+
+it('continues a restored worker with a new stress limit', async () => {
+  const { events, frame, initial, problem, send, captured } = await restoreHarness()
+  send({ type: 'preview', problem, requestId: 52 })
+  send({ type: 'restore', requestId: 53, frame: initial, solver: captured.solver })
+  send({ type: 'continue', stressConstraint: { maxStressMPa: 25 }, extraIterations: 20 })
+  expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { done: false, stressConstraint: { limitMPa: 25 } } })
+  send({ type: 'step' })
+  expect(frame().iteration).toBe(initial.iteration + 1)
+})
+
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()

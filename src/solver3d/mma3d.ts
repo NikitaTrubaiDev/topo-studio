@@ -46,6 +46,17 @@ interface DualPoint {
  * projected damped-Newton active-set iteration with an exact cyclic
  * coordinate-ascent recovery, and it reports a scale-aware KKT status.
  * `update` keeps the original two-constraint path. */
+export interface MmaResume3D {
+  previous: Float64Array
+  older: Float64Array
+  distance: Float64Array
+  history: number
+  y1: number
+  y2: number
+  y: Float64Array
+  constraints: number
+}
+
 export class Mma3D {
   private readonly previous: Float64Array
   private readonly older: Float64Array
@@ -73,6 +84,29 @@ export class Mma3D {
     this.older = new Float64Array(n)
     this.distance = new Float64Array(n)
     this.model = new Float64Array(10 * n)
+  }
+
+  resumeState(): MmaResume3D {
+    return { previous: this.previous.slice(), older: this.older.slice(), distance: this.distance.slice(),
+      history: this.history, y1: this.y1, y2: this.y2, y: this.y.slice(), constraints: this.constraints }
+  }
+
+  restore(state: MmaResume3D) {
+    if ([state.previous, state.older, state.distance].some(values => values.length !== this.freeOrbits.length) ||
+      state.y.length !== this.y.length || state.constraints < 0 || state.constraints > maxMmaConstraints3D) {
+      throw new ProblemError3D('settings3dError')
+    }
+    this.previous.set(state.previous)
+    this.older.set(state.older)
+    this.distance.set(state.distance)
+    this.history = state.history
+    this.nextY1 = this.y1 = state.y1
+    this.nextY2 = this.y2 = state.y2
+    this.y.set(state.y)
+    this.nextY.set(state.y)
+    this.constraints = state.constraints
+    // A compliance warm-up can accept before an MMA model has been evaluated.
+    if (this.constraints) this.general = new Float64Array((6 + 2 * this.constraints) * this.freeOrbits.length)
   }
 
   reset() {

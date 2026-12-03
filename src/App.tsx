@@ -21,6 +21,9 @@ import { importDrawing2D, rasterizeDrawing2D } from './solver/import2d'
 import { ManufacturingDensity } from './solver/manufacturing'
 import type { TimedSnapshot, WorkerCommand, WorkerEvent } from './workers/protocol'
 
+import type { openAutosave3D, StoredSession3D } from './project/autosave3d'
+import type { Project3D } from './project/project3d'
+
 const initialHistory: DesignHistory = { past: [], future: [] }
 
 function preserveDrawingVoid(design: Design, drawingMask?: Uint8Array): Design {
@@ -51,10 +54,38 @@ export type WorkbenchProps = {
   header: (transport: ReactNode) => ReactNode
   solverBlocked?: boolean
   onSolverBusyChange?: (busy: boolean) => void
+  projectRequest?: { id: number; project: Project3D }
+  onProjectConsumed?: (id: number) => void
+  openProject?: (project: Project3D) => void
+  autosave?: boolean
 }
 
 export default function App() {
   const [tab, setTab] = useState<WorkbenchTab>('planar')
+  const [projectRequest, setProjectRequest] = useState<WorkbenchProps['projectRequest']>()
+  const nextProject = useRef(0)
+  const [recovery, setRecovery] = useState<StoredSession3D>()
+  const [recoveryReady, setRecoveryReady] = useState(false)
+  const recoveryStore = useRef<ReturnType<typeof openAutosave3D> | undefined>(undefined)
+  const projectTab = (project: Project3D) => project.mode === 'fem3d' ? 'fem' : 'implicit'
+  function openProject(project: Project3D) {
+    setProjectRequest({ id: ++nextProject.current, project })
+    setTab(projectTab(project))
+  }
+  useEffect(() => {
+    let alive = true
+    void import('./project/autosave3d').then(({ openAutosave3D: open }) => {
+      if (!alive) return
+      const store = recoveryStore.current = open()
+      return store.read()
+    }).then(session => {
+      if (alive) {
+        setRecovery(session)
+        setRecoveryReady(true)
+      }
+    })
+    return () => { alive = false }
+  }, [])
   const [visited, setVisited] = useState<WorkbenchTab[]>(['planar'])
   const [solverOwner, setSolverOwner] = useState<WorkbenchTab>()
   const [transportSlot, setTransportSlot] = useState<HTMLDivElement | null>(null)
@@ -95,6 +126,18 @@ export default function App() {
   return <LanguageContext.Provider value={language}><LengthUnitContext.Provider value={lengthUnit}>
     <WorkbenchHeader tab={tab} setTab={setTab} description={description} language={language} setLanguage={setLanguage}
       lengthUnit={lengthUnit} setLengthUnit={setLengthUnit} transport={<div className="transport-slot" ref={setTransportSlot} />} />
+    {recovery && <div className="recovery-banner-3d" role="status">
+      <span>{dictionaries[language].restoreSession3d} · {dictionaries[language][recovery.mode === 'fem3d' ? 'tabFem3d' : 'tabImplicit3d']}
+        {' · '}{recovery.project.model.kind === 'preset' ? dictionaries[language][recovery.project.model.preset] : recovery.title}
+        {' · '}{new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(recovery.savedAt))}</span>
+      <button type="button" className="tool-button" onClick={() => { openProject(recovery.project); setRecovery(undefined) }}>
+        {dictionaries[language].restoreAction3d}</button>
+      <button type="button" className="tool-button" onClick={() => {
+        setRecovery(undefined)
+        setRecoveryReady(false)
+        void recoveryStore.current?.clear().finally(() => setRecoveryReady(true))
+      }}>{dictionaries[language].dismissAction3d}</button>
+    </div>}
     {workbenchTabs.map(([mode]) => {
       const Pane = workbenches[mode]
       const selected = mode === tab
@@ -103,6 +146,9 @@ export default function App() {
         {visited.includes(mode) && <div inert={selected && solverBlocked}>
           <Suspense>
             <Pane active={selected && !solverBlocked} solverBlocked={!selected || solverBlocked} onSolverBusyChange={busyHandlers[mode]}
+              projectRequest={selected && projectRequest && projectTab(projectRequest.project) === mode ? projectRequest : undefined}
+              onProjectConsumed={id => setProjectRequest(current => current?.id === id ? undefined : current)}
+              openProject={openProject} autosave={recoveryReady && !recovery}
               header={transport => selected && transportSlot ? createPortal(transport, transportSlot) : null} />
           </Suspense>
         </div>}

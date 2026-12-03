@@ -282,15 +282,19 @@ export class LevelSet3D {
 
   constructor(readonly problem: SimpProblem3D, { surfaceTension }: LevelSetSettings3D = {
     surfaceTension: defaultSurfaceTension3D,
-  }, backend?: WasmBackend3D) {
+  }, backend?: WasmBackend3D, resume?: { phi: Float64Array; iteration: number }) {
     checkSurfaceTension(surfaceTension)
     if ((problem.elementType && problem.elementType !== 'hex8') || problem.material.Emin >= problem.material.E0) {
       throw new ProblemError3D('settings3dError')
     }
     this.setup = validateProblem3D(problem)
     this.analysis = new Analysis3D(problem, this.setup.fixed, this.setup.forces, backend,
-      this.setup.directions, this.setup.gravity)
-    this.phi = initialLevelSet3D(problem.grid, this.setup.brickMasks)
+      this.setup.directions, this.setup.gravity, undefined, true)
+    if (resume && (resume.phi.length !== elementCount(problem.grid) || !resume.phi.every(Number.isFinite) ||
+      !Number.isSafeInteger(resume.iteration) || resume.iteration < 0)) throw new ProblemError3D('settings3dError')
+    const stock = initialLevelSet3D(problem.grid, this.setup.brickMasks)
+    this.phi = resume?.phi.slice() ?? stock
+    this.iteration = resume?.iteration ?? 0
     this.density = this.phi.map(materialFraction)
     this.candidate = this.phi.slice()
     this.candidateDensity = this.density.slice()
@@ -301,12 +305,14 @@ export class LevelSet3D {
     this.paths = new Uint8Array(this.phi.length)
     this.fixed = Int8Array.from(this.setup.solid, (solid, e) => solid - this.setup.voidMask[e])
     this.solidCount = this.setup.solid.reduce((count, solid) => count + solid, 0)
-    this.volume = this.setup.allowed
+    this.volume = resume ? this.density.reduce((sum, value) => sum + value, 0) : this.setup.allowed
     this.orbitSizes = new Uint8Array(this.phi.length)
     for (const rep of this.setup.representatives) this.orbitSizes[rep]++
     this.diffusion = new ReactionDiffusion3D(problem.grid, surfaceTension)
-    this.connectivity = new SolidConnectivity3D(problem, this.diffusion.neighbors, this.phi, this.setup.forces, this.setup.supports)
+    this.connectivity = new SolidConnectivity3D(problem, this.diffusion.neighbors, stock, this.setup.forces, this.setup.supports)
   }
+
+  resumeState() { return { phi: this.phi.slice(), iteration: this.iteration } }
 
   get engine() { return this.analysis.engine }
   get passiveMasks() { return this.setup.brickMasks }

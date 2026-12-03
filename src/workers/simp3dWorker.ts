@@ -13,6 +13,8 @@ import { verifyDesign3D } from '../solver3d/verify3d'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
+// Worker runs can be checkpointed at any iteration, with either analysis engine.
+const reproducibleSteps = true
 let problem: SimpProblem3D | undefined
 let solver: Simp3D | SequencedSimp3D | LevelSet3D | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -21,6 +23,7 @@ let finished = false
 let engineRequest = 0
 let backend: WasmBackend3D | undefined
 let previewNeedsProjection = false
+let levelSetSettings: LevelSetSettings3D | undefined
 let latest: Pick<TimedSnapshot3D, 'density' | 'vonMises' | 'iteration'> | undefined
 let verificationDensity: Float64Array | undefined
 let displayRun = false
@@ -41,6 +44,7 @@ function reset() {
   const previous = solver
   backend = undefined
   previewNeedsProjection = false
+  levelSetSettings = undefined
   solver = undefined
   problem = undefined
   finished = false
@@ -83,6 +87,7 @@ function levelSetProblem(next: SimpProblem3D) {
 
 function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D, levelSet?: LevelSetSettings3D) {
   reset()
+  levelSetSettings = levelSet
   if (levelSet) next = levelSetProblem(next)
   problem = next
   const { grid, params, passive, elementType = 'hex8' } = next
@@ -97,7 +102,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
       const mesh = generateAdaptiveMesh3D(next)
       problem = { ...next, mesh }
       try {
-        solver = new Simp3D(problem)
+        solver = new Simp3D(problem, undefined, undefined, undefined, reproducibleSteps)
         event = { type: 'preview', requestId, mesh, density: solver.initialDensity(), passive: solver.passiveMasks }
       } catch (error) {
         const masks = effectiveBrickMasks3D(next)
@@ -106,7 +111,7 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
     } else if (params.overhang !== undefined || passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
-      const fine = new Simp3D(next)
+      const fine = new Simp3D(next, undefined, undefined, undefined, reproducibleSteps)
       if (!params.sequencing) solver = fine
       const density = fine.initialDensity()
       event = { type: 'preview', requestId, density, passive: fine.passiveMasks,
@@ -136,9 +141,51 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
   if (engine) void selectEngine(engine)
 }
 
+function capture(requestId: number) {
+  if (solver instanceof LevelSet3D) {
+    send({ type: 'captured', requestId, solver: { kind: 'levelSet', ...solver.resumeState() } })
+    return
+  }
+  const state = solver?.continuationState()
+  send({ type: 'captured', requestId, solver: state && solver
+    ? { kind: 'simp', ...state, maxIter: solver.problem.params.maxIter } : undefined })
+}
+
+function restore({ requestId, frame, solver: saved, mesh, runStress, phi }: Extract<WorkerCommand3D, { type: 'restore' }>) {
+  stop()
+  if (!problem) throw new ProblemError3D('settings3dError')
+  const target = mesh ? { ...problem, mesh } : problem
+  const elements = target.mesh?.stats.elements ?? elementCount(target.grid, target.elementType)
+  if (frame.density.length !== elements || (frame.vonMises.length !== 0 && frame.vonMises.length !== elements) ||
+    (saved?.kind === 'simp' && saved.design.length !== elements)) throw new ProblemError3D('settings3dError')
+
+  let next: Simp3D | LevelSet3D
+  if (levelSetSettings) {
+    const resume = saved?.kind === 'levelSet' ? saved : phi && { phi, iteration: frame.iteration }
+    if (!resume || saved?.kind === 'simp') throw new ProblemError3D('settings3dError')
+    next = new LevelSet3D(target, levelSetSettings, backend, resume)
+  } else {
+    if (saved?.kind === 'levelSet') throw new ProblemError3D('settings3dError')
+    const params = { ...target.params, sequencing: undefined, maxIter: Math.max(target.params.maxIter, saved?.maxIter ?? 0) }
+    if (runStress) params.stressConstraint = runStress.maxStressMPa === undefined ? undefined
+      : { ...params.stressConstraint, maxStressMPa: runStress.maxStressMPa }
+    next = new Simp3D({ ...target, params }, saved ? { ...saved, preserveDesign: true }
+      : { design: frame.density, iteration: frame.iteration }, undefined, backend, reproducibleSteps)
+  }
+
+  solver?.setBackend()
+  solver = next
+  problem = next.problem
+  verificationDensity = frame.density.slice()
+  latest = target.mesh ? { iteration: frame.iteration, density: verificationDensity, vonMises: frame.vonMises.slice() } : undefined
+  finished = frame.done
+  reportEngineFallback(next)
+  send({ type: 'restored', requestId, engine: next.engine })
+}
+
 function ensureSolver() {
-  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend)
-    : new Simp3D(problem, undefined, undefined, backend)
+  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend, reproducibleSteps)
+    : new Simp3D(problem, undefined, undefined, backend, reproducibleSteps)
   return solver
 }
 
@@ -153,6 +200,8 @@ function refine(threshold?: number) {
   stop()
   displayLatest()
   if (!latest) return
+  // Settings-only capture fallback can leave a valid adaptive display without stress.
+  if (!latest.vonMises.length) latest = solver.step(false, true)
   const mesh = generateAdaptiveMesh3D(solver.problem, { mesh: previous, density: latest.density, vonMises: latest.vonMises, threshold })
   if (mesh === previous) {
     send({ type: finished ? 'done' : 'paused' })
@@ -161,7 +210,7 @@ function refine(threshold?: number) {
   const start = performance.now()
   const plan = preflightAdaptiveSolver3D(solver.problem, mesh, solver.adaptiveBytes)
   const design = transferAdaptiveDensity3D(mesh, previous, solver.designDensity)
-  const next = new Simp3D({ ...solver.problem, mesh }, solver.continuationState(design), plan)
+  const next = new Simp3D({ ...solver.problem, mesh }, solver.continuationState(design, false), plan, undefined, reproducibleSteps)
   let snapshot: TimedSnapshot3D
   try {
     next.setBackend(backend)
@@ -258,9 +307,16 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         break
       case 'init':
         reset()
+        levelSetSettings = data.levelSet
         problem = data.levelSet ? levelSetProblem(data.problem) : data.problem
         if (data.levelSet) solver = new LevelSet3D(problem, data.levelSet)
         else ensureSolver()
+        break
+      case 'capture':
+        capture(data.requestId)
+        break
+      case 'restore':
+        restore(data)
         break
       case 'start':
         if (data.display !== undefined) displayRun = data.display
@@ -301,8 +357,8 @@ scope.onmessage = ({ data }: MessageEvent<WorkerCommand3D>) => {
         break
     }
   } catch (error) {
-    report(error, data.type === 'refine' || data.type === 'verify' || data.type === 'continue',
-      data.type === 'verify' ? data.requestId : undefined)
+    const scoped = data.type === 'verify' || data.type === 'restore' || data.type === 'capture'
+    report(error, scoped || data.type === 'refine' || data.type === 'continue', scoped ? data.requestId : undefined)
     if ((data.type === 'refine' || data.type === 'continue') && finished) send({ type: 'done' })
   }
 }

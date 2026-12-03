@@ -217,7 +217,7 @@ export class Analysis3D {
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
     backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, readonly gravity?: GravityIntegration3D,
-    passiveVoid?: Uint8Array) {
+    passiveVoid?: Uint8Array, private readonly reproducibleSteps = false) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
@@ -449,6 +449,9 @@ export class Analysis3D {
         this.gravity.addForce(c, force, density)
         for (let d = 0; d < force.length; d++) if (fixed[d]) force[d] = 0
       }
+      // Checkpoint-enabled runs reproduce this solve from the design alone.
+      // Keep warm starts on the standalone WASM analysis path.
+      if (!wasm || this.reproducibleSteps) u.fill(0)
       const wasmResult = wasm?.solve(force, u, tolerance)
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
@@ -484,13 +487,18 @@ export class Analysis3D {
   }
 }
 
-type ContinuationState3D = { design: Float64Array; iteration: number; beta?: number; eta?: number;
+export type ContinuationState3D = { design: Float64Array; iteration: number; beta?: number; eta?: number;
   stageIterations?: number; change?: number
   /** Same solver grid and density parameters, so the design can be resumed exactly. */
   preserveDesign?: boolean
   /** Iteration after which the stress constraint is active. Without it, a stress
    * run continued from this state activates the constraint at once. */
-  stressStart?: number }
+  stressStart?: number
+  optimizer?: {
+    mma?: ReturnType<Mma3D['resumeState']>
+    stress?: { active: boolean; adaptiveStart: boolean; move: number; violation?: number; normalization?: number }
+  }
+}
 
 export class Simp3D {
   private readonly setup
@@ -580,7 +588,8 @@ export class Simp3D {
   private readonly estimatedAdaptiveBytes: number
 
   constructor(input: SimpProblem3D, previous?: ContinuationState3D,
-    prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D) {
+    prepared?: ReturnType<typeof preflightAdaptiveSolver3D>, backend?: WasmBackend3D,
+    readonly reproducibleSteps = false) {
     if (input.params.branching && (input.elementType === 'adaptiveTet4' || input.mesh)) throw new ProblemError3D('settings3dError')
     if (input.params.overhang !== undefined && (input.elementType === 'adaptiveTet4' || input.mesh)) {
       throw new ProblemError3D('settings3dError')
@@ -660,8 +669,11 @@ export class Simp3D {
     this.lastChange = previous?.change ?? Infinity
     if (previous) {
       this.design.set(previous.design)
-      if (this.overhang && previous.preserveDesign) this.printedVolumeBounds()
-      else {
+      if (previous.preserveDesign) {
+        if (this.overhang) this.printedVolumeBounds()
+        if (previous.optimizer?.mma) this.mma?.restore(previous.optimizer.mma)
+        if (this.stress && previous.optimizer?.stress) Object.assign(this.stress, previous.optimizer.stress)
+      } else {
         if (this.orbitValues && this.orbitVolume) {
           for (let e = 0; e < count; e++) this.orbitValues[representatives[e]] += this.design[e] * this.volumes[e]
           for (let e = 0; e < count; e++) this.design[e] = this.orbitValues[representatives[e]] / this.orbitVolume[representatives[e]]
@@ -678,10 +690,13 @@ export class Simp3D {
   }
 
   get designDensity() { return this.design.slice() }
-  continuationState(design = this.designDensity): ContinuationState3D {
+  continuationState(design = this.designDensity, optimizer = true): ContinuationState3D {
     return { design, iteration: this.iteration, beta: this.beta, eta: this.eta,
       stageIterations: this.stageIterations, change: this.lastChange,
-      ...(this.stress && { stressStart: this.stressStart }) }
+      ...(this.stress && { stressStart: this.stressStart }),
+      ...(optimizer && this.mma && { optimizer: { mma: this.mma.resumeState(),
+        ...(this.stress && { stress: { active: this.stress.active, adaptiveStart: this.stress.adaptiveStart,
+          move: this.stress.move, violation: this.stress.violation, normalization: this.stress.normalization } }) } }) }
   }
   get engine(): SolverEngine3D { return this.backend ? 'wasm' : 'js' }
   get adaptiveBytes() {
@@ -1077,7 +1092,8 @@ export class Simp3D {
   private createAnalysis() {
     return new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend,
       this.setup.directions, this.setup.gravity,
-      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined)
+      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined,
+      this.reproducibleSteps)
   }
 
   /** Trial projection for the volume corrections. Keep the analysis-point
@@ -1357,10 +1373,10 @@ export const defaultContinuationIterations3D = 80
 export function continueSimp3D(solver: Simp3D, options: Continuation3D = {}, backend?: WasmBackend3D) {
   const extra = options.extraIterations ?? defaultContinuationIterations3D
   if (!Number.isSafeInteger(extra) || extra < 1) throw new ProblemError3D('settings3dError')
-  const state = solver.continuationState()
+  const state = solver.continuationState(undefined, false)
   const { stressConstraint: _previous, ...base } = solver.problem.params
   const params: SimpParams3D = { ...base, maxIter: Math.max(base.maxIter, state.iteration + extra),
     ...(options.stressConstraint && { stressConstraint: { ...options.stressConstraint, warmupIterations: 0 } }) }
   return new Simp3D({ ...solver.problem, params },
-    { ...state, preserveDesign: true, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend)
+    { ...state, preserveDesign: true, stressStart: Math.max(0, state.iteration - 1) }, undefined, backend, solver.reproducibleSteps)
 }
