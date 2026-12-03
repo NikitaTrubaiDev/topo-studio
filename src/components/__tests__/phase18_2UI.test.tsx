@@ -69,23 +69,48 @@ it('toggles the FEM filter, chooses a compatible axis and restarts the solver on
   expect(checkbox.labels![0].textContent).toContain(dictionaries.en.overhang3d)
   expect(checkbox.checked).toBe(false)
   click('#overhang-3d-toggle')
-  expect(query<HTMLSelectElement>('#build-direction-3d').value).toBe('+Y')
+  expect(query<HTMLSelectElement>('#overhang-3d-direction').value).toBe('+Y')
   expect(option('#symmetry-3d', 'y').disabled).toBe(true)
   click('#overhang-3d-toggle')
   choose('#symmetry-3d', 'y')
   click('#overhang-3d-toggle')
-  const select = query<HTMLSelectElement>('#build-direction-3d')
+  const select = query<HTMLSelectElement>('#overhang-3d-direction')
   expect(Array.from(select.options, item => item.value)).toEqual([...buildDirections3D])
   expect(select.value).toBe('+X')
-  expect(option('#build-direction-3d', '+Y').disabled).toBe(true)
-  expect(option('#build-direction-3d', '-Y').disabled).toBe(true)
+  expect(option('#overhang-3d-direction', '+Y').disabled).toBe(true)
+  expect(option('#overhang-3d-direction', '-Y').disabled).toBe(true)
   expect(option('#symmetry-3d', 'x').disabled).toBe(true)
   const first = latestPreview()
   expect(first.preview.problem.params.overhang).toBe('+X')
-  choose('#build-direction-3d', '-Z')
+  choose('#overhang-3d-direction', '-Z')
   expect(latestPreview().worker).not.toBe(first.worker)
   expect(latestPreview().preview.problem.params.overhang).toBe('-Z')
   expect(query('.build-chip-3d').textContent).toBe('Build -Z')
+})
+
+it.each(languages)('explains a preset symmetry conflict and lets the user recover in %s', language => {
+  render(Workbench3D, language)
+  const toggle = '#overhang-3d-toggle'
+  const direction = '#overhang-3d-direction'
+  const checkbox = query<HTMLInputElement>(toggle)
+  click(toggle)
+  choose(direction, '+X')
+  expect(latestPreview().preview.problem.params.overhang).toBe('+X')
+
+  choose('#preset-3d', 'droneFrame')
+  const { preview } = latestPreview()
+  expect(preview.problem.params.symmetry).toBe('xzDiag')
+  expect(preview.problem.params.overhang).toBeUndefined()
+  expect(checkbox.checked).toBe(false)
+  expect(query('#overhang-3d-hint').textContent).toBe(dictionaries[language].hint3dOverhangConflict.replace('{direction}', '+X'))
+  expect(query<HTMLSelectElement>(direction).value).toBe('+X')
+  expect(option(direction, '+X').disabled).toBe(true)
+  expect(option(direction, '+Y').disabled).toBe(false)
+
+  choose(direction, '+Y')
+  expect(checkbox.checked).toBe(true)
+  expect(mount.querySelector('#overhang-3d-hint')).toBeNull()
+  expect(latestPreview().preview.problem.params.overhang).toBe('+Y')
 })
 
 it.each(['tet4', 'adaptiveTet4'])('shows the localized unavailable hint on %s', elementType => {
@@ -141,6 +166,9 @@ it('shares the filter between both skeletal styles and disarms it when switching
     .find(button => button.textContent === dictionaries.ru[label])!.click())
   expect(query<HTMLInputElement>(toggle).disabled).toBe(false)
   click(toggle)
+  const direction = query<HTMLSelectElement>('#implicit-overhang-3d-direction')
+  expect(direction.value).toBe('+Y')
+  expect(direction.labels?.[0]?.htmlFor).toBe('implicit-overhang-3d-direction')
   expect(latestPreview().preview.problem.params.overhang).toBe('+Y')
   selectStyle('shellInfill3d')
   expect(query<HTMLInputElement>(toggle).checked).toBe(true)
@@ -155,7 +183,8 @@ it('shares the filter between both skeletal styles and disarms it when switching
 it('provides all DfAM messages and their interpolation tokens in EN, DE and RU', () => {
   const keys = ['overhang3d', 'buildDirection3d', 'buildUp3d', 'buildDown3d', 'buildPosX3d', 'buildNegX3d', 'buildPosZ3d',
     'buildNegZ3d', 'unsupportedOverhangs3d', 'unsupportedPassive3d', 'overhangAngles3d', 'printability3d', 'buildCue3d',
-    'hint3dOverhang', 'hint3dOverhangUnavailable', 'hint3dOverhangSymmetry', 'hint3dBuildDirection', 'hint3dOverhangReadout'] as const
+    'hint3dOverhang', 'hint3dOverhangUnavailable', 'hint3dOverhangSymmetry', 'hint3dOverhangConflict', 'hint3dBuildDirection',
+    'hint3dOverhangReadout'] as const
   for (const language of languages) for (const key of keys) {
     expect(dictionaries[language][key]).toBeTruthy()
     expect(dictionaries[language][key].match(/\{\w+\}/g)).toEqual(dictionaries.en[key].match(/\{\w+\}/g))

@@ -112,7 +112,7 @@ export function validateProblem3D(problem: SimpProblem3D) {
     allowed += 1 - voidMask[e]
   }
   const target = count * params.volFrac
-  if (target < solids - 1e-9 || (!params.overhang && target > allowed + 1e-9)) throw new ProblemError3D('volume3dError')
+  if (target < solids - 1e-9 || target > allowed + 1e-9) throw new ProblemError3D('volume3dError')
   const validNode = (node: number) => Number.isInteger(node) && node >= 0 && node < nodes
   for (const support of supports) {
     if (!validNode(support.node)) throw new ProblemError3D('support3dError')

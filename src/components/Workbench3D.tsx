@@ -216,6 +216,7 @@ const buildDirectionLabels3D = {
 
 export type OverhangControlProps = {
   direction?: BuildDirection3D
+  requested?: BuildDirection3D
   grid: Grid3D
   symmetry?: Symmetry3D
   unavailable: boolean
@@ -223,29 +224,36 @@ export type OverhangControlProps = {
   change: (direction?: BuildDirection3D) => void
 }
 
-export function Overhang3D({ id, direction, grid, symmetry, unavailable, status, change }: OverhangControlProps & { id: string }) {
+export function Overhang3D({ id, direction, requested, grid, symmetry, unavailable, status, change }: OverhangControlProps & { id: string }) {
   const { t, fixed, number } = useTranslation()
   const allowed = buildDirections3D.find(value => !overhangSymmetryConflict3D(value, symmetry, grid))
   const disabled = unavailable || !allowed
   const hint = unavailable ? 'hint3dOverhangUnavailable' : !allowed ? 'hint3dOverhangSymmetry' : undefined
+  const conflict = !disabled && requested && !direction
+  const hintText = conflict ? t('hint3dOverhangConflict').replace('{direction}', requested) : hint && t(hint)
+  const hintId = hintText ? `${id}-hint` : undefined
+  const directionId = `${id}-direction`
+  const selectedDirection = direction ?? requested
   const angles = direction && (status?.anglesDeg ?? overhangAngles3D(grid, direction))
   return <div className="overhang-3d">
     <Tooltip message={hint ?? 'hint3dOverhang'} info={t('overhang3d')}>
       <label className="check-field">
         <input id={`${id}-toggle`} type="checkbox" checked={!disabled && !!direction} disabled={disabled}
-          aria-describedby={hint ? `${id}-hint` : undefined}
+          aria-describedby={hintId}
           onChange={event => change(event.target.checked ? allowed : undefined)} />
         {t('overhang3d')}
       </label>
     </Tooltip>
-    {hint && <p className="hint" id={`${id}-hint`}>{t(hint)}</p>}
-    {!disabled && direction && <>
-      <LabeledControl id="build-direction-3d" name={t('buildDirection3d')} tip="hint3dBuildDirection">
-        <select id="build-direction-3d" value={direction} onChange={event => change(event.target.value as BuildDirection3D)}>
+    {hintText && <p className="hint" id={hintId}>{hintText}</p>}
+    {!disabled && selectedDirection &&
+      <LabeledControl id={directionId} name={t('buildDirection3d')} tip="hint3dBuildDirection">
+        <select id={directionId} value={selectedDirection} aria-describedby={hintId}
+          onChange={event => change(event.target.value as BuildDirection3D)}>
           {buildDirections3D.map(value => <option key={value} value={value}
             disabled={overhangSymmetryConflict3D(value, symmetry, grid)}>{t(buildDirectionLabels3D[value])}</option>)}
         </select>
-      </LabeledControl>
+      </LabeledControl>}
+    {!disabled && direction && <>
       {status && <p className={`overhang-readout-3d ${status.violationPct <= 2 ? 'ok' : 'warn'}`}>
         {t('unsupportedOverhangs3d').replace('{percent}', fixed(status.violationPct, 1))}
       </p>}
@@ -1186,7 +1194,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     change: changeStressLimit, heavisideHint: !ImplicitSetup && !params.heaviside,
     ...(stressPending && { continuation: { label: selectedStressMPa === undefined ? 'continueNoStress3d' : 'continueStress3d',
       disabled: !canContinueStress, run: () => send('start') } }) }
-  const overhangControl: OverhangControlProps = { direction: activeOverhang, grid, symmetry: params.symmetry,
+  const overhangControl: OverhangControlProps = { direction: activeOverhang, requested: overhang, grid, symmetry: params.symmetry,
     unavailable: !overhangAllowed, status: frame?.overhang ?? preview?.overhang, change: changeOverhang }
   // Lite frames defer stress: keep showing the safety factors of the latest full frame instead of blanking them.
   const metricFrame = useMemo(() => frame && stressFrame && !frame.vonMises.length ? { ...frame,

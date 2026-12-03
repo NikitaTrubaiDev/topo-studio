@@ -73,18 +73,23 @@ it('retains the build direction, re-derived masks and telemetry across coarse-to
 })
 
 it('reports the maximum printable volume and saturates OC without Heaviside', () => {
-  const base = tiny({ heaviside: false, volFrac: 0.95 })
+  const base = tiny({ heaviside: false })
   const { grid } = base
   const voidMask = new Uint8Array(elementCount(grid))
   for (let x = 1; x < grid.nelx; x++) for (let z = 0; z < grid.nelz; z++) {
     voidMask[elementIndex(grid, x, 0, z)] = 1
   }
-  const solver = new Simp3D({ ...base, passive: { void: voidMask } })
+  const allowed = 1 - voidMask.reduce((sum, bit) => sum + bit, 0) / voidMask.length
+  const target = 0.78
+  const problem = { ...base, params: { ...base.params, volFrac: target }, passive: { void: voidMask } }
+  const solver = new Simp3D(problem)
   const expected = solver.volumeAt(Float64Array.from(voidMask, bit => 1 - bit), { gradient: false }).value / voidMask.length
   expect(solver.volumeRange[1]).toBe(expected)
-  expect(expected).toBeLessThan(1 - voidMask.reduce((sum, bit) => sum + bit, 0) / voidMask.length)
+  expect(solver.volumeRange[1]).toBeLessThan(target)
+  expect(target).toBeLessThanOrEqual(allowed)
   expect(solver.step().volFrac).toBe(expected)
   expect(solver.step().volFrac).toBe(expected)
+  expect(() => new Simp3D({ ...problem, params: { ...problem.params, overhang: '+Y', volFrac: 0.95 } })).toThrow('volume3dError')
 })
 
 it('continues the current printed design with and without stress and exercises both MMA paths', () => {
