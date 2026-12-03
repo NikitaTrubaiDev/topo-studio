@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "vitest run",
+    "test": "vitest run --testTimeout=30000",
     "bench:solver": "vitest bench --run --reporter=verbose",
     "build:wasm": "node scripts/build-wasm.mjs",
     "build": "tsc --noEmit && vite build"

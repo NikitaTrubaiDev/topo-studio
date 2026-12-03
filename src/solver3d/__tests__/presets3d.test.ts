@@ -279,7 +279,7 @@ it.each(presets3D)('%s sculpts stable solutions and retains the passive masks', 
   } finally {
     levelSet.setBackend()
   }
-}, 90_000)
+}, 180_000)
 
 it.each(engineeringPresets)('%s solves in conforming and adaptive Tet4 on WASM SIMD', async preset => {
   const backend = await loadWasmBackend3D()

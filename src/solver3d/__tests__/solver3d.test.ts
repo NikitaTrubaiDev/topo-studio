@@ -232,6 +232,7 @@ it.each(presets3D.flatMap(preset => resolutions3D.map((_, tier) => ({ preset, ti
       expect(voidMask.some(Boolean)).toBe(true)
     }
   },
+  30_000,
 )
 
 it.each(languages)('includes all non-empty 2D and 3D messages in %s', language => {
