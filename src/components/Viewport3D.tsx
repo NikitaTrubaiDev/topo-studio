@@ -21,6 +21,8 @@ import { createSoftwareViewport3D } from './softwareViewport3D'
 import { designDomainMesh3D, firstVisibleMeshHit3D, pointVisible3D, snapEditNode3D } from './viewportPicking3d'
 import { selectionModes3D, type BoundaryEntry3D } from './LoadsConstraints3D'
 import { addKeepInGlyphs3D, addRegionGlyphs3D, targetHighlight3D } from './boundaryGlyphs3d'
+import { createEraseGlyphs3D, eraseCandidates3D, eraseSegmentContinuous3D, touchEraseCapsule3D, type EraseTarget3D } from './boundaryErase3d'
+import { useLatestSurfaceJob3D } from './surfaceJobs3d'
 import { Tooltip } from './Tooltip'
 import type { FemEvent3D, FemGeometry3D, FemRequest3D, ImplicitExportRequest3D, TimedSnapshot3D } from '../workers/protocol3d'
 
@@ -41,6 +43,12 @@ export const draftPixelBudget3D = 350_000
 export const studioPixelBudget3D = 2_000_000
 export const studioIdleMs3D = 150
 const studioTargetMs = 150, studioShadowLimitMs = 250
+
+export function implicitFrameQuality3D(requested: RenderQuality3D, interacting: boolean, solving: boolean): ImplicitRenderQuality {
+  return requested === 'auto' ? interacting || solving ? 'draft' : 'studio' : requested
+}
+
+function femMessage(request: FemRequest3D) { return request }
 
 /** Device pixel ratio for the given canvas size: full in FEM views, budgeted in the implicit view. */
 export function viewportPixelRatio3D(width: number, height: number, devicePixelRatio: number, implicitView: boolean,
@@ -258,6 +266,13 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   const stock = new Group(), selection = new Group(), hover = new Group(), keepIn = new Group()
   const marker = new Mesh(new SphereGeometry(Math.min(...cellSize(grid)) * 0.28, 12, 8),
     new MeshBasicMaterial({ color: '#e9feff', depthTest: false, depthWrite: false }))
+  const planes: Plane[] = []
+  const brush = new Group()
+  const brushSphere = new SphereGeometry(1, 16, 12)
+  const brushStyle = { color: '#ff6b5e', transparent: true, depthWrite: false, toneMapped: false, clippingPlanes: planes }
+  brush.add(new Mesh(brushSphere, new MeshBasicMaterial({ ...brushStyle, opacity: 0.18 })),
+    new Mesh(brushSphere, new MeshBasicMaterial({ ...brushStyle, wireframe: true, opacity: 0.26 })))
+  brush.visible = false
   const arrow = new ArrowHelper(new Vector3(0, 1, 0), new Vector3(), 1, '#fbb075')
   for (const mesh of [arrow.line, arrow.cone]) {
     if (!Array.isArray(mesh.material)) {
@@ -268,14 +283,14 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   }
   marker.renderOrder = 3
   marker.visible = arrow.visible = false
-  scene.add(model, implicitLayer, ghost, stock, keepIn, selection, hover, supports, loads, marker, arrow)
+  scene.add(model, implicitLayer, ghost, stock, keepIn, selection, hover, supports, loads, marker, arrow, brush)
   const camera = new PerspectiveCamera(37, 1, span * 0.01, span * 25)
   let pendingRender = 0, implicitView = false, idle = 0
   // Adaptive quality: drafts while the camera moves, then one studio frame once
   // it rests. Rendering stays on demand, so nothing is drawn while idle.
-  const quality = { requested: 'auto' as RenderQuality3D, interacting: false, budget: studioPixelBudget3D, shadows: true,
+  const quality = { requested: 'auto' as RenderQuality3D, interacting: false, solving: false, budget: studioPixelBudget3D, shadows: true,
     last: undefined as ImplicitRenderQuality | undefined }
-  const current = (): ImplicitRenderQuality => quality.requested !== 'auto' ? quality.requested : quality.interacting ? 'draft' : 'studio'
+  const current = () => implicitFrameQuality3D(quality.requested, quality.interacting, quality.solving)
   const timer = createGpuTimer(renderer)
   const layers = {
     raymarch: undefined as ReturnType<typeof makeImplicitRaymarch> | undefined,
@@ -319,7 +334,6 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
     }, studioIdleMs3D)
   }
   const controls = createCamera3D(canvas, camera, center, span, render, interaction)
-  const planes: Plane[] = []
   const sectionPlanes = [new Plane(new Vector3(-1, 0, 0), x), new Plane(new Vector3(0, -1, 0), y),
     new Plane(new Vector3(0, 0, -1), z)]
   let bufferKey = ''
@@ -343,7 +357,7 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
   resize()
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
-  return { model, implicitLayer, ghost, stock, selection, hover, keepIn, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, renderer,
+  return { model, implicitLayer, ghost, stock, selection, hover, keepIn, supports, loads, controls, planes, sectionPlanes, render, camera, marker, arrow, brush, renderer,
     captureFrame() {
       if (!canvas.clientWidth || !canvas.clientHeight) return undefined
       cancelAnimationFrame(pendingRender)
@@ -371,6 +385,11 @@ function setupScene(canvas: HTMLCanvasElement, grid: Grid3D, { renderer, softwar
       if (quality.requested === value) return
       quality.requested = value
       render()
+    },
+    setSolving(value: boolean) {
+      if (quality.solving === value) return
+      quality.solving = value
+      if (quality.last !== current()) render()
     },
     /** A short interaction such as a hover update: draft now, studio after the idle delay. */
     nudge() {
@@ -422,7 +441,7 @@ function femMesh(data: FemGeometry3D, wireframe: boolean, planes: Plane[], level
   return group
 }
 
-export function surfaceMesh(problem: SimpProblem3D, surface: Surface3D, planes: Plane[], frame?: TimedSnapshot3D,
+export function surfaceMesh(problem: Pick<SimpProblem3D, 'grid' | 'elementType'>, surface: Surface3D, planes: Plane[], frame?: TimedSnapshot3D,
   render?: ReturnType<typeof creaseGeometry3D>, environment?: Texture) {
   const { faceElements, triangles, vertices } = surface
   const geometry = new BufferGeometry()
@@ -490,7 +509,7 @@ export function surfaceMesh(problem: SimpProblem3D, surface: Surface3D, planes: 
   }))
 }
 
-type Editor3D = {
+export type Editor3D = {
   tool: EditTool3D
   setTool: (tool: EditTool3D) => void
   force: ForceVector3D
@@ -508,6 +527,15 @@ type Editor3D = {
     gravity: boolean
     place: (target?: BoundaryTarget3D) => void
     remove: (entry: BoundaryEntry3D) => void
+    erase?: {
+      radiusMm: number
+      minMm: number
+      maxMm: number
+      setRadiusMm: (value: number) => void
+      target: EraseTarget3D
+      setTarget: (target: EraseTarget3D) => void
+      apply: (entries: readonly BoundaryEntry3D[]) => void
+    }
   }
 }
 
@@ -516,7 +544,18 @@ const editTools = [
   ['load', 'boundaryAddLoad3d', 'hint3dPlaceLoad', 'hint3dBoundaryPlaceLoad'],
   ['support', 'boundaryAddSupport3d', 'hint3dPlaceSupport', 'hint3dBoundaryPlaceSupport'],
   ['keepIn', 'boundaryKeepIn3d', 'hint3dBoundaryKeepIn', 'hint3dBoundaryKeepIn'],
+  ['erase', 'boundaryErase3d', 'hint3dBoundaryErase', 'hint3dBoundaryErase'],
 ] as const
+const eraseTargets = [['all', 'eraseAll3d'], ['supports', 'eraseSupports3d'], ['loads', 'eraseLoads3d']] as const
+
+type EraseStroke = ReturnType<typeof eraseCandidates3D> & {
+  pointer: number
+  touched: Set<BoundaryEntry3D>
+  glyphs: ReturnType<typeof createEraseGlyphs3D>
+  previous: Vector3
+  previousClient: Vector2
+  hasHit: boolean
+}
 
 export function SectionPlanes3D({ sections, setSections, grid }: {
   sections: number[]
@@ -541,7 +580,7 @@ export function SectionPlanes3D({ sections, setSections, grid }: {
 }
 
 export function Viewport3D({ active, problem, density, mode, setMode, view, surface, frame, threshold, setThreshold, renderData, editor, implicit,
-  importedModel, showMountingFace, renderQuality = 'auto', captureRef, viewSections, onSectionsChange }: {
+  importedModel, showMountingFace, renderQuality = 'auto', solving = false, captureRef, viewSections, onSectionsChange }: {
   captureRef?: React.Ref<ViewportCapture3D | null>
   viewSections?: number[]
   onSectionsChange?: (sections: number[]) => void
@@ -563,12 +602,15 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   editor: Editor3D
   /** `auto` (default) drafts while the camera moves and renders a studio frame 150 ms after it rests. */
   renderQuality?: RenderQuality3D
+  solving?: boolean
 }) {
   const { t, significant, fixed, length, lengthLabel, lengthUnit } = useTranslation()
   const hintId = useId()
+  const brushId = useId()
   const canvas = useRef<HTMLCanvasElement>(null)
   const backend = useRef<ReturnType<typeof createViewportBackend> | undefined>(undefined)
   const scene = useRef<ReturnType<typeof setupScene> | null>(null)
+  const stroke = useRef<EraseStroke>(undefined)
   useImperativeHandle(captureRef, () => ({ capture: () => scene.current?.captureFrame() }), [])
   const [failed, setFailed] = useState(false)
   const [fallbackNeeded, setFallbackNeeded] = useState(false)
@@ -588,15 +630,15 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   const [localSections, setSections] = useState([1, 1, 1])
   const sections = implicit?.sections ?? viewSections ?? localSections
   const sectioned = sections.some(value => value < 1)
-  const [fem, setFem] = useState<{ request: FemRequest3D; geometry: FemEvent3D }>()
   const femThreshold = problem.mesh && !frame && !showGhost ? Number.MIN_VALUE
     : mode === 'auto' && !showGhost ? Math.min(0.12, threshold) : threshold
   const femType = problem.elementType ?? 'hex8'
   const hasDensity = !!density
-  const { grid, params, passive } = problem
+  const { grid, params, passive, mesh, elementType } = problem
   const { voidMask } = useMemo(() => brickMasks3D({ grid, params, passive }), [grid, params, passive])
   const tool = editor.tool
-  const { getPicker, selection: selectionMode, highlighted, radiusMm, gravity, hoveredLoad, hoveredKeepIn } = editor.regions ?? {}
+  const { getPicker, selection: selectionMode, highlighted, radiusMm, gravity, hoveredLoad, hoveredKeepIn, erase } = editor.regions ?? {}
+  const eraseProblem = tool === 'erase' ? problem : undefined
   const activePicker = tool !== 'orbit' && !(tool === 'load' && gravity) ? getPicker : undefined
   const implicitView = view === 'implicit'
   const implicitField = implicit?.field
@@ -615,8 +657,18 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       type: 'implicit-mesh', field: implicitField, settings: implicitSettings, resolution: 64, sectionMax,
     } : undefined, [active, fallbackNeeded, implicitField, implicitSettings, sectionMax])
   const fallback = useImplicitPreview3D(fallbackRequest)
+  const femRequest = useMemo<FemRequest3D | undefined>(() => active && (femView || showGhost) && density
+    ? { type: 'fem', density, grid, threshold: femThreshold, elementType: femType, wireframe: femView && showEdges, mesh,
+      ...(showGhost && { ghostThreshold: threshold }) } : undefined,
+  [active, femView, density, grid, femThreshold, femType, showEdges, mesh, showGhost, threshold])
+  const femResult = useLatestSurfaceJob3D<FemRequest3D, FemEvent3D>(femRequest, solving ? 220 : 0, femMessage)
+  const [fem, setFem] = useState<{ request: FemRequest3D; geometry: FemEvent3D }>()
+  useEffect(() => {
+    if (femResult?.event) setFem({ request: femResult.request, geometry: femResult.event })
+  }, [femResult])
   const placeNode = useEffectEvent((node: number) => editor.place?.(node))
   const placeRegion = useEffectEvent((target?: BoundaryTarget3D) => editor.regions?.place(target))
+  const applyErase = useEffectEvent((entries: readonly BoundaryEntry3D[]) => editor.regions?.erase?.apply(entries))
   const removeBoundary = useEffectEvent((entry: BoundaryEntry3D) => {
     if (editor.regions) editor.regions.remove(entry)
     else if (entry.kind === 'nodalSupport') editor.remove?.(entry.node)
@@ -657,6 +709,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
   useEffect(() => { scene.current?.controls.setMode(cameraMode) }, [active, grid, cameraMode])
 
   useEffect(() => { scene.current?.setRenderQuality(renderQuality) }, [active, grid, renderQuality])
+  useEffect(() => { scene.current?.setSolving(solving) }, [active, grid, solving])
 
   useEffect(() => {
     scene.current?.controls.setIsoDirection(mountingFace ? new Vector3(-1, 0.55, 0.68) : new Vector3(1, 1, 1))
@@ -701,7 +754,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const { implicitLayer, planes } = current
     const matchingSection = fallback.request.type === 'implicit-mesh' && fallback.request.sectionMax === sectionMax
     const environment = backend.current?.environment()
-    const skin = surfaceMesh(problem, surface, sectioned && !matchingSection ? planes : [], undefined, undefined, environment)
+    const skin = surfaceMesh({ grid }, surface, sectioned && !matchingSection ? planes : [], undefined, undefined, environment)
     if (implicitColor === 'stress') {
       const vertices = surface.vertices
       const colors = new Float32Array(vertices.length), sample = new Float64Array(5), color = new Color()
@@ -734,7 +787,15 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       skin.material.dispose()
       current.render()
     }
-  }, [active, grid, !!implicitField, fallbackNeeded, fallback, implicitColor, problem, sectioned, sectionMax])
+  }, [active, grid, !!implicitField, fallbackNeeded, fallback, implicitColor, sectioned, sectionMax])
+
+  function reapplyEraseGlyphs(current: ReturnType<typeof setupScene>) {
+    const live = stroke.current
+    if (!live) return
+    live.glyphs.restore()
+    live.glyphs = createEraseGlyphs3D([current.supports, current.loads, current.keepIn])
+    live.touched.forEach(live.glyphs.hide)
+  }
 
   useEffect(() => {
     if (!scene.current) return
@@ -743,6 +804,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     disposeGroup(loads)
     addBoundaryOverlays(problem, supports, loads, editor.caseId, tool === 'load', planes)
     addRegionGlyphs3D(problem, supports, loads, editor.caseId, planes, hoveredLoad)
+    reapplyEraseGlyphs(scene.current)
     render()
   }, [active, problem, editor.caseId, tool, hoveredLoad])
 
@@ -751,23 +813,11 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const { keepIn, planes, render } = scene.current
     disposeGroup(keepIn)
     addKeepInGlyphs3D(problem, keepIn, planes, hoveredKeepIn)
+    reapplyEraseGlyphs(scene.current)
     render()
   }, [active, problem, hoveredKeepIn])
 
-  useEffect(() => {
-    if (!active || (!femView && !showGhost) || !density) return
-    const request: FemRequest3D = { type: 'fem', density, grid, threshold: femThreshold, elementType: femType,
-      wireframe: femView && showEdges, mesh: problem.mesh, ...(showGhost && { ghostThreshold: threshold }) }
-    let live = true
-    const worker = new Worker(new URL('../workers/surface3dWorker.ts', import.meta.url), { type: 'module' })
-    worker.onmessage = ({ data }: MessageEvent<FemEvent3D>) => {
-      if (live) setFem({ request, geometry: data })
-      worker.terminate()
-    }
-    worker.postMessage(request)
-    return () => { live = false; worker.terminate() }
-  }, [active, femView, density, grid, femThreshold, femType, showEdges, problem.mesh, showGhost, threshold])
-
+  const surfaceFrame = view === 'stress' ? frame : undefined
   useEffect(() => {
     const current = scene.current
     if (!current) return
@@ -775,11 +825,11 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     disposeGroup(model)
     disposeGroup(ghost)
     const clipping = sectioned ? planes : []
-    const geometry = hasDensity && fem?.request.grid === grid && fem.request.elementType === femType && fem.request.wireframe === (femView && showEdges) && fem.request.mesh === problem.mesh
+    const geometry = hasDensity && fem?.request.grid === grid && fem.request.elementType === femType && fem.request.wireframe === (femView && showEdges) && fem.request.mesh === mesh
       ? fem.geometry : undefined
     const solid = implicitView ? undefined : femView
-      ? geometry?.triangles.length && femMesh(geometry, showEdges, clipping, refinementView ? problem.mesh?.levels : undefined)
-      : surface?.triangles.length ? surfaceMesh(problem, surface, clipping, view === 'stress' ? frame : undefined, renderData,
+      ? geometry?.triangles.length && femMesh(geometry, showEdges, clipping, refinementView ? mesh?.levels : undefined)
+      : surface?.triangles.length ? surfaceMesh({ grid, elementType }, surface, clipping, surfaceFrame, renderData,
         view === 'stress' ? undefined : backend.current?.environment()) : undefined
     if (solid) {
       model.add(solid)
@@ -790,7 +840,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     }
     if (showGhost && geometry?.ghost?.triangles.length) ghost.add(femMesh(geometry.ghost, true, clipping, undefined, ghostOpacity))
     render()
-  }, [active, grid, problem, view, implicitView, femView, refinementView, surface, frame, fem, femType, hasDensity, showEdges, sectioned, renderData, showGhost, ghostOpacity])
+  }, [active, grid, mesh, elementType, view, implicitView, femView, refinementView, surface, surfaceFrame, fem, femType, hasDensity, showEdges, sectioned, renderData, showGhost, ghostOpacity])
 
   useEffect(() => {
     const current = scene.current
@@ -822,7 +872,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     disposeGroup(stock)
     model.visible = implicitLayer.visible = ghost.visible = !activePicker
     if (activePicker) {
-      const skin = surfaceMesh(problem, activePicker().surface, planes)
+      const skin = surfaceMesh({ grid }, activePicker().surface, planes)
       skin.material.side = DoubleSide
       stock.add(skin)
     }
@@ -849,10 +899,11 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     const element = canvas.current
     if (!current || !element) return
     const editScene = current
-    const { camera, model, implicitLayer, stock, planes, loads, supports, keepIn, marker, arrow, controls, render } = current
+    const { camera, model, implicitLayer, stock, planes, loads, supports, keepIn, marker, arrow, brush, controls, render } = current
     controls.setEditing(tool !== 'orbit')
     const ray = new Raycaster()
     const direction = new Vector3()
+    const pointer = new Vector2()
     let fallback: ReturnType<typeof designDomainMesh3D> | undefined
     let previous: BoundaryTarget3D | undefined
     let rightDown: [number, number] | undefined
@@ -861,15 +912,18 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       const rect = element!.getBoundingClientRect()
       if (!rect.width || !rect.height) return false
       camera.updateMatrixWorld()
-      ray.setFromCamera(new Vector2(2 * (event.clientX - rect.left) / rect.width - 1,
-        1 - 2 * (event.clientY - rect.top) / rect.height), camera)
+      pointer.set(2 * (event.clientX - rect.left) / rect.width - 1, 1 - 2 * (event.clientY - rect.top) / rect.height)
+      ray.setFromCamera(pointer, camera)
       const forward = ray.ray.direction.dot(camera.getWorldDirection(direction))
       ray.near = camera.near / forward
       ray.far = camera.far / forward
       return true
     }
     // Placement follows the full stock even when a solved frame is eroded.
-    function stockHit() { return firstVisibleMeshHit3D(ray, stock, planes) }
+    function stockHit() {
+      stock.updateMatrixWorld(true)
+      return firstVisibleMeshHit3D(ray, stock, planes)
+    }
     function modelHit() {
       if (activePicker) return stockHit()
       if (editScene.picker && implicitView) return editScene.picker(ray)
@@ -897,12 +951,57 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     }
     function clear() {
       setHover()
-      if (marker.visible || arrow.visible) {
-        marker.visible = arrow.visible = false
-        render()
+      if (marker.visible || arrow.visible || brush.visible) {
+        marker.visible = arrow.visible = brush.visible = false
+        if (scene.current === editScene) render()
       }
     }
+    const glyphLayers = [keepIn, loads, supports]
+    function glyphHit(depth?: number, keepInDepth = depth) {
+      let nearest: ReturnType<typeof firstVisibleMeshHit3D>
+      for (const layer of glyphLayers) {
+        layer.updateMatrixWorld(true)
+        const hit = firstVisibleMeshHit3D(ray, layer, planes, layer === keepIn ? keepInDepth : depth)
+        if (hit && (!nearest || hit.distance < nearest.distance)) nearest = hit
+      }
+      return nearest
+    }
+    function brushAt(event: PointerEvent) {
+      const live = stroke.current
+      const hit = erase && aim(event) && Math.abs(pointer.x) <= 1 && Math.abs(pointer.y) <= 1
+        ? stockHit() ?? glyphHit() : undefined
+      if (!erase || !hit) {
+        if (live) live.hasHit = false
+        clear()
+        return
+      }
+      if (live) {
+        const continuous = live.hasHit && eraseSegmentContinuous3D(live.previous.distanceTo(hit.point),
+          Math.hypot(event.clientX - live.previousClient.x, event.clientY - live.previousClient.y),
+          hit.distance, camera.fov, element!.clientHeight, erase.radiusMm)
+        touchEraseCapsule3D(live, live.touched, continuous ? live.previous : hit.point, hit.point, erase.radiusMm, live.glyphs.hide)
+        live.previous.copy(hit.point)
+        live.previousClient.set(event.clientX, event.clientY)
+        live.hasHit = true
+      }
+      brush.position.copy(hit.point)
+      brush.scale.setScalar(erase.radiusMm)
+      brush.visible = true
+      editScene.nudge()
+      render()
+    }
+    function leave(event: PointerEvent) {
+      const live = stroke.current
+      if (live && live.pointer === event.pointerId) live.hasHit = false
+      clear()
+    }
     function hover(event: PointerEvent) {
+      if (tool === 'erase') {
+        if (stroke.current ? stroke.current.pointer === event.pointerId
+          : !event.buttons && !event.shiftKey && !event.ctrlKey && !event.altKey) brushAt(event)
+        else clear()
+        return
+      }
       if (tool === 'orbit' || event.buttons || event.shiftKey || !aim(event)) { clear(); return }
       if (activePicker) { setHover(pick()); return }
       if (getPicker) return
@@ -927,7 +1026,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       render()
     }
     function place(event: MouseEvent) {
-      if (tool === 'orbit' || event.button !== 0 || event.shiftKey || event.ctrlKey || controls.claimedEditEvent(event) || !aim(event)) return
+      if (tool === 'orbit' || tool === 'erase' || event.button !== 0 || event.shiftKey || event.ctrlKey || controls.claimedEditEvent(event) || !aim(event)) return
       if (getPicker) {
         const target = pick()
         if (target || (tool === 'load' && gravity)) placeRegion(target)
@@ -937,45 +1036,78 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
       const snapped = hit && snapEditNode3D(grid, hit.point, voidMask, planes)
       if (snapped?.valid) placeNode(snapped.node)
     }
-    function recordClick(event: PointerEvent) {
+    function down(event: PointerEvent) {
       if (event.button === 2) rightDown = [event.clientX, event.clientY]
+      if (!eraseProblem || !erase || stroke.current || event.button !== 0 || event.shiftKey || event.ctrlKey || event.altKey
+        || controls.claimedEditEvent(event)) return
+      event.preventDefault()
+      element!.focus({ preventScroll: true })
+      element!.setPointerCapture?.(event.pointerId)
+      stroke.current = { ...eraseCandidates3D(eraseProblem, erase.target), pointer: event.pointerId,
+        touched: new Set(), glyphs: createEraseGlyphs3D(glyphLayers), previous: new Vector3(), previousClient: new Vector2(), hasHit: false }
+      brushAt(event)
+    }
+    function finishStroke(apply: boolean) {
+      const live = stroke.current
+      if (!live) return
+      stroke.current = undefined
+      if (element!.hasPointerCapture?.(live.pointer)) element!.releasePointerCapture(live.pointer)
+      if (apply && live.touched.size) applyErase([...live.touched])
+      else live.glyphs.restore()
+      clear()
+      if (scene.current === editScene) render()
+    }
+    function endStroke(event: PointerEvent) {
+      if (stroke.current?.pointer !== event.pointerId) return
+      if (event.type === 'pointerup') brushAt(event)
+      finishStroke(true)
+    }
+    function cancelStroke(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || !stroke.current) return
+      event.preventDefault()
+      finishStroke(false)
     }
     function remove(event: MouseEvent) {
       event.preventDefault()
       if (event.button !== 2 || event.shiftKey || event.ctrlKey || !aim(event)
         || (rightDown && Math.hypot(event.clientX - rightDown[0], event.clientY - rightDown[1]) > 4)) return
-      supports.updateMatrixWorld(true)
-      loads.updateMatrixWorld(true)
-      keepIn.updateMatrixWorld(true)
       const depth = modelHit()?.distance
-      const loadHit = firstVisibleMeshHit3D(ray, loads, planes, depth)
-      const supportHit = firstVisibleMeshHit3D(ray, supports, planes, depth)
-      const keepInHit = firstVisibleMeshHit3D(ray, keepIn, planes, depth === undefined ? undefined : depth + Math.min(...cellSize(grid)) * .005)
-      const hit = [keepInHit, loadHit, supportHit].flatMap(hit => hit ? [hit] : []).sort((a, b) => a.distance - b.distance)[0]
+      const hit = glyphHit(depth, depth === undefined ? undefined : depth + Math.min(...cellSize(grid)) * .005)
       if (!hit) return
       const { boundaries, boundary } = hit.object.userData
       const entry: BoundaryEntry3D | undefined = hit.instanceId === undefined ? boundary : boundaries?.[hit.instanceId]
       if (entry) removeBoundary(entry)
     }
     element.addEventListener('pointermove', hover)
-    element.addEventListener('pointerleave', clear)
-    element.addEventListener('pointerdown', recordClick)
+    element.addEventListener('pointerleave', leave)
+    element.addEventListener('pointerdown', down)
+    element.addEventListener('pointerup', endStroke)
+    element.addEventListener('pointercancel', endStroke)
+    element.addEventListener('lostpointercapture', endStroke)
+    if (eraseProblem) window.addEventListener('keydown', cancelStroke)
     element.addEventListener('click', place)
     element.addEventListener('contextmenu', remove)
     return () => {
       element.removeEventListener('pointermove', hover)
-      element.removeEventListener('pointerleave', clear)
-      element.removeEventListener('pointerdown', recordClick)
+      element.removeEventListener('pointerleave', leave)
+      element.removeEventListener('pointerdown', down)
+      element.removeEventListener('pointerup', endStroke)
+      element.removeEventListener('pointercancel', endStroke)
+      element.removeEventListener('lostpointercapture', endStroke)
+      window.removeEventListener('keydown', cancelStroke)
       element.removeEventListener('click', place)
       element.removeEventListener('contextmenu', remove)
+      finishStroke(false)
       clear()
       fallback?.geometry.dispose()
       fallback?.material.dispose()
     }
-  }, [active, activePicker, editor.caseId, fx, fy, fz, getPicker, gravity, grid, implicitView, radiusMm, sectioned, selectionMode, tool, voidMask])
+  }, [active, activePicker, editor.caseId, erase, eraseProblem, fx, fy, fz, getPicker, gravity, grid, implicitView, radiusMm, sectioned,
+    selectionMode, tool, voidMask])
 
   function orient(value: QuickView3D) { scene.current?.controls.fit(value) }
   const hudTarget = (activePicker && pointerTarget) || highlighted
+  const brushLength = erase && `${length(erase.radiusMm)} ${lengthLabel}`
   const gravityLabels = problem.loadCases.flatMap(loadCase => (loadCase.loads ?? []).flatMap(load =>
     load.kind === 'gravity' && (loadCase.id === editor.caseId || load.id === hoveredLoad)
       ? [`${t('boundaryGravity3d')} (${load.acceleration.map(v => significant(v)).join(', ')}) m/s²`] : []))
@@ -984,17 +1116,30 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
     <section className="panel viewport viewport-3d" aria-label={t('viewport')}>
       {(editor.regions || !implicit || implicit.showEditor) && <div className="viewport-tools boundary-tools-3d">
         <div className="segmented" role="group" aria-label={t('drawTools')}>
-          {editTools.filter(([value]) => value !== 'keepIn' || editor.regions).map(([value, label, tip, regionTip]) => <Tooltip key={value} message={editor.regions ? regionTip : tip}>
+          {editTools.filter(([value]) => value === 'erase' ? !!erase : value !== 'keepIn' || editor.regions).map(([value, label, tip, regionTip]) => <Tooltip key={value} message={editor.regions ? regionTip : tip}>
             <button type="button" disabled={failed && value !== 'orbit'} aria-pressed={tool === value}
               onClick={() => editor.setTool(value)}>{t(label)}</button>
           </Tooltip>)}
         </div>
-        {editor.regions && tool !== 'orbit' && <div className="segmented" role="group" aria-label={t('boundaryTarget3d')}>
+        {editor.regions && tool !== 'orbit' && tool !== 'erase' && <div className="segmented" role="group" aria-label={t('boundaryTarget3d')}>
           {selectionModes3D.map(([value, label, tip]) => <Tooltip key={value} message={tip}>
             <button type="button" disabled={failed || (tool === 'load' && gravity)} aria-pressed={selectionMode === value}
               onClick={() => editor.regions?.select(value)}>{t(label)}</button>
           </Tooltip>)}
         </div>}
+        {tool === 'erase' && erase && <>
+          <div className="erase-radius-3d">
+            <Tooltip message="hint3dEraseRadius"><label htmlFor={brushId}>{t('eraseRadius3d')}</label></Tooltip>
+            <input id={brushId} type="range" min={erase.minMm} max={erase.maxMm} step="any" value={erase.radiusMm}
+              aria-valuetext={brushLength} onChange={event => erase.setRadiusMm(event.target.valueAsNumber)} />
+            <output htmlFor={brushId}>{brushLength}</output>
+          </div>
+          <div className="segmented" role="group" aria-label={t('eraseTargets3d')}>
+            {eraseTargets.map(([target, label]) => <Tooltip key={target} message="hint3dEraseTargets">
+              <button type="button" aria-pressed={erase.target === target} onClick={() => erase.setTarget(target)}>{t(label)}</button>
+            </Tooltip>)}
+          </div>
+        </>}
       </div>}
       <div className="viewport-tools">
         {!implicit && <div className="segmented" role="group" aria-label={t('resultView')}>
@@ -1014,7 +1159,7 @@ export function Viewport3D({ active, problem, density, mode, setMode, view, surf
             <button type="button" disabled={failed} onClick={() => orient(value)}>{t(label)}{value === 'fit' && ' / F'}</button>
           </Tooltip>)}
         </div>
-        <p id={hintId} className="camera-hint-3d">{t(tool !== 'orbit' && editor.regions ? 'boundaryGlyphHint3d'
+        <p id={hintId} className="camera-hint-3d">{t(tool === 'erase' ? 'eraseCameraHint3d' : tool !== 'orbit' && editor.regions ? 'boundaryGlyphHint3d'
           : tool === 'load' ? 'hint3dPlaceLoad' : tool === 'support' ? 'hint3dPlaceSupport' : cameraMode === 'nx' ? 'nxHint3d' : 'standardHint3d')}</p>
         <div className="boundary-hud-3d">
           {showLoads && gravityLabels?.map((label, i) => <span key={i}>{label}</span>)}

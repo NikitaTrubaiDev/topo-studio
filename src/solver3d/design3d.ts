@@ -4,7 +4,7 @@ import { basis3D, norm3D, unit3D, xyz3D } from './vectors3d'
 
 export type ForceVector3D = Omit<Force3D, 'node'>
 export type Boundary3D = Pick<SimpProblem3D, 'supports' | 'supportRegions' | 'keepInRegions' | 'loadCases'>
-export type EditTool3D = 'orbit' | 'load' | 'support' | 'keepIn'
+export type EditTool3D = 'orbit' | 'load' | 'support' | 'keepIn' | 'erase'
 const supportAxes = ['fixX', 'fixY', 'fixZ'] as const
 export type SupportKind3D = 'fixed' | 'pin' | typeof supportAxes[number]
 

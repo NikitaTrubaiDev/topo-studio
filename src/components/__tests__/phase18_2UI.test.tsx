@@ -3,6 +3,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import { LanguageContext } from '../../i18n'
 import { dictionaries, languages, type Language, type Message } from '../../i18n/dictionaries'
 import type { OverhangStatus3D } from '../../solver3d/overhang3d'
@@ -44,11 +45,15 @@ afterEach(() => {
 const render = (Workbench: typeof Workbench3D, language: Language = 'en') => act(() => root.render(
   <LanguageContext.Provider value={language}><Workbench active header={transport => transport} /></LanguageContext.Provider>))
 const query = <T extends HTMLElement>(selector: string) => mount.querySelector<T>(selector)!
-const click = (selector: string) => act(() => query(selector).click())
+const click = (selector: string) => {
+  acknowledgePreview3D(latestPreview().worker)
+  act(() => query(selector).click())
+}
 const receive = (worker: ManualWorker, data: WorkerEvent3D) => act(() => worker.onmessage?.({ data }))
 const option = (select: string, value: string) => query<HTMLOptionElement>(`${select} option[value="${value}"]`)
 
 function choose(selector: string, value: string) {
+  acknowledgePreview3D(latestPreview().worker)
   const select = query<HTMLSelectElement>(selector)
   act(() => {
     select.value = value
@@ -58,8 +63,8 @@ function choose(selector: string, value: string) {
 
 function latestPreview() {
   const worker = ManualWorker.instances.filter(candidate => candidate.postMessage.mock.calls[0]?.[0].type === 'preview').at(-1)!
-  const preview = worker.postMessage.mock.calls[0][0]
-  if (preview.type !== 'preview') throw Error('Expected the solver preview')
+  const preview = latestPreviewCommand3D(worker)
+  if (!preview) throw Error('Expected the solver preview')
   return { worker, preview }
 }
 
@@ -83,7 +88,8 @@ it('toggles the FEM filter, chooses a compatible axis and restarts the solver on
   const first = latestPreview()
   expect(first.preview.problem.params.overhang).toBe('+X')
   choose('#overhang-3d-direction', '-Z')
-  expect(latestPreview().worker).not.toBe(first.worker)
+  expect(latestPreview().worker).toBe(first.worker)
+  expect(latestPreview().preview.requestId).toBeGreaterThan(first.preview.requestId)
   expect(latestPreview().preview.problem.params.overhang).toBe('-Z')
   expect(query('.build-chip-3d').textContent).toBe('Build -Z')
 })
@@ -162,8 +168,11 @@ it('shows live unsupported cells, effective angles and the verified printability
 it('shares the filter between both skeletal styles and disarms it when switching to Liquid', () => {
   render(ImplicitWorkbench3D, 'ru')
   const toggle = '#implicit-overhang-3d-toggle'
-  const selectStyle = (label: Message) => act(() => Array.from(mount.querySelectorAll<HTMLButtonElement>('.implicit-style-3d button'))
-    .find(button => button.textContent === dictionaries.ru[label])!.click())
+  const selectStyle = (label: Message) => {
+    acknowledgePreview3D(latestPreview().worker)
+    act(() => Array.from(mount.querySelectorAll<HTMLButtonElement>('.implicit-style-3d button'))
+      .find(button => button.textContent === dictionaries.ru[label])!.click())
+  }
   expect(query<HTMLInputElement>(toggle).disabled).toBe(false)
   click(toggle)
   const direction = query<HTMLSelectElement>('#implicit-overhang-3d-direction')

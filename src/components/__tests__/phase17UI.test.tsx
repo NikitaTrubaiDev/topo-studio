@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import type { ImplicitExportRequest3D, ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, TimedSnapshot3D, WorkerCommand3D,
   WorkerEvent3D } from '../../workers/protocol3d'
 import { LanguageContext } from '../../i18n'
@@ -44,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   mount.remove()
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -56,6 +58,7 @@ const dialogButton = (label: string) => button(label, mount.querySelector('dialo
 const receive = (worker: ManualWorker, data: WorkerEvent3D | ImplicitWorkerEvent3D) => act(() => worker.onmessage?.({ data }))
 
 function select(id: string, value: string) {
+  settlePreview()
   const element = mount.querySelector<HTMLSelectElement>(id)!
   act(() => {
     element.value = value
@@ -63,15 +66,18 @@ function select(id: string, value: string) {
   })
 }
 
-function previewCommand(worker = ManualWorker.instances.at(-1)!) {
-  const command = worker.postMessage.mock.calls[0][0]
-  if (!('type' in command) || command.type !== 'preview') throw new Error('Expected preview command')
+const solverWorker = () => ManualWorker.instances.filter(candidate => latestPreviewCommand3D(candidate)).at(-1)!
+const settlePreview = () => acknowledgePreview3D(solverWorker())
+
+function previewCommand(worker = solverWorker()) {
+  const command = latestPreviewCommand3D(worker)
+  if (!command) throw new Error('Expected preview command')
   return command
 }
 
 /** Answer the latest solver preview and report the engine, so the run can start. */
 function prepareSolver() {
-  const worker = ManualWorker.instances.at(-1)!
+  const worker = solverWorker()
   const { requestId, problem } = previewCommand(worker)
   const count = elementCount(problem.grid)
   receive(worker, { type: 'preview', requestId, density: new Float64Array(count).fill(0.4) })
@@ -104,11 +110,13 @@ const lastVerify = (worker: ManualWorker) => {
 }
 
 it('verifies the completed FEM part, shows the binary metrics and routes a verify error away from the SIMP run', () => {
+  vi.useFakeTimers()
   render(Workbench3D)
   const { worker, count } = prepareSolver()
   expect(card()).toBeNull()
   act(() => button('Play').click())
   receive(worker, { type: 'frame', snapshot: snapshot(count, 1, false) })
+  act(() => vi.advanceTimersByTime(66))
   expect(verifyButton().disabled).toBe(true)
   // Live interior metrics and the boundary notice on the FEM engineering card.
   const engineering = mount.querySelector('.engineering')!
@@ -150,6 +158,7 @@ it('verifies the completed FEM part, shows the binary metrics and routes a verif
 })
 
 it('clears the verified part when the run steps on and when the run is reset', () => {
+  vi.useFakeTimers()
   render(Workbench3D)
   const { worker, count } = prepareSolver()
   act(() => button('Play').click())
@@ -166,6 +175,7 @@ it('clears the verified part when the run steps on and when the run is reset', (
   expect(button('Play').disabled).toBe(false)
   act(() => button('Play').click())
   receive(worker, { type: 'frame', snapshot: snapshot(count, 2, false) })
+  act(() => vi.advanceTimersByTime(66))
   expect(card()?.textContent).not.toContain('183.4 MPa')
   expect(card()?.querySelector('dl')).toBeNull()
   // A late reply for the superseded request is ignored.
@@ -184,7 +194,10 @@ it.each([
   ['Skeletal Bionic (SIMP → SDF)', 0.5], ['Liquid Level-Set', 0.5], ['TPMS Lattice', 0.35],
 ] as const)('verifies the implicit %s part at the threshold of the shown surface', (style, threshold) => {
   render(ImplicitWorkbench3D)
-  if (!style.startsWith('Skeletal')) act(() => button(style).click())
+  if (!style.startsWith('Skeletal')) {
+    settlePreview()
+    act(() => button(style).click())
+  }
   const { worker, count } = prepareSolver()
   act(() => button('Play').click())
   receive(worker, { type: 'frame', snapshot: snapshot(count, 1, true) })
@@ -193,11 +206,13 @@ it.each([
 })
 
 it('keeps interior metrics from the last full frame on lite skeletal frames in the implicit sidebar', () => {
+  vi.useFakeTimers()
   render(ImplicitWorkbench3D)
   const { worker, count } = prepareSolver()
   act(() => button('Play').click())
   receive(worker, { type: 'frame', snapshot: snapshot(count, 5, false) })
   receive(worker, { type: 'frame', snapshot: snapshot(count, 6, false, true) })
+  act(() => vi.advanceTimersByTime(66))
   const sidebar = mount.querySelector('.implicit-engineering-3d')!
   expect(sidebar.textContent).toContain('Interior safety factor')
   expect(sidebar.textContent).toContain('3.94')
@@ -211,6 +226,7 @@ it('wires the FEM stress limit through params.stressConstraint, following the ma
   const constraint = () => previewCommand().problem.params.stressConstraint
   expect(constraint()).toBeUndefined()
   expect(value()).toBeNull()
+  settlePreview()
   act(() => toggle().click())
   expect(defaultStressLimit3D(355)).toBe(237)
   expect(constraint()).toEqual({ maxStressMPa: 237 })
@@ -219,12 +235,15 @@ it('wires the FEM stress limit through params.stressConstraint, following the ma
   expect(value()?.getAttribute('aria-describedby')).toBe('stress-limit-3d-ratio')
   select('#material-3d', 'titanium')
   expect(constraint()).toEqual({ maxStressMPa: 587 })
-  const commit = (text: string) => act(() => {
-    const field = value()!
-    field.focus()
-    field.value = text
-    field.blur()
-  })
+  const commit = (text: string) => {
+    settlePreview()
+    act(() => {
+      const field = value()!
+      field.focus()
+      field.value = text
+      field.blur()
+    })
+  }
   commit('300')
   expect(constraint()).toEqual({ maxStressMPa: 300 })
   select('#material-3d', 'aluminum')
@@ -237,6 +256,7 @@ it('wires the FEM stress limit through params.stressConstraint, following the ma
   select('#element-type-3d', 'adaptiveTet4')
   expect(toggle().disabled).toBe(false)
   expect(constraint()).toEqual({ maxStressMPa: 300 })
+  settlePreview()
   act(() => toggle().click())
   expect(constraint()).toBeUndefined()
 })
@@ -245,14 +265,17 @@ it('arms the stress limit only on skeletal runs and clears it on a switch to Liq
   render(ImplicitWorkbench3D)
   const toggle = () => mount.querySelector<HTMLInputElement>('#implicit-stress-limit-3d-toggle')
   const params = () => previewCommand().problem.params
+  settlePreview()
   act(() => toggle()!.click())
   expect(params().stressConstraint).toEqual({ maxStressMPa: 237 })
   expect(params()).toMatchObject({ heaviside: true, liteFrames: true })
   for (const style of ['Liquid Level-Set', 'TPMS Lattice'] as const) {
+    settlePreview()
     act(() => button(style).click())
     expect(toggle(), style).toBeNull()
     expect(params().stressConstraint, style).toBeUndefined()
   }
+  settlePreview()
   act(() => button('Skeletal Bionic (SIMP → SDF)').click())
   expect(toggle()?.checked).toBe(false)
   expect(params().stressConstraint).toBeUndefined()
@@ -262,6 +285,7 @@ it.each(languages)('labels the stress limit and the Re-FEA verification in %s', 
   const messages = dictionaries[language]
   render(Workbench3D, language)
   expect(mount.querySelector('.stress-limit-3d label')?.textContent).toBe(messages.stressLimit3d)
+  settlePreview()
   act(() => mount.querySelector<HTMLInputElement>('#stress-limit-3d-toggle')!.click())
   expect(mount.querySelector('label[for="stress-limit-3d-mpa"]')?.textContent).toBe(messages.stressLimitValue3d)
   const { worker, count } = prepareSolver()
@@ -280,13 +304,20 @@ it.each(languages)('labels the stress limit and the Re-FEA verification in %s', 
 })
 
 it('serializes only the clicked implicit format and caches each one until the resolution or dialog changes', () => {
+  vi.useFakeTimers()
   const download = vi.spyOn(downloads, 'download').mockImplementation(() => {})
   render(ImplicitWorkbench3D)
+  settlePreview()
   act(() => button('TPMS Lattice').click())
   prepareSolver()
-  const packer = ManualWorker.instances.find(worker => worker.postMessage.mock.calls.some(([command]) => command.type === 'implicit-field'))!
+  const packer = ManualWorker.instances.filter(worker => worker.postMessage.mock.calls.some(([command]) => command.type === 'implicit-field')).at(-1)!
   const field = { size: [120, 60, 40], dimensions: [1, 1, 1], rgba: Float32Array.of(0.6, 0.5, 100, -100), hasSolid: true,
     stressReference: 10, slopes: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]] } as unknown as Extract<ImplicitWorkerEvent3D, { type: 'implicit-field' }>['field']
+  receive(packer, { type: 'implicit-field', field })
+  act(() => vi.advanceTimersByTime(250))
+  expect(packer.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    type: 'implicit-field', input: expect.objectContaining({ skeletalIteration: undefined }),
+  }))
   receive(packer, { type: 'implicit-field', field })
   const workers = ManualWorker.instances.length
   act(() => mount.querySelector<HTMLButtonElement>('.export-trigger')!.click())

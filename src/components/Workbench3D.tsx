@@ -16,7 +16,7 @@ import {
 } from '../solver3d/design3d'
 import { export3mf3D, exportObj3D, exportStl3D } from '../solver3d/export3d'
 import { implicitExportResolutions, type ImplicitExportFormat, type ImplicitExportResolution, type ImplicitExportResult } from '../solver3d/implicitExport'
-import { defaultImplicitSettings, defaultImplicitThreshold, estimateImplicitFill, isSolidImplicit, shellInfillDefaults, skeletalImplicitThreshold,
+import { defaultImplicitSettings, defaultImplicitThreshold, isSolidImplicit, shellInfillDefaults, skeletalImplicitThreshold,
   usesSkeletalSolver, type ImplicitFieldInput, type ImplicitSettings, type ImplicitStyle } from '../solver3d/implicitSdf'
 import { defaultSurfaceTension3D } from '../solver3d/levelSet3d'
 import { boundaryDomain3D, compileSupportRegion3D, compileSurfaceLoad3D, coordinatesMm3D } from '../solver3d/loads3d'
@@ -39,19 +39,26 @@ import { prolongDesign3D } from '../solver3d/sequencing3d'
 import { ConvergenceChart } from './ConvergenceChart'
 import { InteriorStress, safetyClass, StressConstraintStatus, VerificationCard3D, type Verification3D } from './Engineering'
 import { LengthInput } from './LengthInput'
-import { defaultBoundaryDraft3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
+import { defaultBoundaryDraft3D, eraseBoundaryEntries3D, LoadsConstraints3D, removeBoundaryEntry3D, requiredSelection3D,
   type BoundaryDraft3D, type BoundaryEntry3D } from './LoadsConstraints3D'
+import type { EraseTarget3D } from './boundaryErase3d'
 import { download } from './ExportDialog'
 import { Tooltip, type TooltipMessage } from './Tooltip'
-import { SectionPlanes3D, Viewport3D, type RenderQuality3D, type ViewMode3D, type ViewportCapture3D } from './Viewport3D'
+import { SectionPlanes3D, Viewport3D, type Editor3D, type RenderQuality3D, type ViewMode3D, type ViewportCapture3D } from './Viewport3D'
 import type { ImplicitColorMode } from './implicitShader'
 import { useImplicitExport3D, useImplicitField3D, type ImplicitExportBase3D } from './implicitWorker3D'
 import { maxStressLimit3D, solverControlRanges3D } from './workbenchOptions3d'
+import { useLatestSurfaceJob3D } from './surfaceJobs3d'
+import { stablePreview3D, useImplicitFill3D } from './workbenchPreview3d'
+import { useLatestCallback } from './useLatestCallback'
 
 const elementLabels = { hex8: 'hex8Elements3d', tet4: 'tet4Elements3d', adaptiveTet4: 'adaptiveTet4Elements3d' } as const
 
 type RunState = 'refining' | 'ready' | 'running' | 'pausing' | 'paused' | 'stepping' | 'complete' | 'error'
 type SurfaceSettings = { threshold: number; smoothing: number }
+type PreviewJob = { command: Extract<WorkerCommand3D, { type: 'preview' }>; restart: number }
+type FramePerf = { iteration: number; iterMs: number; ema: number }
+type SurfaceJob = { input: SurfaceInput3D; frame?: TimedSnapshot3D }
 
 type Dimension = 'widthMm' | 'heightMm' | 'depthMm'
 const dimensions = [['widthMm', 'width'], ['heightMm', 'height'], ['depthMm', 'depth3d']] as const
@@ -494,6 +501,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [selection, setSelection] = useState<SelectionMode3D>('face')
   const [draft, setDraft] = useState(defaultBoundaryDraft3D)
   const [radiusMm, setRadiusMm] = useState(0)
+  const [eraseRadiusMm, setEraseRadiusMm] = useState<number>()
+  const [eraseTarget, setEraseTarget] = useState<EraseTarget3D>('all')
   const [placementIssue, setPlacementIssue] = useState<ProblemIssue3D>()
   const [selectedTarget, setSelectedTarget] = useState<BoundaryTarget3D>()
   const [hoveredTarget, setHoveredTarget] = useState<BoundaryTarget3D>()
@@ -545,7 +554,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [rminManual, setRminManual] = useState(false)
   // Lite frames carry no stress; keep the newest full frame for the stress map and safety metrics.
   const [stressFrame, setStressFrame] = useState<TimedSnapshot3D>()
-  const [perf, setPerf] = useState<{ iteration: number; iterMs: number; ema: number }>()
+  const [perf, setPerf] = useState<FramePerf>()
+  const latestPerf = useRef<FramePerf>(undefined)
+  const bufferedFrames = useRef<{ frame: TimedSnapshot3D; stress?: TimedSnapshot3D; samples: Solved3D['samples'] }>(undefined)
+  const frameTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const awaitingContinuationFrame = useRef(false)
   const stateRef = useRef<RunState>('ready')
   const [implicitResolution, setImplicitResolution] = useState<ImplicitExportResolution>(96)
   const [sections, setSections] = useState([1, 1, 1])
@@ -554,7 +567,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const cutaway = sections.every((value, axis) => value === cutawaySections[axis])
   const [settings, setSettings] = useState<SurfaceSettings>({ threshold: ImplicitSetup ? defaultImplicitThreshold : 0.5, smoothing: 4 })
   const worker = useRef<Worker | null>(null)
+  const workerBusy = useRef(false)
   const previewRequest = useRef(0)
+  const acknowledgedPreview = useRef(0)
+  const queuedPreview = useRef<PreviewJob>(undefined)
+  const postedPreview = useRef<PreviewJob>(undefined)
+  const postedRestore = useRef<{ id: number; saved: Solved3D }>(undefined)
   const surfaceRequest = useRef(0)
   const [restart, setRestart] = useState(0)
   // A lazy-loaded tab may finish loading after the user has already left it.
@@ -563,7 +581,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const [previewResult, setPreviewResult] = useState<{
     problem: SimpProblem3D; restart: number; preview?: Preview3D; failed?: boolean
   }>()
-  const [surfaceResult, setSurfaceResult] = useState<{ input: SurfaceInput3D; result: SurfaceEvent3D; frame?: TimedSnapshot3D }>()
+  const [lastPreview, setLastPreview] = useState<{ problem: SimpProblem3D; preview: Preview3D }>()
   const fitted = useMemo(() => resolvePresetGrid3D(preset, resolution, isAdaptive, size), [preset, isAdaptive, resolution, size])
   const grid = imported?.grid ?? fitted.grid
   const adaptive = useMemo(() => adaptiveOverride ?? (imported ? defaultAdaptiveOptions3D : presetAdaptiveOptions3D(preset, grid)),
@@ -626,6 +644,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     [grid, design.supports, design.supportRegions])
   const currentPreview = previewResult?.problem === problem && previewResult.restart === restart ? previewResult : undefined
   const preview = currentPreview?.preview
+  const displayPreview = preview ?? (lastPreview?.problem.grid === grid && lastPreview.problem.elementType === problem.elementType &&
+    lastPreview.preview.density.length === (lastPreview.preview.mesh?.stats.elements ?? elementCount(grid, elementType))
+    ? lastPreview.preview : undefined)
   const pendingPreview = !currentPreview
   const waitingForEngine = !!ImplicitSetup && !engine && !error && !currentPreview?.failed
   // Coarse grid-sequencing frames live on a coarser grid: prolong them for display instead of
@@ -636,8 +657,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (!frameGrid || (frameGrid.nelx === grid.nelx && frameGrid.nely === grid.nely && frameGrid.nelz === grid.nelz)) return frame.density
     return frame.density.length === elementCount(frameGrid) ? prolongDisplayDensity3D(frameGrid, grid, frame.density) : undefined
   }, [frame, grid])
-  const density = frameDensity ?? preview?.density ?? domainDensity
-  const mesh = refinedMesh ?? preview?.mesh
+  const density = frameDensity ?? displayPreview?.density ?? domainDensity
+  const mesh = refinedMesh ?? displayPreview?.mesh
   const boundaryPassive = problem.passive
   const boundarySymmetry = problem.params.symmetry
   const analyticalFeatures = problem.analyticalFeatures
@@ -651,8 +672,8 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }, [domainProblem, grid, imported, analyticalFeatures])
   const resolveTarget = useMemo(() => {
     let domain: ReturnType<typeof boundaryDomain3D> | undefined
-    return (target: BoundaryTarget3D) => (domain ??= boundaryDomain3D(domainProblem, mesh))(target)
-  }, [domainProblem, mesh])
+    return (target: BoundaryTarget3D) => (domain ??= boundaryDomain3D(domainProblem, refinedMesh ?? preview?.mesh))(target)
+  }, [domainProblem, refinedMesh, preview?.mesh])
   const meshStats = mesh?.stats
   const viewportProblem = useMemo(() => showImportedDomain ? { ...problem, elementType: 'hex8' as const }
     : mesh ? { ...problem, mesh } : problem, [problem, mesh, showImportedDomain])
@@ -660,9 +681,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const view = showImportedDomain ? 'voxels' : ImplicitSetup ? 'implicit'
     : displayedMode === 'auto' ? frame && (state === 'paused' || state === 'complete') ? 'cad' : 'voxels' : displayedMode
   const buildSurface = active && !ImplicitSetup && (view === 'cad' || view === 'stress' || exportOpen)
-  const passive = preview?.passive
+  const passive = displayPreview?.passive
   const implicitPassive = passive ?? problem.passive
-  const phi = frame?.phi ?? preview?.phi
+  const phi = frame?.phi ?? displayPreview?.phi
   // Only a full display frame of the current (fine) grid carries a usable stress field.
   const stressSource = stressFrame && stressFrame.vonMises.length === elementCount(grid) ? stressFrame : undefined
   const implicitInput = useMemo<ImplicitFieldInput | undefined>(() =>
@@ -674,18 +695,24 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     analyticalFeatures, stressSource])
   // Pause/done settle the field: W3 then builds the 3-4x final-quality SDF immediately instead of waiting for idle.
   const implicit = useImplicitField3D(implicitInput, state === 'paused' || state === 'complete')
-  const implicitFill = useMemo(() => organic && frame ? frame.volFrac / domainFraction
-    : implicit.field && estimateImplicitFill(implicit.field, implicitSettings, 4096),
-  [organic, frame, domainFraction, implicit.field, implicitSettings])
+  const implicitFill = useImplicitFill3D(implicit.field, implicitSettings, state === 'running',
+    organic && frame ? frame.volFrac / domainFraction : undefined)
   const solverBusy = state === 'running' || state === 'pausing' || state === 'stepping' || state === 'refining'
   const verifying = verification?.status === 'pending'
   // A new identity (field, settings or resolution) drops every cached single-format export.
   const implicitExportBase = useMemo<ImplicitExportBase3D | undefined>(() =>
-    active && ImplicitSetup && exportOpen && !solverBusy && implicit.current && implicit.field ? {
+    active && ImplicitSetup && exportOpen && !pendingPreview && !solverBusy && implicit.current && implicit.field ? {
       field: implicit.field, settings: implicitSettings, resolution: implicitResolution,
-    } : undefined, [active, ImplicitSetup, exportOpen, solverBusy, implicit.current, implicit.field, implicitSettings, implicitResolution])
+    } : undefined, [active, ImplicitSetup, exportOpen, pendingPreview, solverBusy, implicit.current, implicit.field, implicitSettings, implicitResolution])
   const surfaceInput = useMemo<SurfaceInput3D | undefined>(() => density &&
     { density, grid, ...settings, passive, elementType, mesh, cad: true }, [density, grid, settings, passive, elementType, mesh])
+  const surfaceJob = useMemo<SurfaceJob | undefined>(() => buildSurface && surfaceInput ? { input: surfaceInput, frame } : undefined,
+    [buildSurface, surfaceInput, frame])
+  const surfaceMessage = useLatestCallback(({ input }: SurfaceJob): SurfaceRequest3D => ({ ...input, requestId: ++surfaceRequest.current }))
+  const completedSurface = useLatestSurfaceJob3D<SurfaceJob, SurfaceEvent3D>(surfaceJob, state === 'running' ? 220 : 0, surfaceMessage)
+  const surfaceResult = useMemo(() => completedSurface && {
+    ...completedSurface.request, result: completedSurface.event ?? { type: 'error' as const, requestId: 0 },
+  }, [completedSurface])
   const exported = surfaceResult && surfaceResult.input === surfaceInput ? surfaceResult.result : undefined
   // Preserve the last surface for this run while a newer worker result is
   // pending. Keep stress colors tied to the frame that produced the geometry.
@@ -702,138 +729,220 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   useEffect(() => () => importWorker.current?.terminate(), [])
 
-  useEffect(() => {
-    if (!canPrepare) return
-    const requestId = ++previewRequest.current
-    setEngine(undefined)
+  function discardFrames() {
+    clearTimeout(frameTimer.current)
+    frameTimer.current = undefined
+    bufferedFrames.current = undefined
+  }
+
+  function flushFrames() {
+    const batch = bufferedFrames.current
+    discardFrames()
+    if (!batch) return
     clearVerification()
-    const saved = pendingRestore.current
-    // Keep restore/capture request IDs disjoint from the independent verification sequence.
-    const restoreId = saved ? --projectSequence.current : undefined
-    function failRestore() {
-      if (!saved || pendingRestore.current !== saved) return
-      pendingRestore.current = undefined
-      setRestoring(false)
-      clearRun()
-      setProjectNotice(undefined)
-      setProjectError('projectRestoreFailed3d')
+    setFrame(batch.frame)
+    if (batch.stress) setStressFrame(batch.stress)
+    setPerf(latestPerf.current)
+    setSamples(values => values.at(-1)?.iteration === batch.samples[0].iteration
+      ? [...values.slice(0, -1), ...batch.samples] : [...values, ...batch.samples])
+  }
+
+  function receiveFrame(snapshot: TimedSnapshot3D) {
+    const prior = latestPerf.current
+    // A display frame can repeat a lite iteration. Keep the lite frame's timing.
+    if (prior?.iteration !== snapshot.iteration) latestPerf.current = { iteration: snapshot.iteration,
+      iterMs: snapshot.iterMs, ema: prior ? 0.7 * prior.ema + 0.3 * snapshot.iterMs : snapshot.iterMs }
+    const batch = bufferedFrames.current ??= { frame: snapshot, samples: [] }
+    batch.frame = snapshot
+    if (snapshot.vonMises.length) batch.stress = snapshot
+    const sample = convergenceSample(snapshot)
+    if (batch.samples.at(-1)?.iteration === sample.iteration) batch.samples[batch.samples.length - 1] = sample
+    else batch.samples.push(sample)
+    const continuation = awaitingContinuationFrame.current
+    awaitingContinuationFrame.current = false
+    if (snapshot.done || continuation || stateRef.current !== 'running') flushFrames()
+    else frameTimer.current ??= setTimeout(flushFrames, 66)
+    if (snapshot.done) {
+      workerBusy.current = false
+      stateRef.current = 'complete'
+      setState('complete')
     }
-    let instance: Worker | undefined
+  }
+
+  function failRestore(saved: Solved3D | undefined) {
+    if (!saved || pendingRestore.current !== saved) return
+    clearRun()
+    setProjectNotice(undefined)
+    setProjectError('projectRestoreFailed3d')
+  }
+
+  function disposeSolver() {
+    const instance = worker.current
+    worker.current = null
+    workerBusy.current = false
+    awaitingContinuationFrame.current = false
+    postedPreview.current = undefined
+    postedRestore.current = undefined
+    instance?.terminate()
+    pendingCapture.current?.finish()
+  }
+
+  const solverFailed = useLatestCallback((retryQueued: boolean) => {
+    flushFrames()
+    disposeSolver()
+    if (retryQueued && queuedPreview.current) {
+      postPreview()
+      return
+    }
+    failRestore(pendingRestore.current)
+    setPreviewResult(previous => previous?.problem === problem && previous.restart === restart
+      ? previous : { problem, restart, failed: true })
+    setError({ issue: 'workerError' })
+    setState('error')
+  })
+
+  const receiveSolver = useLatestCallback((data: WorkerEvent3D) => {
+    if (data.type === 'preview') {
+      const job = postedPreview.current
+      if (!job || data.requestId !== job.command.requestId) return
+      postedPreview.current = undefined
+      if (data.requestId === previewRequest.current) {
+        acknowledgedPreview.current = data.requestId
+        const prepared = stablePreview3D(displayPreview, data)
+        setPreviewResult({ problem: job.command.problem, restart: job.restart, preview: prepared })
+        setLastPreview({ problem: job.command.problem, preview: prepared })
+      }
+      postPreview()
+      return
+    }
+
+    const scoped = 'requestId' in data && data.requestId !== undefined
+    if (!scoped && acknowledgedPreview.current !== previewRequest.current) return
+    if (data.type === 'captured' || data.type === 'restored' || data.type === 'verified' || data.type === 'error') {
+      if (scoped && data.requestId !== pendingCapture.current?.id && data.requestId !== postedRestore.current?.id &&
+          data.requestId !== verifyRequest.current) return
+    }
+    if (data.type === 'paused' || data.type === 'done' || data.type === 'refined' ||
+        data.type === 'verified' || data.type === 'captured' || data.type === 'error') flushFrames()
+
+    switch (data.type) {
+      case 'captured':
+        if (data.requestId === pendingCapture.current?.id) pendingCapture.current.finish(data.solver)
+        break
+      case 'restored': {
+        const restore = postedRestore.current
+        if (!restore || data.requestId !== restore.id || pendingRestore.current !== restore.saved) break
+        postedRestore.current = undefined
+        pendingRestore.current = undefined
+        setRestoring(false)
+        setEngine(data.engine)
+        if (restore.saved.verification) setVerification({ ...restore.saved.verification, status: 'done', requestId: ++verifyRequest.current })
+        break
+      }
+      case 'engine':
+        setEngine(data.engine)
+        break
+      case 'refined':
+        workerBusy.current = false
+        clearVerification()
+        setRefinedMesh(data.mesh)
+        setFrame(data.snapshot)
+        if (data.snapshot.vonMises.length) setStressFrame(data.snapshot)
+        setSamples(values => [...values.slice(0, -1), convergenceSample(data.snapshot)])
+        setState(data.snapshot.done ? 'complete' : 'paused')
+        break
+      case 'frame':
+        receiveFrame(data.snapshot)
+        break
+      case 'paused':
+        workerBusy.current = false
+        setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
+        break
+      case 'done':
+        workerBusy.current = false
+        setState('complete')
+        break
+      case 'verified': {
+        workerBusy.current = false
+        const { requestId, result } = data
+        setVerification(prior => prior?.requestId === requestId ? { requestId, threshold: prior.threshold, status: 'done', result } : prior)
+        break
+      }
+      case 'error': {
+        const failed = data.requestId
+        if (failed !== undefined) {
+          if (failed === postedRestore.current?.id) {
+            failRestore(postedRestore.current.saved)
+            postedRestore.current = undefined
+          } else if (failed === pendingCapture.current?.id) pendingCapture.current.finish()
+          else if (failed === verifyRequest.current) {
+            workerBusy.current = false
+            setVerification(prior => prior?.requestId === failed ? { requestId: failed, threshold: prior.threshold, status: 'error',
+              issue: data.issue, ...(data.relativeResidual !== undefined && { relativeResidual: data.relativeResidual }) } : prior)
+          }
+          break
+        }
+        workerBusy.current = false
+        awaitingContinuationFrame.current = false
+        setError(data)
+        setState(data.recoverable ? 'paused' : 'error')
+        break
+      }
+    }
+  })
+
+  function postPreview() {
+    const job = queuedPreview.current
+    if (!job || postedPreview.current) return
+    queuedPreview.current = undefined
+    postedPreview.current = job
     try {
-      instance = new Worker(new URL('../workers/simp3dWorker.ts', import.meta.url), { type: 'module' })
-      worker.current = instance
-      instance.onmessage = ({ data }: MessageEvent<WorkerEvent3D>) => {
-        if (instance !== worker.current || requestId !== previewRequest.current) return
-        if (data.type === 'captured') {
-          if (data.requestId === pendingCapture.current?.id) pendingCapture.current.finish(data.solver)
-        } else if (data.type === 'restored') {
-          if (saved && data.requestId === restoreId && pendingRestore.current === saved) {
-            pendingRestore.current = undefined
-            setRestoring(false)
-            setEngine(data.engine)
-            if (saved.verification) setVerification({ ...saved.verification, status: 'done', requestId: ++verifyRequest.current })
-          }
-        } else if (data.type === 'engine') setEngine(data.engine)
-        else if (data.type === 'preview') {
-          if (data.requestId === requestId) {
-            setPreviewResult({ problem, restart, preview: data })
-          }
-        } else if (data.type === 'refined') {
-          clearVerification()
-          setRefinedMesh(data.mesh)
-          setFrame(data.snapshot)
-          if (data.snapshot.vonMises.length) setStressFrame(data.snapshot)
-          setSamples(values => [...values.slice(0, -1), convergenceSample(data.snapshot)])
-          setState(data.snapshot.done ? 'complete' : 'paused')
-        } else if (data.type === 'frame') {
-          // Any new step supersedes the verified design.
-          clearVerification()
-          const { snapshot } = data
-          setFrame(snapshot)
-          if (snapshot.vonMises.length) setStressFrame(snapshot)
-          // A display frame repeats the iteration of the lite frame it upgrades: keep that frame's iteration time.
-          setPerf(prior => prior?.iteration === snapshot.iteration ? prior : { iteration: snapshot.iteration,
-            iterMs: snapshot.iterMs, ema: prior ? 0.7 * prior.ema + 0.3 * snapshot.iterMs : snapshot.iterMs })
-          const sample = convergenceSample(snapshot)
-          setSamples(values => values.at(-1)?.iteration === sample.iteration ? [...values.slice(0, -1), sample] : [...values, sample])
-          if (snapshot.done) setState('complete')
-        } else if (data.type === 'paused') setState(prior => prior === 'complete' || prior === 'error' ? prior : 'paused')
-        else if (data.type === 'done') setState('complete')
-        else if (data.type === 'verified') {
-          const { requestId: verified, result } = data
-          if (verified === verifyRequest.current) {
-            setVerification(prior => prior?.requestId === verified ? { requestId: verified, threshold: prior.threshold, status: 'done', result } : prior)
-          }
-        } else if (data.type === 'error') {
-          // A2 review F2: a request-scoped (verification) error is recoverable and belongs to that request only.
-          // It must never raise the run error banner, pause the run or touch the optimization state.
-          if (data.requestId !== undefined) {
-            const failed = data.requestId
-            if (failed === restoreId) failRestore()
-            else if (failed === pendingCapture.current?.id) pendingCapture.current.finish()
-            else if (failed === verifyRequest.current) {
-              setVerification(prior => prior?.requestId === failed ? { requestId: failed, threshold: prior.threshold, status: 'error',
-                issue: data.issue, ...(data.relativeResidual !== undefined && { relativeResidual: data.relativeResidual }) } : prior)
-            }
-            return
-          }
-          setError(data)
-          setState(data.recoverable ? 'paused' : 'error')
+      if (!worker.current) {
+        const instance = worker.current = new Worker(new URL('../workers/simp3dWorker.ts', import.meta.url), { type: 'module' })
+        instance.onmessage = ({ data }: MessageEvent<WorkerEvent3D>) => {
+          if (worker.current === instance) receiveSolver(data)
+        }
+        instance.onerror = () => {
+          if (worker.current === instance) solverFailed(true)
         }
       }
-      instance.onerror = () => {
-        if (instance !== worker.current || requestId !== previewRequest.current) return
-        failRestore()
-        setPreviewResult(previous => previous?.problem === problem && previous.restart === restart
-          ? previous : { problem, restart, failed: true })
-        setError({ issue: 'workerError' })
-        setState('error')
+      const saved = pendingRestore.current
+      // Keep restore/capture request IDs disjoint from the verification sequence.
+      const id = saved ? --projectSequence.current : undefined
+      worker.current.postMessage(job.command)
+      if (saved && id !== undefined) {
+        postedRestore.current = { id, saved }
+        worker.current.postMessage({
+          type: 'restore', requestId: id, frame: { iteration: saved.frame.iteration, done: saved.frame.done,
+            density: saved.frame.density, vonMises: saved.frame.vonMises },
+          solver: saved.solver, mesh: saved.refinedMesh, phi: saved.frame.phi,
+          runStress: { maxStressMPa: saved.runStressMPa },
+        } satisfies WorkerCommand3D)
       }
-      instance.postMessage({ type: 'preview', requestId, problem, engine: requestedEngine.current,
-        ...(levelSet && { levelSet }) } satisfies WorkerCommand3D)
-      if (saved && restoreId !== undefined) instance.postMessage({
-        type: 'restore', requestId: restoreId, frame: { iteration: saved.frame.iteration, done: saved.frame.done,
-          density: saved.frame.density, vonMises: saved.frame.vonMises },
-        solver: saved.solver, mesh: saved.refinedMesh, phi: saved.frame.phi,
-        runStress: { maxStressMPa: saved.runStressMPa },
-      } satisfies WorkerCommand3D)
     } catch {
-      failRestore()
-      setPreviewResult({ problem, restart, failed: true })
-      setState('error')
+      solverFailed(false)
     }
-    return () => {
-      if (worker.current === instance) {
-        worker.current = null
-        pendingCapture.current?.finish()
-      }
-      instance?.terminate()
-    }
-  }, [canPrepare, problem, restart, levelSet, domainFraction])
+  }
 
-  useEffect(() => {
-    if (!buildSurface || !surfaceInput || exported) return
-    const input = surfaceInput
-    const requestId = ++surfaceRequest.current
-    let instance: Worker | undefined
-    function receive(result: SurfaceEvent3D) {
-      if (requestId === surfaceRequest.current && result.requestId === requestId) {
-        setSurfaceResult({ input, result, frame })
-      }
-    }
-    try {
-      instance = new Worker(new URL('../workers/surface3dWorker.ts', import.meta.url), { type: 'module' })
-      instance.onmessage = ({ data }: MessageEvent<SurfaceEvent3D>) => receive(data)
-      instance.onerror = () => receive({ type: 'error', requestId })
-      instance.postMessage({ ...input, requestId } satisfies SurfaceRequest3D)
-    } catch {
-      receive({ type: 'error', requestId })
-    }
-    return () => {
-      surfaceRequest.current++
-      instance?.terminate()
-    }
-  }, [buildSurface, surfaceInput, exported, frame])
+  useEffect(() => () => {
+    discardFrames()
+    queuedPreview.current = undefined
+    disposeSolver()
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!canPrepare) return
+    const requestId = ++previewRequest.current
+    discardFrames()
+    setEngine(undefined)
+    clearVerification()
+    pendingCapture.current?.finish()
+    postedRestore.current = undefined
+    if (workerBusy.current) disposeSolver()
+    queuedPreview.current = { restart, command: { type: 'preview', requestId, problem, engine: requestedEngine.current,
+      ...(levelSet && { levelSet }) } }
+    postPreview()
+  }, [canPrepare, problem, restart, levelSet, domainFraction])
 
   useEffect(() => {
     if (!active && state === 'running') {
@@ -858,6 +967,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }
 
   function clearRun() {
+    discardFrames()
+    awaitingContinuationFrame.current = false
+    latestPerf.current = undefined
     pendingRestore.current = undefined
     setRestoring(false)
     clearVerification()
@@ -923,6 +1035,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   function chooseTool(next: EditTool3D) {
     setTool(next)
     setPlacementIssue(undefined)
+    if (next === 'erase') return
     setSelectedTarget(undefined)
     if (next === 'orbit' || next === 'keepIn') return
     setBoundaryMode(next)
@@ -938,7 +1051,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     if (required) setSelection(required)
   }
 
-  function placeFeature(mode: Exclude<EditTool3D, 'orbit'>, target?: BoundaryTarget3D) {
+  function placeFeature(mode: Exclude<EditTool3D, 'orbit' | 'erase'>, target?: BoundaryTarget3D) {
     if (mode === 'keepIn') {
       if (!target) throw new ProblemError3D('region3dError')
       resolveTarget(target)
@@ -1007,6 +1120,11 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function removeFeature(entry: BoundaryEntry3D) {
     changeBoundary(removeBoundaryEntry3D(design, entry))
+  }
+
+  function eraseEntries(entries: readonly BoundaryEntry3D[]) {
+    const next = eraseBoundaryEntries3D(design, entries)
+    if (next !== design) changeBoundary(next)
   }
 
   function highlightFeature(target?: BoundaryTarget3D, loadId?: string, keepInId?: string) {
@@ -1165,7 +1283,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   // The stress map needs full display frames; lite frames (every iteration except every fifth) defer stress.
   const wantsDisplay = skeletal && implicitColor === 'stress'
   const displaySent = useRef(false)
-  useEffect(() => { stateRef.current = state }, [state])
+  useLayoutEffect(() => { stateRef.current = state }, [state])
   useEffect(() => {
     // Switching to or from the stress map mid-run upgrades or relaxes the frame cadence in place.
     if (stateRef.current !== 'running' || !worker.current) return
@@ -1176,7 +1294,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   useEffect(() => { displaySent.current = false }, [canPrepare, problem, restart, levelSet])
 
   function send(type: 'start' | 'pause' | 'step' | 'refine') {
-    if (!worker.current || restoring || loadingProject || (solverBlocked && type !== 'pause')) return
+    if (!worker.current || restoring || loadingProject || (type !== 'pause' && (solverBlocked || pendingPreview))) return
     if (error?.recoverable) setError(undefined)
     try {
       if (type === 'start' || type === 'step') chooseTool('orbit')
@@ -1184,24 +1302,27 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
         // Continue the current design in place under the selected limit, then run or step it.
         worker.current.postMessage({ type: 'continue', extraIterations: continueStressIterations3D,
           ...(selectedStressMPa !== undefined && { stressConstraint: { maxStressMPa: selectedStressMPa } }) } satisfies WorkerCommand3D)
+        workerBusy.current = true
+        awaitingContinuationFrame.current = true
         clearVerification()
         setContinuedStress({ maxStressMPa: selectedStressMPa,
           maxIter: Math.max(continuedStress?.maxIter ?? solverParams.maxIter, frame.iteration + continueStressIterations3D) })
       }
-      setState(type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping')
+      stateRef.current = type === 'start' ? 'running' : type === 'pause' ? 'pausing' : type === 'refine' ? 'refining' : 'stepping'
+      setState(stateRef.current)
       // Pause and manual steps always publish a full frame; only the running cadence needs the flag.
       const display = type === 'start' && (wantsDisplay || displaySent.current) ? { display: wantsDisplay } : undefined
       if (display) displaySent.current = wantsDisplay
       worker.current.postMessage({ type, ...(type === 'refine' && { threshold: settings.threshold }), ...display } satisfies WorkerCommand3D)
+      if (type !== 'pause') workerBusy.current = true
     } catch {
-      setError({ issue: 'workerError' })
-      setState('error')
+      solverFailed(false)
     }
   }
 
   // Re-FEA uses the solver's solid topology for both skeletal styles, at their shared iso-level.
   const verifyThreshold = !ImplicitSetup ? settings.threshold : skeletal ? skeletalImplicitThreshold : liquid ? 0.5 : settings.threshold
-  const canVerify = !!frame && (state === 'paused' || state === 'complete') && !verifying && !restoring && !loadingProject && !solverBlocked
+  const canVerify = !!frame && !pendingPreview && (state === 'paused' || state === 'complete') && !verifying && !restoring && !loadingProject && !solverBlocked
   function verify() {
     if (!worker.current || !canVerify) return
     const requestId = ++verifyRequest.current
@@ -1209,6 +1330,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setVerification({ requestId, threshold, status: 'pending' })
     try {
       worker.current.postMessage({ type: 'verify', requestId, threshold } satisfies WorkerCommand3D)
+      workerBusy.current = true
     } catch {
       setVerification({ requestId, threshold, status: 'error', issue: 'workerError' })
     }
@@ -1223,7 +1345,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   const issue = !stable ? 'support3dError' : preview?.issue ?? (error?.recoverable ? undefined : error?.issue) ?? (currentPreview?.failed ? 'workerError' : undefined)
   const canContinueStress = !!frame && (state === 'paused' || state === 'complete') && frame.stage !== 'coarse' && stressLimitAllowed
-    && !verifying && !restoring && !loadingProject && !solverBlocked && !issue && !!worker.current
+    && !pendingPreview && !verifying && !restoring && !loadingProject && !solverBlocked && !issue && !!worker.current
   const stressPending = !!(heldStress || continuedStress) && runStressMPa !== selectedStressMPa
   const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && !verifying && !restoring && !loadingProject
     && (state === 'ready' || state === 'paused')
@@ -1236,6 +1358,33 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const meshElements = isAdaptive ? meshStats?.elements : elementCount(grid, elementType)
   const meshNodes = isAdaptive ? meshStats?.nodes : nodeCount(grid)
   const filterRadiusMm = solverParams.rmin * Math.min(...cellSize(grid))
+  const eraseMinMm = Math.max(...cellSize(grid))
+  const eraseSpanMm = Math.max(grid.widthMm, grid.heightMm, grid.depthMm)
+  const eraseMaxMm = Math.max(eraseMinMm, 0.35 * eraseSpanMm)
+  const brushRadiusMm = Math.min(eraseMaxMm, Math.max(eraseMinMm, eraseRadiusMm ?? 0.08 * eraseSpanMm))
+  const chooseBoundaryTool = useLatestCallback(chooseTool)
+  const changeBoundaryDraft = useLatestCallback(changeDraft)
+  const changeBoundaryDesign = useLatestCallback(changeBoundary)
+  const applyBoundaryAt = useLatestCallback(applyAt)
+  const removeBoundaryFeature = useLatestCallback(removeFeature)
+  const highlightBoundaryFeature = useLatestCallback(highlightFeature)
+  const applyErase = useLatestCallback(eraseEntries)
+  const createCaseId = useLatestCallback(() => `case-${nextCase.current++}`)
+  const preserveBoundary = useLatestCallback((preserve: boolean) => setParam('preserveBoundaryMaterial', preserve))
+  const placeBoundary = useLatestCallback((target?: BoundaryTarget3D) => {
+    if (tool !== 'orbit' && tool !== 'erase') editPlacement(() => placeFeature(tool, target))
+  })
+  const erase = useMemo(() => ({
+    radiusMm: brushRadiusMm, minMm: eraseMinMm, maxMm: eraseMaxMm, setRadiusMm: setEraseRadiusMm,
+    target: eraseTarget, setTarget: setEraseTarget, apply: applyErase,
+  }), [brushRadiusMm, eraseMinMm, eraseMaxMm, eraseTarget, applyErase])
+  const highlighted = tool === 'erase' ? undefined : hoveredTarget ?? selectedTarget
+  const editor = useMemo<Editor3D>(() => ({
+    tool, setTool: chooseBoundaryTool, force: { fx: draft.force[0], fy: draft.force[1], fz: draft.force[2] }, caseId: activeCase.id,
+    regions: { selection, select: setSelection, getPicker, radiusMm, highlighted, hoveredLoad, hoveredKeepIn,
+      gravity: draft.load === 'gravity', place: placeBoundary, remove: removeBoundaryFeature, erase },
+  }), [tool, chooseBoundaryTool, draft.force, draft.load, activeCase.id, selection, getPicker, radiusMm, highlighted, hoveredLoad, hoveredKeepIn,
+    placeBoundary, removeBoundaryFeature, erase])
   const studioGrid = useMemo(() => presetStudioGrid3D(preset, size), [preset, size])
   const studio = useMemo(() => studioMemoryGate3D(studioGrid, elementType), [studioGrid, elementType])
   // A preset, size or element-type change can push an already selected Studio tier over the memory budget:
@@ -1751,27 +1900,23 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           view={!ImplicitSetup && displayedMode === 'auto' && !surface?.triangles.length ? 'voxels' : view}
           surface={surface} frame={view === 'stress' ? display?.frame?.vonMises.length ? display.frame : metricFrame && { ...metricFrame,
             vonMises: stressFrame?.iteration === frame?.iteration ? stressFrame?.vonMises ?? metricFrame.vonMises : metricFrame.vonMises } : frame} renderData={renderData}
-          renderQuality={renderQuality}
+          renderQuality={renderQuality} solving={state === 'running'}
           implicit={ImplicitSetup ? { field: implicit.field, settings: implicitSettings, color: captureOverride?.color ?? implicitColor, sections: captureOverride?.sections ?? sections,
-            failed: implicit.failed, pending: pendingPreview || (!!implicitInput && !implicit.field && !implicit.failed) } : undefined}
-          editor={{ tool, setTool: chooseTool, force: { fx: draft.force[0], fy: draft.force[1], fz: draft.force[2] }, caseId: activeCase.id,
-            regions: { selection, select: setSelection, getPicker, radiusMm, highlighted: hoveredTarget ?? selectedTarget, hoveredLoad, hoveredKeepIn,
-              gravity: draft.load === 'gravity', place: target => {
-                if (tool !== 'orbit') editPlacement(() => placeFeature(tool, target))
-              }, remove: removeFeature } }}
+            failed: implicit.failed, pending: (pendingPreview && !displayPreview) || (!!implicitInput && !implicit.field && !implicit.failed) } : undefined}
+          editor={editor}
           threshold={settings.threshold} setThreshold={setThreshold} />
         <LoadsConstraints3D grid={grid} design={design} preset={presetProblem} activeCase={activeCase} selectCase={selectCase}
-          nextCase={() => `case-${nextCase.current++}`} mode={boundaryMode} setTool={chooseTool} draft={draft} changeDraft={changeDraft}
-          radiusMm={radiusMm} setRadiusMm={setRadiusMm} change={changeBoundary} undo={!!history?.past.length} redo={!!history?.future.length}
+          nextCase={createCaseId} mode={boundaryMode} setTool={chooseBoundaryTool} draft={draft} changeDraft={changeBoundaryDraft}
+          radiusMm={radiusMm} setRadiusMm={setRadiusMm} change={changeBoundaryDesign} undo={!!history?.past.length} redo={!!history?.future.length}
           preserveBoundaryMaterial={params.preserveBoundaryMaterial !== false}
-          setPreserveBoundaryMaterial={preserve => setParam('preserveBoundaryMaterial', preserve)}
-          applyAt={applyAt} remove={removeFeature} highlight={highlightFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
+          setPreserveBoundaryMaterial={preserveBoundary}
+          applyAt={applyBoundaryAt} remove={removeBoundaryFeature} highlight={highlightBoundaryFeature} issue={placementIssue} magnitudeError={forceMagnitudeError} />
         </div>
         {exportOpen && (ImplicitSetup
           ? <ExportDialog3D source="implicit" style={implicitSettings.style} base={implicitExportBase} failed={implicit.failed}
               resolution={implicitResolution} setResolution={setImplicitResolution}
               pending={pendingPreview || (!!implicitInput && !implicitExportBase && !implicit.failed)} close={() => setExportOpen(false)} />
-          : <ExportDialog3D source="cad" result={exported} settings={settings} change={setSettings} elementType={elementType}
+          : <ExportDialog3D source="cad" result={pendingPreview ? undefined : exported} settings={settings} change={setSettings} elementType={elementType}
               pending={pendingPreview || (!!density && !exported)} close={() => setExportOpen(false)} />)}
         {!ImplicitSetup && <>
         <section className="panel telemetry" aria-label={t('telemetry')}>

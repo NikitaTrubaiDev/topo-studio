@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { decodeValue, encodeValue } from '../../project/codec3d'
 import { defaultParams3D, makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D } from '../../solver3d/surfacePicking3d'
+import { Simp3D } from '../../solver3d/simp3d'
 import { nodeIndex3D, type SimpProblem3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
@@ -89,6 +90,33 @@ it('continues a restored worker with a new stress limit', async () => {
   expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { done: false, stressConstraint: { limitMPa: 25 } } })
   send({ type: 'step' })
   expect(frame().iteration).toBe(initial.iteration + 1)
+})
+
+it('previews and starts a second problem on the same worker without carrying over the first run', async () => {
+  vi.useFakeTimers()
+  const { events, frame, initial, send } = await restoreHarness()
+  const problem = makePreset3D('cantilever3d', presetGrid3D([8, 4, 4]), { ...defaultParams3D, volFrac: 0.6 })
+  const independent = new Simp3D(problem)
+  send({ type: 'start', display: true })
+  send({ type: 'preview', problem, requestId: 60, engine: 'js' })
+  const preview = events.find(event => event.type === 'preview' && event.requestId === 60)
+  if (preview?.type !== 'preview') throw new Error('Missing second preview')
+  expect(preview.passive).toEqual(independent.passiveMasks)
+  const expectedDensity = independent.initialDensity()
+  expect(preview.density).toHaveLength(expectedDensity.length)
+  expect(preview.density.every((value, i) => Math.abs(value - expectedDensity[i]) < 1e-14)).toBe(true)
+  expect(vi.getTimerCount()).toBe(0)
+  send({ type: 'verify', requestId: 61, threshold: 0.5 })
+  expect(events.at(-1)).toMatchObject({ type: 'error', issue: 'settings3dError', requestId: 61 })
+  send({ type: 'start' })
+  vi.advanceTimersToNextTimer()
+  const actual = frame()
+  const expected = independent.step()
+  expect(actual.iteration).toBe(1)
+  expect(actual.density.length).not.toBe(initial.density.length)
+  expect(Array.from(actual.density)).toEqual(Array.from(expected.density))
+  expect(actual.compliance).toBe(expected.compliance)
+  send({ type: 'reset' })
 })
 
 afterEach(() => {

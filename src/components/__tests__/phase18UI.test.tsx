@@ -3,6 +3,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import { LanguageContext } from '../../i18n'
 import { dictionaries, languages, type Language, type Message } from '../../i18n/dictionaries'
 import { shellInfillDefaults, shellInfillLimits, skeletalImplicitThreshold } from '../../solver3d/implicitSdf'
@@ -78,11 +79,13 @@ function slide(selector: string, value: string) {
 
 it('keeps the converged topology, stress and solver across both style switches', () => {
   render()
+  acknowledgePreview3D(ManualWorker.instances.at(-1)!)
   click('#implicit-bone-branching-3d-toggle')
+  acknowledgePreview3D(ManualWorker.instances.at(-1)!)
   click('#implicit-stress-limit-3d-toggle')
   const worker = ManualWorker.instances.at(-1)!
-  const command = worker.postMessage.mock.lastCall![0]
-  if (command.type !== 'preview') throw Error('Expected the solver preview')
+  const command = latestPreviewCommand3D(worker)
+  if (!command) throw Error('Expected the solver preview')
   const count = elementCount(command.problem.grid)
   const density = new Float64Array(count).fill(0.6)
   const vonMises = new Float64Array(count).fill(80)

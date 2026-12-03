@@ -1,4 +1,4 @@
-import { cloneElement, useId, useState, type ReactElement, type ReactNode } from 'react'
+import { cloneElement, memo, useId, useState, type ReactElement, type ReactNode } from 'react'
 import { useTranslation } from '../i18n'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { addCase3D, caseColor3D, caseNumber, deleteCase3D, deleteForce3D, directions3D, forceMagnitude3D,
@@ -116,13 +116,17 @@ const axes = ['X', 'Y', 'Z'] as const
 const forceKeys = ['fx', 'fy', 'fz'] as const
 const axisOptions = ['x', 'y', 'z', 'normal', 'bore'] as const
 
-export function LoadsConstraints3D(props: Props) {
+const nodalLoadLimit = 60
+
+export const LoadsConstraints3D = memo(function LoadsConstraints3D(props: Props) {
   const { grid, design, preset, activeCase, selectCase, draft, changeDraft, mode, setTool, change, remove, highlight } = props
   const { t, number, length, lengthLabel, lengthUnit, significant } = useTranslation()
   const id = useId()
   const [coordsMm, setCoordsMm] = useState<Vector3D>([0, 0, 0])
   const [coordinateSelection, setCoordinateSelection] = useState<SelectionMode3D>('point')
   const [invalidInput, setInvalidInput] = useState(false)
+  const [supportsOpen, setSupportsOpen] = useState(false)
+  const [expandedCases, setExpandedCases] = useState<ReadonlySet<string>>(() => new Set())
   const coordinateMode = requiredSelection3D(mode, draft) ?? coordinateSelection
   const gravity = mode === 'load' && draft.load === 'gravity'
   const unitFactor = draft.accelerationUnit === 'g' ? standardGravity3D : 1
@@ -206,6 +210,19 @@ export function LoadsConstraints3D(props: Props) {
   const loads = activeCase.loads ?? []
   const otherCases = design.loadCases.filter(load => load.id !== activeCase.id && (load.forces.length || load.loads?.length))
   const axisLabel = (axis: string) => `F${axis[1]} (${t('N')})`
+  function visibleForces(load: LoadCase3D) {
+    return expandedCases.has(load.id) ? load.forces : load.forces.slice(0, nodalLoadLimit)
+  }
+  function showAll(load: LoadCase3D) {
+    if (load.forces.length <= nodalLoadLimit) return null
+    const expanded = expandedCases.has(load.id)
+    return <button type="button" className="tool-button" aria-expanded={expanded} onClick={() => setExpandedCases(prior => {
+      const next = new Set(prior)
+      if (next.has(load.id)) next.delete(load.id)
+      else next.add(load.id)
+      return next
+    })}>{expanded ? t('showFewerLoads3d') : t('showAllLoads3d').replace('{count}', number(load.forces.length))}</button>
+  }
   return <section className="panel controls boundary-editor-3d" aria-labelledby={id}>
     <h2 id={id}>{t('boundaryStudio3d')}</h2>
     <Tooltip message="hint3dPreserveBoundaryMaterial"><label className="boundary-preserve-3d">
@@ -304,7 +321,7 @@ export function LoadsConstraints3D(props: Props) {
     {!activeCase.forces.length && !loads.length && <p className="hint">{t('noLoads')}</p>}
     <ul className="load-list-3d">
       {loads.map(load => feature(loadLabel(load), { kind: 'load', id: load.id, caseId: activeCase.id }, load.kind === 'gravity' ? undefined : load.target))}
-      {activeCase.forces.map((load, index) => {
+      {visibleForces(activeCase).map((load, index) => {
         const target = { kind: 'point' as const, center: nodePosition(grid, load.node) }
         return feature(targetLabel(target), { kind: 'nodalLoad', caseId: activeCase.id, index }, target,
           <div className="force-components-3d">{forceKeys.map(axis => <ForceInput key={axis} label={axisLabel(axis)}
@@ -316,18 +333,20 @@ export function LoadsConstraints3D(props: Props) {
             }} />)}</div>)
       })}
     </ul>
+    {showAll(activeCase)}
     {otherCases.map(load => <div key={load.id} className="boundary-other-case-3d">
       <h3>{t('case')} {number(caseNumber(load.id))}</h3>
       <ul className="load-list-3d">
         {load.loads?.map(region => feature(loadLabel(region), { kind: 'load', id: region.id, caseId: load.id },
           region.kind === 'gravity' ? undefined : region.target))}
-        {load.forces.map((force, index) => {
+        {visibleForces(load).map((force, index) => {
           const target = { kind: 'point' as const, center: nodePosition(grid, force.node) }
           const components = [force.fx, force.fy, force.fz].map(value => significant(value)).join(', ')
           return feature(`${t('boundaryForce3d')} (${components}) ${t('N')} · ${targetLabel(target)}`,
             { kind: 'nodalLoad', caseId: load.id, index }, target)
         })}
       </ul>
+      {showAll(load)}
     </div>)}
     {!supportRegions.length && !design.supports.length && <p className="hint">{t('boundaryNoSupports3d')}</p>}
     <ul className="load-list-3d">
@@ -338,13 +357,13 @@ export function LoadsConstraints3D(props: Props) {
           { kind: 'support', id: support.id }, support.target)
       })}
     </ul>
-    {!!design.supports.length && <details>
+    {!!design.supports.length && <details open={supportsOpen} onToggle={event => setSupportsOpen(event.currentTarget.open)}>
       <summary>{t('boundaryNodalSupports3d').replace('{count}', number(design.supports.length))}</summary>
-      <ul className="load-list-3d">{design.supports.map(support => {
+      {supportsOpen && <ul className="load-list-3d">{design.supports.map(support => {
         const target = { kind: 'point' as const, center: nodePosition(grid, support.node) }
         const flags = [support.fixX, support.fixY, support.fixZ].flatMap((fixed, i) => fixed ? [axes[i]] : []).join('')
         return feature(`${t('support')} ${flags} · ${targetLabel(target)}`, { kind: 'nodalSupport', node: support.node }, target)
-      })}</ul>
+      })}</ul>}
     </details>}
     {!!design.keepInRegions?.length && <>
       <h3>{t('boundaryKeepInRegions3d')}</h3>
@@ -357,6 +376,10 @@ export function LoadsConstraints3D(props: Props) {
       <Tooltip message="hint3dClearLoads"><button type="button" className="tool-button" disabled={!activeCase.forces.length && !loads.length}
         onClick={() => change({ ...design, loadCases: design.loadCases.map(load =>
           load.id === activeCase.id ? { ...load, forces: [], loads: [] } : load) })}>{t('clearCaseLoads3d')}</button></Tooltip>
+      <Tooltip message="hint3dClearAllLoads"><button type="button" className="tool-button"
+        disabled={!design.loadCases.some(load => load.forces.length || load.loads?.length)}
+        onClick={() => change({ ...design, loadCases: design.loadCases.map(load => ({ ...load, forces: [], loads: [] })) })}>
+        {t('clearAllLoads3d')}</button></Tooltip>
       <Tooltip message="hint3dClearSupports"><button type="button" className="tool-button" disabled={!design.supports.length && !supportRegions.length}
         onClick={() => change({ ...design, supports: [], supportRegions: [] })}>{t('clearSupports')}</button></Tooltip>
       <Tooltip message="hint3dUndo"><button type="button" className="tool-button" disabled={!props.undo} onClick={() => change('undo')}>{t('undo')}</button></Tooltip>
@@ -365,7 +388,7 @@ export function LoadsConstraints3D(props: Props) {
         onClick={() => { selectCase(''); change(preset) }}>{t('resetPreset3d')}</button></Tooltip>
     </div>
   </section>
-}
+})
 
 export function removeBoundaryEntry3D(design: Boundary3D, entry: BoundaryEntry3D): Boundary3D {
   switch (entry.kind) {
@@ -376,4 +399,52 @@ export function removeBoundaryEntry3D(design: Boundary3D, entry: BoundaryEntry3D
     case 'nodalLoad': return deleteForce3D(design, entry.caseId, entry.index)
     case 'nodalSupport': return { ...design, supports: design.supports.filter(support => support.node !== entry.node) }
   }
+}
+
+export function eraseBoundaryEntries3D(design: Boundary3D, entries: readonly BoundaryEntry3D[]): Boundary3D {
+  if (!entries.length) return design
+  const nodes = new Set<number>(), supports = new Set<string>(), keepIns = new Set<string>()
+  const nodalLoads = new Map<string, Set<number>>(), regionLoads = new Map<string, Set<string>>()
+  function add<K>(map: Map<string, Set<K>>, caseId: string, value: K) {
+    const set = map.get(caseId)
+    if (set) set.add(value)
+    else map.set(caseId, new Set([value]))
+  }
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case 'nodalSupport':
+        nodes.add(entry.node)
+        break
+      case 'support':
+        supports.add(entry.id)
+        break
+      case 'keepIn':
+        keepIns.add(entry.id)
+        break
+      case 'nodalLoad':
+        add(nodalLoads, entry.caseId, entry.index)
+        break
+      case 'load':
+        add(regionLoads, entry.caseId, entry.id)
+        break
+    }
+  }
+  function retain<T>(items: readonly T[], test: (item: T, index: number) => boolean) {
+    const kept = items.filter(test)
+    return kept.length === items.length ? items : kept
+  }
+  const nextNodes = nodes.size ? retain(design.supports, support => !nodes.has(support.node)) : design.supports
+  const nextSupports = supports.size && design.supportRegions
+    ? retain(design.supportRegions, region => !supports.has(region.id)) : design.supportRegions
+  const nextKeepIns = keepIns.size && design.keepInRegions
+    ? retain(design.keepInRegions, region => !keepIns.has(region.id)) : design.keepInRegions
+  const cases = design.loadCases.map(loadCase => {
+    const indices = nodalLoads.get(loadCase.id), ids = regionLoads.get(loadCase.id)
+    const forces = indices ? retain(loadCase.forces, (_, i) => !indices.has(i)) : loadCase.forces
+    const loads = ids && loadCase.loads ? retain(loadCase.loads, load => load.kind === 'gravity' || !ids.has(load.id)) : loadCase.loads
+    return forces === loadCase.forces && loads === loadCase.loads ? loadCase : { ...loadCase, forces, loads }
+  })
+  const nextCases = cases.some((loadCase, i) => loadCase !== design.loadCases[i]) ? cases : design.loadCases
+  return nextNodes === design.supports && nextSupports === design.supportRegions && nextKeepIns === design.keepInRegions && nextCases === design.loadCases
+    ? design : { ...design, supports: nextNodes, supportRegions: nextSupports, keepInRegions: nextKeepIns, loadCases: nextCases }
 }

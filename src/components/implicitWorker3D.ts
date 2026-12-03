@@ -294,7 +294,7 @@ export function useImplicitField3D(input: ImplicitFieldInput | undefined, settle
   useEffect(() => { if (input) scheduler.current?.update(input, settled) }, [input, settled])
   const source = latest?.input
   const compatible = input && source && input.grid === source.grid && input.elementType === source.elementType &&
-    input.mesh === source.mesh && input.passive === source.passive && Boolean(input.phi) === Boolean(source.phi) &&
+    input.mesh === source.mesh && Boolean(input.phi) === Boolean(source.phi) &&
     input.analyticalFeatures === source.analyticalFeatures &&
     (input.skeletalIteration === undefined) === (source.skeletalIteration === undefined)
   return {

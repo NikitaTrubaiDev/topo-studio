@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { useTranslation } from '../i18n'
 
 export interface Sample {
@@ -6,7 +7,7 @@ export interface Sample {
   volFrac: number
 }
 
-export function ConvergenceChart({ samples, target }: { samples: Sample[]; target: number }) {
+export const ConvergenceChart = memo(function ConvergenceChart({ samples, target }: { samples: Sample[]; target: number }) {
   const { t, number, significant } = useTranslation()
   const width = 700
   const height = 120
@@ -62,4 +63,4 @@ export function ConvergenceChart({ samples, target }: { samples: Sample[]; targe
       )}
     </section>
   )
-}
+})

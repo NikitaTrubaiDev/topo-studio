@@ -3,14 +3,16 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
-import { BufferGeometry } from 'three'
+import { BufferGeometry, Vector3, type PerspectiveCamera, type Scene } from 'three'
 import { materials } from '../../solver/presets'
 import { defaultImplicitSettings } from '../../solver3d/implicitSdf'
 import { defaultParams3D, makePreset3D, presetGrid3D, resolutions3D } from '../../solver3d/presets3d'
+import { SurfacePicking3D } from '../../solver3d/surfacePicking3d'
+import { nodeIndex3D } from '../../solver3d/types3d'
 import { createGpuTimer, draftPixelBudget3D, studioIdleMs3D, studioPixelBudget3D, Viewport3D, viewportPixelRatio3D } from '../Viewport3D'
 
 const disposeRenderer = vi.hoisted(() => vi.fn())
-const rendererCalls = vi.hoisted(() => ({ ratios: [] as number[], renders: 0 }))
+const rendererCalls = vi.hoisted(() => ({ ratios: [] as number[], renders: 0, camera: undefined as PerspectiveCamera | undefined }))
 
 vi.mock('three', async importOriginal => ({
   ...await importOriginal<typeof import('three')>(),
@@ -20,7 +22,7 @@ vi.mock('three', async importOriginal => ({
     getPixelRatio() { return this.ratio }
     setPixelRatio(ratio: number) { this.ratio = ratio; rendererCalls.ratios.push(ratio) }
     setSize() {}
-    render() { rendererCalls.renders++ }
+    render(_scene: Scene, camera: PerspectiveCamera) { rendererCalls.renders++; rendererCalls.camera = camera }
   },
 }))
 
@@ -126,6 +128,75 @@ it('budgets implicit pixels: full studio frames at rest, 0.35 MP drafts while th
     act(() => root.unmount())
     mount.remove()
     vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('sweeps the stock between continuous eraser hits and starts fresh after a miss or canvas exit', () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const frames: FrameRequestCallback[] = []
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback))
+  vi.stubGlobal('cancelAnimationFrame', () => {})
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as WebGL2RenderingContext)
+  const size = 600
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(size)
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientHeight', 'get').mockReturnValue(size)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, size, size))
+  const mount = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(mount)
+  const grid = { ...presetGrid3D([12, 6, 4]), widthMm: 120, heightMm: 60, depthMm: 40 }
+  const nodes = [3, 6, 9].map(x => nodeIndex3D(grid, x, 3, 2))
+  const preset = makePreset3D('cantilever3d', grid)
+  const problem = { ...preset, supports: nodes.map(node => ({ ...preset.supports[0], node })), loadCases: [{ id: 'case-1', forces: [] }] }
+  const stock = new SurfacePicking3D({
+    vertices: Float64Array.of(10, 15, 20, 110, 15, 20, 110, 45, 20, 10, 45, 20),
+    triangles: Uint32Array.of(0, 1, 2, 0, 2, 3),
+  }, grid)
+  const apply = vi.fn()
+  try {
+    act(() => root.render(<Viewport3D active problem={problem} density={undefined} mode="auto" setMode={() => {}} view="cad"
+      threshold={0.35} setThreshold={() => {}} editor={{ tool: 'erase', setTool() {}, force: { fx: 0, fy: 0, fz: 0 }, caseId: 'case-1',
+        regions: { selection: 'point', select() {}, getPicker: () => stock, radiusMm: 1, gravity: false, place() {}, remove() {},
+          erase: { radiusMm: 1, minMm: 0.5, maxMm: 10, setRadiusMm() {}, target: 'supports', setTarget() {}, apply } } }} />))
+    act(() => [...mount.querySelectorAll('button')].find(button => button.textContent === 'Front')!.click())
+    frames.splice(0).forEach(frame => frame(0))
+    const camera = rendererCalls.camera!
+    camera.updateMatrixWorld()
+    const screen = (x: number, y: number) => {
+      const projected = new Vector3(x, y, 20).project(camera)
+      return { clientX: (projected.x + 1) * size / 2, clientY: (1 - projected.y) * size / 2 }
+    }
+    const canvas = mount.querySelector('canvas')!
+    const left = screen(30, 30)
+    const right = screen(90, 30)
+    const send = (type: string, position: ReturnType<typeof screen>) => canvas.dispatchEvent(new PointerEvent(type, {
+      ...position, pointerId: 1, pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1,
+    }))
+    const stroke = (interruption?: () => void) => {
+      apply.mockClear()
+      act(() => {
+        send('pointerdown', left)
+        interruption?.()
+        send('pointermove', right)
+        send('pointerup', right)
+      })
+      expect(apply).toHaveBeenCalledOnce()
+    }
+    const entries = nodes.map(node => ({ kind: 'nodalSupport', node }))
+    for (const interrupt of [
+      () => send('pointermove', screen(60, 5)),
+      () => send('pointermove', { clientX: -10, clientY: left.clientY }),
+      () => send('pointerleave', { clientX: -10, clientY: left.clientY }),
+    ]) {
+      stroke(interrupt)
+      expect(apply).toHaveBeenCalledWith([entries[0], entries[2]])
+    }
+    stroke()
+    expect(apply).toHaveBeenCalledWith(entries)
+  } finally {
+    act(() => root.unmount())
+    mount.remove()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import type { TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import { LanguageContext } from '../../i18n'
 import { dictionaries, languages, type Language, type Message } from '../../i18n/dictionaries'
@@ -40,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   mount.remove()
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -51,7 +53,10 @@ const button = (label: string, scope: ParentNode = mount) =>
 const receive = (worker: ManualWorker, data: WorkerEvent3D) => act(() => worker.onmessage?.({ data }))
 const statusText = () => mount.querySelector('.status')?.textContent
 const stressStatus = () => mount.querySelector<HTMLElement>('.stress-status-3d')
-const toggle = (id = 'stress-limit-3d') => act(() => mount.querySelector<HTMLInputElement>(`#${id}-toggle`)!.click())
+const toggle = (id = 'stress-limit-3d') => {
+  acknowledgePreview3D(solverWorkers().at(-1)!)
+  act(() => mount.querySelector<HTMLInputElement>(`#${id}-toggle`)!.click())
+}
 const continueButton = (id = 'stress-limit-3d') => mount.querySelector<HTMLButtonElement>(`#${id}-continue`)
 const commands = (worker: ManualWorker) => worker.postMessage.mock.calls.map(([command]) => command)
 
@@ -59,8 +64,8 @@ const commands = (worker: ManualWorker) => worker.postMessage.mock.calls.map(([c
 const solverWorkers = () => ManualWorker.instances.filter(worker => worker.postMessage.mock.calls[0]?.[0].type === 'preview')
 
 function previewCommand(worker = solverWorkers().at(-1)!) {
-  const command = worker.postMessage.mock.calls[0][0]
-  if (command.type !== 'preview') throw new Error('Expected preview command')
+  const command = latestPreviewCommand3D(worker)
+  if (!command) throw new Error('Expected preview command')
   return command
 }
 
@@ -92,30 +97,37 @@ it('shows the live stress-limit phase and the relaxed peak against σ_allow, kep
   render(Workbench3D)
   toggle()
   const { worker, count } = prepareSolver()
+  vi.useFakeTimers()
   act(() => button('Play').click())
   expect(stressStatus()).toBeNull()
   receive(worker, { type: 'frame', snapshot: snapshot(count, 3, { stressConstraint: status({ active: false, peakMPa: 312.4 }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.dataset.stressStatus).toBe('warmup')
   expect(stressStatus()?.textContent).toContain('Compliance warm-up')
   expect(stressStatus()?.textContent).toContain('Interior relaxed peak · 312.4 / σallow 237 MPa')
   // Lite frames defer the measurement: keep the last status instead of blanking it.
   receive(worker, { type: 'frame', snapshot: snapshot(count, 4, {}, true) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.dataset.stressStatus).toBe('warmup')
 
   receive(worker, { type: 'frame', snapshot: snapshot(count, 60, { stressConstraint: status({ peakMPa: 260, subproblemConverged: false }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.classList.contains('notMet')).toBe(true)
   expect(stressStatus()?.textContent).toContain('Stress limit not yet met')
   expect(stressStatus()?.textContent).toContain('260 / σallow 237 MPa')
   expect(stressStatus()?.textContent).toContain('MMA dual subproblem did not converge')
   receive(worker, { type: 'frame', snapshot: snapshot(count, 61, { stressConstraint: status({ peakMPa: 260, subproblemConverged: true }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.textContent).not.toContain('MMA dual')
 
   receive(worker, { type: 'frame', snapshot: snapshot(count, 80, { stressConstraint: status({ peakMPa: 236.2, satisfied: true }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.classList.contains('satisfied')).toBe(true)
   expect(stressStatus()?.textContent).toContain('Stress limit satisfied')
   expect(stressStatus()?.textContent).toContain('236.2 / σallow 237 MPa')
 
   receive(worker, { type: 'frame', snapshot: snapshot(count, 81, { stressConstraint: status({ active: false, coverage: 0, peakMPa: 0 }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(stressStatus()?.dataset.stressStatus).toBe('unavailable')
   expect(stressStatus()?.textContent).toContain('Stress limit unavailable (coarse grid)')
   expect(stressStatus()?.querySelector('.stress-status-peak-3d')).toBeNull()
@@ -148,6 +160,7 @@ it('suggests Heaviside when the FEM stress limit runs without projection', () =>
   toggle()
   expect(hint()?.textContent).toBe(dictionaries.en.stressHeavisideHint3d)
   const heaviside = Array.from(mount.querySelectorAll('label')).find(label => label.textContent === dictionaries.en.heaviside)!
+  acknowledgePreview3D(solverWorkers().at(-1)!)
   act(() => heaviside.querySelector('input')!.click())
   expect(previewCommand().problem.params.heaviside).toBe(true)
   expect(hint()).toBeNull()
@@ -183,7 +196,9 @@ it('continues a finished compliance design in place with the stress limit instea
   expect(continueButton()).toBeNull()
   // The worker answers 'continue' with a status frame only, then runs: the run stays "Running".
   receive(worker, { type: 'frame', snapshot: snapshot(count, 100, { stressConstraint: status({ peakMPa: 300 }) }) })
+  vi.useFakeTimers()
   receive(worker, { type: 'frame', snapshot: snapshot(count, 101, { stressConstraint: status({ peakMPa: 280 }) }) })
+  act(() => vi.advanceTimersByTime(66))
   expect(statusText()).toContain('Running')
   expect(solverWorkers()).toHaveLength(workers)
   expect(stressStatus()?.textContent).toContain('280 / σallow 237 MPa')
@@ -216,7 +231,7 @@ it('continues a finished compliance design in place with the stress limit instea
 
   // Reset still restarts from scratch with the selected limit and its built-in warm-up.
   act(() => button('Reset').click())
-  expect(solverWorkers().length).toBeGreaterThan(workers)
+  expect(solverWorkers()).toHaveLength(workers)
   expect(previewCommand().problem.params.stressConstraint).toEqual({ maxStressMPa: 200 })
   expect(continueButton()).toBeNull()
 })
@@ -255,7 +270,7 @@ it('falls back to a restart on the coarse sequencing stage of a skeletal run', (
   const workers = solverWorkers().length
   toggle('implicit-stress-limit-3d')
   expect(continueButton('implicit-stress-limit-3d')).toBeNull()
-  expect(solverWorkers().length).toBeGreaterThan(workers)
+  expect(solverWorkers()).toHaveLength(workers)
   expect(previewCommand().problem.params.stressConstraint).toEqual({ maxStressMPa: 237 })
 
   // On the fine stage the skeletal sidebar offers the continuation and shows the live status.

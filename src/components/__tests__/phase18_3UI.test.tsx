@@ -3,6 +3,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import App, { type WorkbenchProps } from '../../App'
 import { LanguageContext } from '../../i18n'
 import { dictionaries, languages, type Language } from '../../i18n/dictionaries'
@@ -84,16 +85,20 @@ const get = <T extends HTMLElement = HTMLElement>(selector: string) => mount.que
 const click = (selector: string) => act(() => get(selector).click())
 const receive = (worker: ManualWorker, data: WorkerEvent3D) => act(() => worker.onmessage?.({ data }))
 
-function latest() {
+function latest(expectRestore = false) {
   const worker = ManualWorker.instances.filter(w => w.postMessage.mock.calls[0]?.[0].type === 'preview').at(-1)!
-  const commands = worker.postMessage.mock.calls.map(([command]) => command)
-  const [preview, restore] = commands
-  if (preview.type !== 'preview') throw Error('Expected preview')
+  const posted = () => worker.postMessage.mock.calls.map(([command]) => command)
+  const sincePreview = () => posted().slice(posted().lastIndexOf(latestPreviewCommand3D(worker)!))
+  if (expectRestore && sincePreview()[1]?.type !== 'restore') acknowledgePreview3D(worker)
+  const commands = sincePreview()
+  const preview = latestPreviewCommand3D(worker)
+  if (!preview) throw Error('Expected preview')
+  const restore = commands[1]
   return { worker, preview, restore, commands }
 }
 
 function ready() {
-  const { worker, preview, restore } = latest()
+  const { worker, preview, restore } = latest(true)
   if (restore.type !== 'restore') throw Error('Expected restore')
   receive(worker, { type: 'preview', requestId: preview.requestId, density: restore.frame.density })
   receive(worker, { type: 'restored', requestId: restore.requestId, engine: 'js' })
@@ -117,7 +122,7 @@ it('restores the display immediately and saves a validated project after capturi
   const project = projectFixture()
   project.params.volFrac = 0.33
   await file(serializeProject3D(project))
-  expect(latest().commands.map(command => command.type)).toEqual(['preview', 'restore'])
+  expect(latest(true).commands.map(command => command.type)).toEqual(['preview', 'restore'])
   expect(get<HTMLInputElement>('#volFrac-3d').value).toBe('0.33')
   expect(get('.telemetry').textContent).toContain('423')
   expect(get<HTMLButtonElement>('.verify-button-3d').disabled).toBe(true)
@@ -236,7 +241,7 @@ it.each(['restore', 'dismiss'] as const)('shows the startup banner and can %s a 
   expect(mount.querySelector('.recovery-banner-3d')).toBeNull()
   if (action === 'restore') {
     expect(get('#tab-implicit').getAttribute('aria-selected')).toBe('true')
-    expect(latest().commands.map(command => command.type)).toEqual(['preview', 'restore'])
+    expect(latest(true).commands.map(command => command.type)).toEqual(['preview', 'restore'])
     expect(get<HTMLInputElement>('#implicit-finish-3d').value).toBe('aluminum')
     expect(mocks.clear).not.toHaveBeenCalled()
   } else expect(mocks.clear).toHaveBeenCalledOnce()

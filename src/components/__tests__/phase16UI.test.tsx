@@ -3,6 +3,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { acknowledgePreview3D, latestPreviewCommand3D } from './solverPreviewHarness3d'
 import type { ImplicitFieldRequest3D, ImplicitWorkerEvent3D, SurfaceEvent3D, WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import { dictionaries, languages, type Message } from '../../i18n/dictionaries'
 import { cellSize, elementCount, type Grid3D } from '../../solver3d/types3d'
@@ -43,6 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   mount.remove()
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   Reflect.deleteProperty(navigator, 'deviceMemory')
@@ -52,6 +54,7 @@ const mountImplicit = () => act(() => root.render(<ImplicitWorkbench3D active he
 const mountFem = () => act(() => root.render(<Workbench3D active header={transport => transport} />))
 
 function select(id: string, value: string) {
+  settlePreview()
   const element = mount.querySelector<HTMLSelectElement>(id)!
   act(() => {
     element.value = value
@@ -60,6 +63,7 @@ function select(id: string, value: string) {
 }
 
 function slide(id: string, value: string) {
+  settlePreview()
   const slider = mount.querySelector<HTMLInputElement>(id)!
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(slider, value)
@@ -68,10 +72,15 @@ function slide(id: string, value: string) {
 }
 
 const button = (label: string) => Array.from(mount.querySelectorAll('button')).find(item => item.textContent?.includes(label))!
-const previewCommand = (index = -1) => {
-  const command = ManualWorker.instances.at(index)!.postMessage.mock.calls[0][0]
-  if (!('type' in command) || command.type !== 'preview') throw new Error('Expected preview command')
+const previewCommand = () => {
+  const worker = ManualWorker.instances.filter(candidate => latestPreviewCommand3D(candidate)).at(-1)!
+  const command = latestPreviewCommand3D(worker)
+  if (!command) throw new Error('Expected preview command')
   return command
+}
+function settlePreview() {
+  const worker = ManualWorker.instances.filter(candidate => latestPreviewCommand3D(candidate)).at(-1)
+  if (worker) acknowledgePreview3D(worker)
 }
 const setDeviceMemory = (value: number) => Object.defineProperty(navigator, 'deviceMemory', { value, configurable: true })
 
@@ -164,12 +173,14 @@ it('shows strut fineness in mm and warns below the printable minimum', () => {
 it('adds opt-in bone branching with radius 3 rmin and alphaMax from the strength slider', () => {
   mountImplicit()
   expect(previewCommand().problem.params.branching).toBeUndefined()
+  settlePreview()
   act(() => mount.querySelector<HTMLInputElement>('#implicit-bone-branching-3d-toggle')!.click())
   const { problem } = previewCommand()
   expect(problem.params.branching?.alphaMax).toBeCloseTo(0.6, 12)
   expect(problem.params.branching?.radiusMm).toBeCloseTo(3 * problem.params.rmin * Math.min(...cellSize(problem.grid)), 9)
   slide('#implicit-bone-branching-3d-strength', '1')
   expect(previewCommand().problem.params.branching?.alphaMax).toBeCloseTo(0.45, 12)
+  settlePreview()
   act(() => mount.querySelector<HTMLInputElement>('#implicit-bone-branching-3d-toggle')!.click())
   expect(previewCommand().problem.params.branching).toBeUndefined()
 })
@@ -191,6 +202,7 @@ it('continues after the preset load cases instead of duplicating case-4 on the s
   expect(presetLoadCaseCount3D('droneFrame')).toBe(7)
   const ids = () => previewCommand().problem.loadCases.map(item => item.id)
   expect(ids()).toHaveLength(7)
+  settlePreview()
   act(() => button('Add case').click())
   const after = ids()
   expect(after).toHaveLength(8)
@@ -218,6 +230,7 @@ it('settles the implicit field on pause or completion', () => {
 })
 
 it('keeps the stress map on full display frames and shows the compact perf HUD for lite coarse frames', () => {
+  vi.useFakeTimers()
   mountImplicit()
   const worker = ManualWorker.instances.at(-1)!
   const { requestId, problem } = previewCommand()
@@ -236,6 +249,7 @@ it('keeps the stress map on full display frames and shows the compact perf HUD f
     compliance: 3, volFrac: 0.35, change: 0.02, maxVonMises: 0, p95VonMises: 0, done: false, iterMs: 42, stage: 'coarse', grid: coarse,
     metrics: { mass: 1, initialMass: 2, saved: 50, maxDeflection: 0 },
   } } }))
+  act(() => vi.advanceTimersByTime(66))
   const hud = mount.querySelector('.perf-hud-3d')!
   expect(hud.textContent).toContain('42 ms')
   expect(hud.textContent).toContain('coarse')
@@ -309,12 +323,16 @@ it.each([['Ultra', '3'], ['Studio', '4']])(
     mountImplicit()
     select('#implicit-preset-3d', 'droneFrame')
     select('#implicit-quality-3d', quality)
-    const style = (key: 'skeletalBionic3d' | 'organicBionic3d' | 'tpmsLattice3d') => act(() => button(dictionaries.en[key]).click())
+    const style = (key: 'skeletalBionic3d' | 'organicBionic3d' | 'tpmsLattice3d') => {
+      settlePreview()
+      act(() => button(dictionaries.en[key]).click())
+    }
     expect(previewCommand().problem.params.symmetry).toBe('xzDiag')
     const branching = () => mount.querySelector<HTMLInputElement>('#implicit-bone-branching-3d-toggle')!
     const alert = () => mount.querySelector('[role="alert"]')
 
     // Bone branching and grid sequencing both live on the skeletal run.
+    settlePreview()
     act(() => branching().click())
     const skeletal = previewCommand().problem.params
     expect(skeletal).toMatchObject({ betaMax: 32, continuation: 'adaptive', penalStart: 1.5, solveTolerance: 'adaptive', liteFrames: true })
@@ -322,8 +340,9 @@ it.each([['Ultra', '3'], ['Studio', '4']])(
     expect(skeletal.sequencing).toBeDefined()
     expect(() => validateProblem3D(previewCommand().problem)).not.toThrow()
 
+    settlePreview()
     // A worker error on the skeletal run must not survive a style switch.
-    act(() => ManualWorker.instances.at(-1)!.onmessage?.({ data: { type: 'error', issue: 'settings3dError' } }))
+    act(() => ManualWorker.instances.filter(candidate => latestPreviewCommand3D(candidate)).at(-1)!.onmessage?.({ data: { type: 'error', issue: 'settings3dError' } }))
     expect(alert()).not.toBeNull()
 
     for (const next of ['organicBionic3d', 'tpmsLattice3d', 'skeletalBionic3d', 'tpmsLattice3d', 'organicBionic3d'] as const) {
