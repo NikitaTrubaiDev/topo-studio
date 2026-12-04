@@ -10,7 +10,7 @@ import type { Boundary3D } from '../solver3d/design3d'
 import { implicitExportResolutions, type ImplicitExportResolution } from '../solver3d/implicitExport'
 import { implicitStyles, shellInfillLimits, tpmsTypes, type ImplicitSettings, type ImplicitStyle } from '../solver3d/implicitSdf'
 import { maxSmoothingPasses3D } from '../solver3d/marchingCubes'
-import { presets3D, resolvePresetGrid3D, skeletalFilterRadius3D, studioTier3D, type Preset3D } from '../solver3d/presets3d'
+import { legacyPresetGrid3D, maxPresetAxisCount3D, presetMaxElements3D, presets3D, skeletalFilterRadius3D, studioTier3D, type Preset3D } from '../solver3d/presets3d'
 import type { ContinuationState3D } from '../solver3d/simp3d'
 import { maxMmaConstraints3D } from '../solver3d/mma3d'
 import type { Surface3D } from '../solver3d/surface3d'
@@ -25,19 +25,21 @@ import { ProjectError3D } from './projectError3d'
 export { ProjectError3D }
 
 export const projectFormat3D = 'topostudio-project-3d'
-export const projectSchemaVersion3D = 1
+export const projectSchemaVersion3D = 2
+const supportedProjectSchemaVersions3D = [1, projectSchemaVersion3D] as const
+export type ProjectSchemaVersion3D = typeof supportedProjectSchemaVersions3D[number]
 export type ProjectMode3D = 'fem3d' | 'implicit3d'
 
 type NamedSurface = { name: string; mesh: Surface3D }
 
 export interface Project3D {
   format: typeof projectFormat3D
-  schemaVersion: typeof projectSchemaVersion3D
+  schemaVersion: ProjectSchemaVersion3D
   savedAt: string
   appVersion: string
   mode: ProjectMode3D
   title: string
-  model: { kind: 'preset'; preset: Preset3D; size: ModelSize3D }
+  model: { kind: 'preset'; preset: Preset3D; size: ModelSize3D; grid?: Pick<Grid3D, 'nelx' | 'nely' | 'nelz'> }
     | { kind: 'cad'; grid: Grid3D; origin: Vector3D; passiveVoid: Uint8Array
       source: NamedSurface; mask?: { mode: MaskMode3D; source: NamedSurface } }
   mesh: { elementType: ElementType3D; resolution: number; adaptive?: AdaptiveOptions3D }
@@ -140,8 +142,20 @@ const surface: Check = (value, path) => {
 const named = record({ name: string, mesh: surface })
 const model: Check = (value, path) => {
   const { kind } = object(value, path)
-  if (kind === 'preset') record({ kind: oneOf('preset'), preset: oneOf(...presets3D), size: record(sizes(presetSize)) })(value, path)
-  else if (kind === 'cad') {
+  if (kind === 'preset') {
+    record({ kind: oneOf('preset'), preset: oneOf(...presets3D), size: record(sizes(presetSize)) },
+      { grid: record({ nelx: count, nely: count, nelz: count }) })(value, path)
+    const preset = value as Extract<Project3D['model'], { kind: 'preset' }>
+    if (preset.grid) {
+      const fullGrid: Grid3D = { ...preset.size, ...preset.grid }
+      const elements = elementCount(fullGrid)
+      if (Math.max(preset.grid.nelx, preset.grid.nely, preset.grid.nelz) > maxPresetAxisCount3D
+        || !Number.isSafeInteger(elements) || elements > presetMaxElements3D(preset.preset)
+        || !Number.isSafeInteger(nodeCount(fullGrid))) {
+        dimensions(path + '.grid')
+      }
+    }
+  } else if (kind === 'cad') {
     record({ kind: oneOf('cad'), grid: record({ ...sizes(positive), nelx: count, nely: count, nelz: count }),
       origin: vector, source: named, passiveVoid: () => {} }, { mask: record({ mode: oneOf('inside', 'outside'), source: named }) })(value, path)
     const cad = value as Extract<Project3D['model'], { kind: 'cad' }>
@@ -337,6 +351,13 @@ function solved(value: unknown, path: string, grid: Grid3D, type: ElementType3D,
   }
 }
 
+/** Resolved grid for a loaded project: persisted counts when saved, else the legacy preset resolver. */
+export function projectGrid3D({ model, mesh }: Pick<Project3D, 'model' | 'mesh'>): Grid3D {
+  if (model.kind === 'cad') return model.grid
+  if (model.grid) return { ...model.size, ...model.grid }
+  return legacyPresetGrid3D(model.preset, mesh.resolution, mesh.elementType === 'adaptiveTet4', model.size).grid
+}
+
 export function serializeProject3D(project: Project3D): string {
   return JSON.stringify(encodeValue(project))
 }
@@ -346,14 +367,14 @@ export function parseProject3D(text: string): Project3D {
   try { json = JSON.parse(text) } catch { throw new ProjectError3D('json') }
   const envelope = json as Partial<Project3D> | null
   if (envelope?.format !== projectFormat3D) throw new ProjectError3D('format')
-  if (envelope.schemaVersion !== projectSchemaVersion3D) throw new ProjectError3D('version')
+  if (!supportedProjectSchemaVersions3D.includes(envelope.schemaVersion as ProjectSchemaVersion3D)) throw new ProjectError3D('version')
   if (envelope.mode !== 'fem3d' && envelope.mode !== 'implicit3d') throw new ProjectError3D('mode')
   let decoded: unknown
   try { decoded = decodeValue(json) } catch (error) {
     if (error instanceof ProjectError3D) throw error
     throw new ProjectError3D('field')
   }
-  record({ format: oneOf(projectFormat3D), schemaVersion: oneOf(projectSchemaVersion3D), mode: oneOf('fem3d', 'implicit3d'),
+  record({ format: oneOf(projectFormat3D), schemaVersion: oneOf(...supportedProjectSchemaVersions3D), mode: oneOf('fem3d', 'implicit3d'),
     savedAt: (value, path) => {
       if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value) ||
         !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value.replace(/(?<!\.\d{3})Z$/, '.000Z')) field(path)
@@ -367,10 +388,10 @@ export function parseProject3D(text: string): Project3D {
       smoothing: number(0, maxSmoothingPasses3D, true), renderQuality: oneOf(...renderQualities3D.map(([value]) => value)) }),
   }, { implicit, boundary: () => {}, solved: () => {} })(decoded, '')
   const project = decoded as Project3D
+  if (project.schemaVersion === 1 && project.model.kind === 'preset' && project.model.grid !== undefined) field('model.grid')
   if ((project.implicit !== undefined) !== (project.mode === 'implicit3d')) field('implicit')
   const { mesh } = project
-  const grid = project.model.kind === 'cad' ? project.model.grid
-    : resolvePresetGrid3D(project.model.preset, mesh.resolution, mesh.elementType === 'adaptiveTet4', project.model.size).grid
+  const grid = projectGrid3D(project)
   params(grid)(project.params, 'params')
   if (project.params.penalStart !== undefined && project.params.penalStart > project.params.penal) field('params.penalStart')
   if (project.boundary !== undefined) boundary(grid)(project.boundary, 'boundary')

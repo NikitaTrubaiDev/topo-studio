@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { dictionaries, languages } from '../../i18n/dictionaries'
+import { materials } from '../../solver/presets'
 import { generateAdaptiveMesh3D, maxAdaptiveTetrahedra3D } from '../adaptiveMesh3d'
 import { rigidRank3D } from '../design3d'
 import { prepareImplicitExport } from '../implicitExport'
@@ -12,10 +13,12 @@ import {
   presetVolumeFraction3D, qualityLabels3D, resolutions3D, resolvePresetGrid3D, skeletalFilterRadius3D, skeletalParams3D,
   studioTier3D, type Preset3D,
 } from '../presets3d'
+import { coarseProblem3D } from '../sequencing3d'
 import { Simp3D, validateProblem3D } from '../simp3d'
 import { signedTriangleVolume6, type Surface3D } from '../surface3d'
 import { isWatertight } from '../surfaceValidation3d'
-import { cellSize, elementCount, elementIndex, type SimpProblem3D, type Snapshot3D, type Vector3D } from '../types3d'
+import { cellSize, elementCount, elementIndex, maxCellAspectRatio3D, squareFootprint3D, type SimpParams3D, type SimpProblem3D, type Snapshot3D,
+  type Vector3D } from '../types3d'
 import { preflightAdaptiveSolver3D } from '../unstructuredTet4'
 import { prepareMesh3D } from '../voxelize3d'
 import { loadWasmBackend3D } from '../wasmBackend'
@@ -55,6 +58,172 @@ it.each(presets3D)('%s provides four nested multigrid tiers and an opt-in Studio
     expect(sequence?.iterations).toBeLessThan(skeletalParams3D.maxIter)
   }
   expect(presetCoarseSequencingGrid3D(preset, resolvePresetGrid3D(preset, 0).grid)).toBeUndefined()
+})
+
+it('skips a coarse stage that would consume the whole iteration budget', () => {
+  // Review repro: Skeletal Ultra cantilever at 500×60×40 mm with maxIter 40 previewed but failed on Play.
+  const short = resolvePresetGrid3D('cantilever3d', 3, false, { widthMm: 500, heightMm: 60, depthMm: 40 }).grid
+  expect(presetCoarseSequencingGrid3D('cantilever3d', short)?.coarseGrid).toEqual([short.nelx / 2, short.nely / 2, short.nelz / 2])
+  expect(presetCoarseSequencingGrid3D('cantilever3d', short, 40, 40)).toBeUndefined()
+  expect(presetCoarseSequencingGrid3D('cantilever3d', short, 40, 41)).toBeDefined()
+})
+
+it('resolves every preset at its natural size to its exact hand-picked tier grids', () => {
+  const expected: Record<'generic' | 'droneFrame' | 'suspensionUpright' | 'aeroBracket', readonly (readonly [number, number, number])[]> = {
+    generic: [[32, 16, 16], [48, 24, 16], [64, 32, 24], [96, 48, 32], [128, 64, 40]],
+    droneFrame: [[32, 8, 32], [48, 16, 48], [64, 16, 64], [72, 24, 72], [112, 32, 112]],
+    suspensionUpright: [[24, 32, 16], [32, 48, 16], [40, 56, 24], [56, 72, 24], [72, 96, 32]],
+    aeroBracket: [[32, 24, 24], [40, 32, 24], [56, 40, 32], [72, 48, 48], [96, 64, 64]],
+  }
+  for (const preset of presets3D) {
+    const tiers = expected[isEngineeringPreset3D(preset) ? preset : 'generic']
+    for (const [i, counts] of tiers.entries()) {
+      const { grid, impossible } = resolvePresetGrid3D(preset, i === 4 ? studioTier3D : i)
+      expect(impossible, `${preset} tier ${i}`).toBe(false)
+      expect([grid.nelx, grid.nely, grid.nelz], `${preset} tier ${i}`).toEqual(counts)
+    }
+  }
+})
+
+it('keeps resized presets monotone, within budget and aspect limit, and multigrid-friendly', () => {
+  const sizes = [
+    { widthMm: 120, heightMm: 60, depthMm: 120 },
+    { widthMm: 1000, heightMm: 100, depthMm: 80 },
+    { widthMm: 200, heightMm: 200, depthMm: 5 },
+    { widthMm: 300, heightMm: 300, depthMm: 300 },
+  ] as const
+  // Every even candidate loses a boundary feature on its 2:1 coarse stage: these keep a non-sequencing grid.
+  const coarseStageRejected = new Set(['droneFrame 1000x100x80 tier 3', 'suspensionUpright 120x60x120 tier 3',
+    'suspensionUpright 1000x100x80 tier 3', 'suspensionUpright 1000x100x80 tier 4'])
+  for (const preset of ['cantilever3d', 'droneFrame', 'suspensionUpright', 'aeroBracket'] as const) {
+    for (const size of sizes) {
+      let previous = 0
+      for (const tier of [0, 1, 2, 3, studioTier3D]) {
+        const budget = elementCount(resolvePresetGrid3D(preset, tier).grid)
+        const { grid, impossible } = resolvePresetGrid3D(preset, tier, false, size)
+        const context = `${preset} ${size.widthMm}x${size.heightMm}x${size.depthMm} tier ${tier}`
+        const counts = [grid.nelx, grid.nely, grid.nelz]
+        const pitch = cellSize(grid)
+        expect(impossible, context).toBe(false)
+        expect(elementCount(grid), context).toBeLessThanOrEqual(budget)
+        expect(Math.max(...pitch) / Math.min(...pitch), context).toBeLessThanOrEqual(maxCellAspectRatio3D)
+        expect(elementCount(grid), context).toBeGreaterThan(previous)
+        previous = elementCount(grid)
+        if (tier >= 3 && Math.min(...counts) >= 8 && !coarseStageRejected.has(context)) {
+          for (const n of counts) expect(n % 2, context).toBe(0)
+          if (!(preset === 'suspensionUpright' && tier === 3 && size.widthMm === 300)) {
+            expect(presetCoarseSequencingGrid3D(preset, grid)?.coarseGrid, context).toEqual(counts.map(n => n / 2))
+          }
+        }
+        if (coarseStageRejected.has(context)) expect(presetCoarseSequencingGrid3D(preset, grid), context).toBeUndefined()
+        if (size.widthMm === 120 && size.heightMm === 60 && size.depthMm === 120 && (preset === 'cantilever3d' || preset === 'droneFrame')) {
+          expect(Math.max(...pitch) / Math.min(...pitch), context).toBeLessThanOrEqual(1.6)
+          if (tier >= 3) {
+            for (const n of counts) expect(n % 8, context).toBe(0)
+            expect(presetCoarseSequencingGrid3D(preset, grid)?.coarseGrid, context).toEqual(counts.map(n => n / 2))
+          }
+        }
+      }
+    }
+  }
+})
+
+it('prefers sequencing-eligible Ultra/Studio grids over larger multiples that drop below the cutoff', () => {
+  const uprightTall = resolvePresetGrid3D('suspensionUpright', 3, false, { widthMm: 100, heightMm: 200, depthMm: 100 }).grid
+  expect([uprightTall.nelx, uprightTall.nely, uprightTall.nelz]).toEqual([36, 72, 36])
+  expect(elementCount(uprightTall)).toBe(93_312)
+  expect(presetCoarseSequencingGrid3D('suspensionUpright', uprightTall)?.coarseGrid).toEqual([18, 36, 18])
+})
+
+it('skips sequencing-eligible grids whose 2:1 coarse stage loses a preset feature', () => {
+  // 58x28x58 sequenced on 29x14x29, which lost an attachment and failed on Start.
+  const uprightSquare = resolvePresetGrid3D('suspensionUpright', 3, false, { widthMm: 120, heightMm: 60, depthMm: 120 }).grid
+  expect([uprightSquare.nelx, uprightSquare.nely, uprightSquare.nelz]).toEqual([56, 24, 56])
+  expect(presetCoarseSequencingGrid3D('suspensionUpright', uprightSquare)).toBeUndefined()
+  // 248x24x16 (coarse 124x12x8) failed the same way; the non-sequencing baseline keeps every feature.
+  const drone = resolvePresetGrid3D('droneFrame', 3, false, { widthMm: 1000, heightMm: 100, depthMm: 80 }).grid
+  expect([drone.nelx, drone.nely, drone.nelz]).toEqual([248, 25, 20])
+  expect(presetCoarseSequencingGrid3D('droneFrame', drone)).toBeUndefined()
+  // Presets without boundary features keep their even Ultra/Studio grids.
+  const beam = resolvePresetGrid3D('cantilever3d', 3, false, { widthMm: 1000, heightMm: 100, depthMm: 80 }).grid
+  expect(presetCoarseSequencingGrid3D('cantilever3d', beam)?.coarseGrid).toEqual([beam.nelx / 2, beam.nely / 2, beam.nelz / 2])
+})
+
+it('validates the remapped coarse stage of every sequencing grid the Ultra/Studio preset selection emits', () => {
+  // Coarse stages that pass the cheap feature check but still lose an attachment after the 2:1 remap.
+  // Start falls back to a plain fine-grid run for these (see the worker regression).
+  const safetyNet = new Set(['suspensionUpright 120x60x120 tier 4', 'suspensionUpright 100x200x100 tier 3',
+    'droneFrame 1000x100x80 tier 4'])
+  let sequenced = 0, combos = 0
+  for (const preset of presets3D) {
+    const natural = presetSize3D(preset)
+    const sizes = [natural, { widthMm: 120, heightMm: 60, depthMm: 120 }, { widthMm: 1000, heightMm: 100, depthMm: 80 },
+      { ...natural, widthMm: 2 * natural.widthMm }, { widthMm: 100, heightMm: 200, depthMm: 100 }]
+    for (const size of sizes) for (const tier of [3, studioTier3D]) {
+      combos++
+      const grid = resolvePresetGrid3D(preset, tier, false, size).grid
+      const sequencing = presetCoarseSequencingGrid3D(preset, grid)
+      const context = `${preset} ${size.widthMm}x${size.heightMm}x${size.depthMm} tier ${tier}`
+      if (!sequencing) {
+        expect(safetyNet.has(context), context).toBe(false)
+        continue
+      }
+      // The skeletal problem the workbench builds (sequencing is only used by the skeletal SIMP solve).
+      const symmetry = presetSymmetry3D(preset, true)
+      const params: SimpParams3D = { ...defaultParams3D, ...skeletalParams3D, volFrac: presetVolumeFraction3D(preset, true),
+        symmetry: symmetry === 'xzDiag' && !squareFootprint3D(grid) ? 'xz' : symmetry, rmin: skeletalFilterRadius3D(grid), sequencing }
+      const validate = () => validateProblem3D(coarseProblem3D(makePreset3D(preset, grid, params, materials.steel)))
+      if (safetyNet.has(context)) expect(validate, context).toThrow(expect.objectContaining({ code: 'attachment3dError' }))
+      else {
+        expect(validate, context).not.toThrow()
+        sequenced++
+      }
+    }
+  }
+  expect(combos).toBe(70)
+  expect(sequenced).toBe(63)
+}, 180_000)
+
+it('preserves preset features and solvable boundaries when resizing thin parts', () => {
+  const uprightGrid = resolvePresetGrid3D('suspensionUpright', 1, false, { widthMm: 100, heightMm: 100, depthMm: 1 }).grid
+  expect([uprightGrid.nelx, uprightGrid.nely, uprightGrid.nelz]).toEqual([150, 150, 1])
+  const upright = makePreset3D('suspensionUpright', uprightGrid)
+  expect(() => validateProblem3D(upright)).not.toThrow()
+  for (const load of upright.loadCases.flatMap(loadCase => loadCase.loads ?? [])) {
+    if (load.kind !== 'gravity' && load.target.kind !== 'point') expect(load.target.facets.length, load.id).toBeGreaterThan(0)
+  }
+
+  const bracketGrid = resolvePresetGrid3D('boltBracket3d', 0, false, { widthMm: 20, heightMm: 80, depthMm: 2 }).grid
+  expect([bracketGrid.nelx, bracketGrid.nely, bracketGrid.nelz]).toEqual([26, 105, 3])
+  const bracket = makePreset3D('boltBracket3d', bracketGrid)
+  expect(bracket.analyticalFeatures).toHaveLength(8)
+  expect(bracket.supports.length).toBeLessThan((bracketGrid.nely + 1) * (bracketGrid.nelz + 1))
+  expect(() => validateProblem3D(bracket)).not.toThrow()
+
+  // Cached Studio resolutions stay isolated from caller mutations.
+  const first = resolvePresetGrid3D('aeroBracket', studioTier3D, false, { widthMm: 100, heightMm: 100, depthMm: 1 })
+  const snapshot = { ...first.grid }
+  first.grid.nelx = 1
+  const second = resolvePresetGrid3D('aeroBracket', studioTier3D, false, { widthMm: 100, heightMm: 100, depthMm: 1 })
+  expect(second.grid).toEqual(snapshot)
+})
+
+it('keeps adaptive resized-beam tiers strictly monotone', () => {
+  const counts = [0, 1, 2, 3].map(tier => {
+    const { grid, impossible } = resolvePresetGrid3D('cantilever3d', tier, true, { widthMm: 120, heightMm: 10, depthMm: 10 })
+    expect(impossible).toBe(false)
+    return elementCount(grid)
+  })
+  expect(counts).toEqual([384, 512, 640, 704])
+  for (const size of [{ widthMm: 120, heightMm: 10, depthMm: 10 }, { widthMm: 200, heightMm: 15, depthMm: 12 }] as const) {
+    let previous = 0
+    for (const tier of [0, 1, 2, 3]) {
+      const { grid, impossible } = resolvePresetGrid3D('cantilever3d', tier, true, size)
+      expect(impossible).toBe(false)
+      expect(elementCount(grid)).toBeGreaterThan(previous)
+      previous = elementCount(grid)
+    }
+  }
 })
 
 it('adopts the converged skeletal schedule with a per-tier filter of 1.55 cells and at least 2.4 mm', () => {

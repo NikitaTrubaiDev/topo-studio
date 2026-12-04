@@ -3,11 +3,13 @@ import { expect, it } from 'vitest'
 import { generateAdaptiveMesh3D } from '../../solver3d/adaptiveMesh3d'
 import { defaultImplicitSettings, shellInfillDefaults } from '../../solver3d/implicitSdf'
 import { LevelSet3D } from '../../solver3d/levelSet3d'
-import { makePreset3D, defaultParams3D } from '../../solver3d/presets3d'
+import { legacyPresetGrid3D, makePreset3D, defaultParams3D, resolvePresetGrid3D } from '../../solver3d/presets3d'
 import { Simp3D } from '../../solver3d/simp3d'
+import { elementCount } from '../../solver3d/types3d'
 import { appVersion } from '../../version'
 import { encodeValue, decodeValue } from '../codec3d'
-import { parseProject3D, serializeProject3D } from '../project3d'
+import { parseProject3D, projectGrid3D, projectSchemaVersion3D, serializeProject3D } from '../project3d'
+import { buildProject3D } from '../workbenchProject3d'
 import { fixtureGrid, fixtureRun, projectFixture } from './fixtures3d'
 
 it('matches the package version', () => {
@@ -56,7 +58,8 @@ it('distinguishes malformed JSON, formats, versions, enums, fields and array dim
   const p = projectFixture(true)
   for (const [invalid, code, field] of [
     [{ ...p, format: '2d' }, 'format'],
-    [{ ...p, schemaVersion: 2 }, 'version'],
+    [{ ...p, schemaVersion: 0 }, 'version'],
+    [{ ...p, schemaVersion: 3 }, 'version'],
     [{ ...p, mode: 'implicit3d' }, 'field', 'implicit'],
     [{ ...p, mode: 'pdf' }, 'mode'],
     [{ ...p, view: { ...p.view, mode: 'heat' } }, 'field', 'view.mode'],
@@ -87,6 +90,91 @@ it('round-trips an adaptive mesh and rejects inconsistent neighbor and stress ar
   expect(() => parseProject3D(serializeProject3D(project))).toThrow(expect.objectContaining({
     code: 'dimensions', field: 'solved.frame.vonMises',
   }))
+})
+
+it('opens legacy v1 saves without model.grid, writes v2 saves and validates persisted preset grids', () => {
+  expect(projectSchemaVersion3D).toBe(2)
+  const size = { widthMm: 120, heightMm: 60, depthMm: 120 }
+  const legacyGrid = legacyPresetGrid3D('cantilever3d', 0, false, size).grid
+  expect([legacyGrid.nelx, legacyGrid.nely, legacyGrid.nelz]).toEqual([32, 16, 16])
+  const legacy = projectFixture(false)
+  legacy.schemaVersion = 1
+  legacy.model = { kind: 'preset', preset: 'cantilever3d', size }
+  legacy.solved = fixtureRun(elementCount(legacyGrid))
+  const parsedLegacy = parseProject3D(serializeProject3D(legacy))
+  expect(parsedLegacy).toEqual(legacy)
+  expect(parsedLegacy.schemaVersion).toBe(1)
+  expect(projectGrid3D(parsedLegacy)).toEqual(legacyGrid)
+
+  // Version 1 CAD saves remain readable too.
+  const legacyCad = projectFixture(true)
+  legacyCad.schemaVersion = 1
+  expect(parseProject3D(serializeProject3D(legacyCad))).toEqual(legacyCad)
+
+  // Also covers legacy v1 resized saves that used the multiple=1 proportional grid (aspect > 3).
+  const beamSize = { widthMm: 1000, heightMm: 100, depthMm: 80 }
+  const legacyBeamGrid = legacyPresetGrid3D('cantilever3d', 0, false, beamSize).grid
+  const legacyBeam = projectFixture(false)
+  legacyBeam.schemaVersion = 1
+  legacyBeam.model = { kind: 'preset', preset: 'cantilever3d', size: beamSize }
+  legacyBeam.solved = fixtureRun(elementCount(legacyBeamGrid))
+  expect(projectGrid3D(parseProject3D(serializeProject3D(legacyBeam)))).toEqual(legacyBeamGrid)
+
+  // New saves write schemaVersion 2, persist the resolved multigrid counts and validate against them.
+  const currentGrid = resolvePresetGrid3D('cantilever3d', 0, false, size).grid
+  expect([currentGrid.nelx, currentGrid.nely, currentGrid.nelz]).toEqual([24, 12, 24])
+  const persisted = projectFixture(false)
+  persisted.model = { kind: 'preset', preset: 'cantilever3d', size,
+    grid: { nelx: currentGrid.nelx, nely: currentGrid.nely, nelz: currentGrid.nelz } }
+  persisted.solved = fixtureRun(elementCount(currentGrid))
+  const parsedPersisted = parseProject3D(serializeProject3D(persisted))
+  expect(parsedPersisted.schemaVersion).toBe(2)
+  expect(parsedPersisted).toEqual(persisted)
+  expect(projectGrid3D(parsedPersisted)).toEqual(currentGrid)
+
+  const built = buildProject3D({
+    mode: persisted.mode, title: persisted.title, model: persisted.model, mesh: persisted.mesh,
+    material: persisted.material, params: persisted.params, controls: persisted.controls, view: persisted.view,
+  }, { state: 'ready', samples: [] })
+  expect(built.schemaVersion).toBe(2)
+  expect(parseProject3D(serializeProject3D(built))).toEqual(built)
+
+  // Version 1 files must not carry model.grid.
+  const v1WithGrid = { ...persisted, schemaVersion: 1 as const }
+  expect(() => parseProject3D(serializeProject3D(v1WithGrid))).toThrow(expect.objectContaining({
+    code: 'field', field: 'model.grid',
+  }))
+
+  // Unsolved preset saves reject out-of-budget, zero, negative and non-integer persisted grids.
+  const unsolved = { ...persisted, solved: undefined }
+  const studioMax = { ...unsolved, model: { ...persisted.model, grid: { nelx: 128, nely: 64, nelz: 40 } } }
+  expect(parseProject3D(serializeProject3D(studioMax))).toEqual(studioMax)
+
+  for (const badGrid of [
+    { nelx: 2 ** 48, nely: 1, nelz: 1 },
+    { nelx: 1000, nely: 1000, nelz: 1000 },
+    { nelx: 129, nely: 64, nelz: 40 },
+    { nelx: 70_000, nely: 1, nelz: 1 },
+  ]) {
+    const oversized = { ...unsolved, model: { ...persisted.model, grid: badGrid } }
+    expect(() => parseProject3D(serializeProject3D(oversized))).toThrow(expect.objectContaining({
+      code: 'dimensions', field: 'model.grid',
+    }))
+  }
+
+  for (const [badGrid, badField] of [
+    [{ nelx: 0, nely: 12, nelz: 24 }, 'model.grid.nelx'],
+    [{ nelx: 24, nely: -2, nelz: 24 }, 'model.grid.nely'],
+    [{ nelx: 24, nely: 12, nelz: 24.5 }, 'model.grid.nelz'],
+    [{ nelx: NaN, nely: 12, nelz: 24 }, 'model.grid.nelx'],
+  ] as const) {
+    const invalid = { ...unsolved, model: { ...persisted.model, grid: badGrid } }
+    expect(() => parseProject3D(serializeProject3D(invalid))).toThrow(expect.objectContaining({
+      code: 'field', field: badField,
+    }))
+  }
+
+  expect(() => makePreset3D('cantilever3d', { ...size, nelx: 2 ** 48, nely: 1, nelz: 1 })).toThrow(RangeError)
 })
 
 it('round-trips the optional constrained stress sample and validates its range', () => {

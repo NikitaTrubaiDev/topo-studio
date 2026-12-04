@@ -9,8 +9,9 @@ import { LanguageContext } from '../../i18n'
 import { dictionaries, languages, type Language } from '../../i18n/dictionaries'
 import type { StoredSession3D } from '../../project/autosave3d'
 import { parseProject3D, serializeProject3D, type Project3D } from '../../project/project3d'
-import { projectFixture } from '../../project/__tests__/fixtures3d'
+import { fixtureRun, projectFixture } from '../../project/__tests__/fixtures3d'
 import { defaultImplicitSettings, shellInfillDefaults } from '../../solver3d/implicitSdf'
+import { resolvePresetGrid3D, studioTier3D } from '../../solver3d/presets3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../../workers/protocol3d'
 import Workbench3D from '../Workbench3D'
 import ImplicitWorkbench3D from '../ImplicitWorkbench3D'
@@ -142,6 +143,80 @@ it('restores the display immediately and saves a validated project after capturi
   expect(saved.solved?.frame.density).toEqual(project.solved?.frame.density)
   expect(saved.solved?.verification).toEqual(project.solved?.verification)
   expect(saved.params.volFrac).toBe(0.33)
+  expect(saved.model.kind === 'preset' ? saved.model.grid : undefined).toEqual({ nelx: 32, nely: 16, nelz: 16 })
+})
+
+it('restores a legacy v1 resized preset project on its original grid and persists v2 with that grid on save', async () => {
+  render()
+  const legacy = projectFixture()
+  legacy.schemaVersion = 1
+  legacy.model = { kind: 'preset', preset: 'cantilever3d', size: { widthMm: 120, heightMm: 60, depthMm: 120 } }
+  legacy.solved = fixtureRun(32 * 16 * 16)
+  await file(serializeProject3D(legacy))
+  const { preview, restore } = latest(true)
+  expect(preview.problem.grid).toEqual({ widthMm: 120, heightMm: 60, depthMm: 120, nelx: 32, nely: 16, nelz: 16 })
+  expect(restore.type === 'restore' ? restore.frame.density.length : 0).toBe(8192)
+  const worker = ready()
+  click('.project-button-3d')
+  const capture = worker.postMessage.mock.lastCall![0]
+  if (capture.type !== 'capture') throw new Error('Expected capture')
+  await act(async () => worker.onmessage?.({ data: { type: 'captured', requestId: capture.requestId } }))
+  const saved = parseProject3D(mocks.download.mock.lastCall![0])
+  expect(saved.schemaVersion).toBe(2)
+  expect(saved.model).toEqual({ kind: 'preset', preset: 'cantilever3d', size: { widthMm: 120, heightMm: 60, depthMm: 120 },
+    grid: { nelx: 32, nely: 16, nelz: 16 } })
+})
+
+it('rejects an unsolved preset save with oversized grid counts without crashing the workbench', async () => {
+  render()
+  const before = latest().worker
+  const oversized = projectFixture()
+  oversized.solved = undefined
+  oversized.model = { kind: 'preset', preset: 'cantilever3d', size: { widthMm: 120, heightMm: 60, depthMm: 40 },
+    grid: { nelx: 2 ** 48, nely: 1, nelz: 1 } }
+  await file(serializeProject3D(oversized))
+  expect(get('[role=alert]').textContent).toContain(dictionaries.en.projectErrorDimensions3d.replace('{field}', 'model.grid'))
+  expect(latest().worker).toBe(before)
+})
+
+it('resizes aeroBracket at Studio tier in ImplicitWorkbench3D and keeps quality labels synchronized', () => {
+  Object.defineProperty(navigator, 'deviceMemory', { configurable: true, value: 16 })
+  try {
+    render({}, 'en', true)
+    const settle = () => acknowledgePreview3D(latest().worker)
+    const choose = (selector: string, value: string) => {
+      settle()
+      const element = get<HTMLSelectElement>(selector)
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(element, value)
+        element.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    }
+    const setLength = (selector: string, value: string) => {
+      settle()
+      const input = get<HTMLInputElement>(selector)
+      act(() => {
+        input.focus()
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        input.blur()
+      })
+    }
+    choose('#implicit-preset-3d', 'aeroBracket')
+    choose('#implicit-quality-3d', '4')
+    const quality = get<HTMLSelectElement>('#implicit-quality-3d')
+    expect(quality.value).toBe('4')
+    setLength('#widthMm-implicit-3d', '100')
+    setLength('#heightMm-implicit-3d', '100')
+    setLength('#depthMm-implicit-3d', '1')
+    settle()
+    const expected = resolvePresetGrid3D('aeroBracket', studioTier3D, false, { widthMm: 100, heightMm: 100, depthMm: 1 }).grid
+    const { preview } = latest()
+    expect(preview.problem.grid).toEqual(expected)
+    expect(quality.options[studioTier3D].textContent).toContain([expected.nelx, expected.nely, expected.nelz].join('×'))
+  } finally {
+    Reflect.deleteProperty(navigator, 'deviceMemory')
+  }
 })
 
 it('keeps restored complete transport controls disabled and continues stress on the same worker', () => {

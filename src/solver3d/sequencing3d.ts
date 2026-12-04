@@ -30,7 +30,8 @@ export function prolongDesign3D(coarse: Grid3D, fine: Grid3D, design: ArrayLike<
   return output
 }
 
-function coarseProblem3D(fine: SimpProblem3D) {
+/** The 2:1 coarse-stage problem of a sequenced run: fine masks prolonged onto the coarse grid and the boundary remapped. */
+export function coarseProblem3D(fine: SimpProblem3D) {
   const sequence = fine.params.sequencing
   if (!sequence || sequence.coarseGrid.length !== 3) throw new ProblemError3D('settings3dError')
   const { coarseGrid, iterations } = sequence
@@ -64,12 +65,16 @@ export class SequencedSimp3D {
   /** Fine problem; a continuation replaces its parameters. */
   problem: SimpProblem3D
 
-  constructor(problem: SimpProblem3D, backend?: WasmBackend3D) {
+  /** `coarseSolver`: a prepared coarse-stage solver of `problem`, whose fine problem the caller validated (see `createSequencedSimp3D`). */
+  constructor(problem: SimpProblem3D, backend?: WasmBackend3D, coarseSolver?: Simp3D) {
     this.problem = problem
-    const coarse = coarseProblem3D(problem)
-    validateProblem3D(problem)
     this.backend = backend
-    this.solver = new Simp3D(coarse, undefined, undefined, backend)
+    if (coarseSolver) this.solver = coarseSolver
+    else {
+      const coarse = coarseProblem3D(problem)
+      validateProblem3D(problem)
+      this.solver = new Simp3D(coarse, undefined, undefined, backend)
+    }
   }
 
   get engine() { return this.solver.engine }
@@ -137,4 +142,35 @@ export class SequencedSimp3D {
     this.problem = next.problem
     return { ...snapshot, stage: this.stage, grid: next.problem.grid, done: false }
   }
+}
+
+/**
+ * Solver for a sequenced problem. When the 2:1 remapped coarse stage loses an attachment, region, support or load
+ * that the fine problem keeps (for example a resized preset on an even grid), the run starts directly on the fine
+ * grid without sequencing instead of failing. The coarse stage is validated first, so the sequenced path costs the
+ * same as before. `fine` is an already-built solver of the same problem without `sequencing` (the worker's preview
+ * solver); the fallback reuses it and the sequenced path skips validating the fine problem again.
+ */
+export function createSequencedSimp3D(problem: SimpProblem3D, backend?: WasmBackend3D, fine?: Simp3D): SequencedSimp3D | Simp3D {
+  const coarse = coarseProblem3D(problem)
+  let coarseSolver: Simp3D
+  try {
+    coarseSolver = new Simp3D(coarse, undefined, undefined, backend)
+  } catch (error) {
+    if (!(error instanceof ProblemError3D)) throw error
+    if (fine) {
+      fine.setBackend(backend)
+      return fine
+    }
+    // The fine solver reports the fine problem's own error when it is invalid as well.
+    return new Simp3D({ ...problem, params: { ...problem.params, sequencing: undefined } }, undefined, undefined, backend)
+  }
+  try {
+    // A prepared fine solver already validated the fine problem.
+    if (!fine) validateProblem3D(problem)
+  } catch (error) {
+    coarseSolver.setBackend()
+    throw error
+  }
+  return new SequencedSimp3D(problem, backend, coarseSolver)
 }

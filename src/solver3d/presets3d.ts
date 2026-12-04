@@ -2,7 +2,8 @@ import { materials } from '../solver/presets'
 import type { Material } from '../solver/types'
 import { defaultAdaptiveOptions3D, type AdaptiveOptions3D } from './adaptiveMesh3d'
 import { analyticalFeatureDistance } from './implicitSdf'
-import { proportionalGrid3D, type ModelSize3D } from './voxelize3d'
+import { dot3D, perpendicular3D, sub3D, unit3D, xyz3D } from './vectors3d'
+import { isSequencingGrid3D, proportionalGrid3D, proportionalGridCandidates3D, type ModelSize3D } from './voxelize3d'
 import {
   cellSize, elementCount, elementIndex, nodeIndex3D,
   type AnalyticalFeature3D, type BoreTarget3D, type ElementType3D, type FaceTarget3D, type Force3D, type Grid3D,
@@ -97,6 +98,15 @@ export const studioResolutions3D = {
   aeroBracket: [96, 64, 64],
 } as const
 
+/** Maximum single-axis brick count accepted for persisted preset grids (above the ~40k max proportional count at 10,000:1). */
+export const maxPresetAxisCount3D = 65_536
+
+/** Maximum brick count supported by a preset across all quality tiers (its Studio tier budget). */
+export function presetMaxElements3D(id: Preset3D) {
+  const [nx, ny, nz] = studioResolutions3D[isEngineeringPreset3D(id) ? id : 'generic']
+  return nx * ny * nz
+}
+
 function structuredTier3D(id: Preset3D, resolution: number): readonly [number, number, number] {
   const engineering = isEngineeringPreset3D(id)
   if (resolution === studioTier3D) return studioResolutions3D[engineering ? id : 'generic']
@@ -111,9 +121,9 @@ export function presetStudioGrid3D(id: Preset3D, size = presetSize3D(id)): Grid3
 
 /** Grid-sequencing stage for Ultra and Studio: the 2:1 coarsened grid for the first
  * iterations. Returns undefined when a count is odd or the coarse grid would be tiny. */
-export function presetCoarseSequencingGrid3D(_id: Preset3D, grid: Grid3D, iterations = 40): SimpParams3D['sequencing'] {
-  const counts = [grid.nelx, grid.nely, grid.nelz]
-  if (elementCount(grid) < 90_000 || counts.some(n => n % 2 || n < 8)) return undefined
+export function presetCoarseSequencingGrid3D(_id: Preset3D, grid: Grid3D, iterations = 40, maxIter = Infinity): SimpParams3D['sequencing'] {
+  // The coarse stage must leave at least one fine iteration, or the solver rejects the settings.
+  if (iterations >= maxIter || !isSequencingGrid3D([grid.nelx, grid.nely, grid.nelz])) return undefined
   return { coarseGrid: [grid.nelx / 2, grid.nely / 2, grid.nelz / 2], iterations }
 }
 
@@ -122,7 +132,9 @@ export function presetLoadCaseCount3D(id: Preset3D) {
   return { droneFrame: 7, aeroBracket: 6, suspensionUpright: 3 }[id as EngineeringPreset3D] ?? 1
 }
 
-export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)) {
+/** Pre-Phase-18.5 preset grid resolver (multiple=1 proportional, aspect <= 3 reference rule)
+ * kept for loading saved preset projects and autosaves that predate persisted grid counts. */
+export function legacyPresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)) {
   const engineering = isEngineeringPreset3D(id)
   const level = adaptive ? Math.min(resolution, 3) : resolution
   const tiers = adaptive ? (engineering ? adaptiveEngineeringResolutions3D : adaptiveResolutions3D) : undefined
@@ -132,8 +144,70 @@ export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive =
   const useReference = Math.max(...pitch) / Math.min(...pitch) <= 3
     && elementCount(reference) <= tier[0] * tier[1] * tier[2]
   const proportional = useReference ? undefined : proportionalGrid3D(size, tier, adaptive)
-  return { grid: proportional ?? reference, adjusted: !!proportional || isEngineeringPreset3D(id),
+  return { grid: proportional ?? reference, adjusted: !!proportional || engineering,
     impossible: !useReference && !proportional }
+}
+
+type ResolvedPresetGrid3D = { grid: Grid3D; adjusted: boolean; impossible: boolean }
+const resolvePresetGridCacheLimit3D = 64
+const resolvePresetGridCache3D = new Map<string, ResolvedPresetGrid3D>()
+
+function resolvePresetGridUncached3D(id: Preset3D, resolution: number, adaptive: boolean, size: ModelSize3D): ResolvedPresetGrid3D {
+  const engineering = isEngineeringPreset3D(id)
+  const level = adaptive ? Math.min(resolution, 3) : resolution
+  const tiers = adaptive ? (engineering ? adaptiveEngineeringResolutions3D : adaptiveResolutions3D) : undefined
+  const tier = tiers ? tiers[level] ?? tiers[0] : structuredTier3D(id, level)
+  const reference = adaptive ? adaptivePresetGrid3D(level, size) : { ...size, nelx: tier[0], nely: tier[1], nelz: tier[2] }
+  const pitch = cellSize(reference)
+  // Keep hand-picked natural tiers (worst aspect 1.5625 on suspensionUpright Fast)
+  // while switching stretched structured resizes to multigrid-friendly proportional grids.
+  // Adaptive mode keeps the <= 3 reference threshold so narrow beams stay monotone across tiers.
+  const useReference = Math.max(...pitch) / Math.min(...pitch) <= (adaptive ? 3 : 1.6)
+    && elementCount(reference) <= tier[0] * tier[1] * tier[2]
+  let proportional: Grid3D | undefined
+  if (!useReference) {
+    const sequencing = !adaptive && level >= 3
+    const grids = proportionalGridCandidates3D(size, tier, adaptive, sequencing)
+    if (grids) {
+      let baseProfile: FeatureProfile3D | undefined
+      const keeps = (profile: FeatureProfile3D | undefined, reference: FeatureProfile3D | undefined) =>
+        !profile || profile.complete || !reference || reference.flags.every((present, i) => !present || profile.flags[i])
+      for (const candidate of grids.candidates) {
+        const base = candidate.nelx === grids.base.nelx && candidate.nely === grids.base.nely && candidate.nelz === grids.base.nelz
+        const profile = base ? undefined : presetFeatureProfile3D(id, candidate)
+        if (profile && !profile.complete && !keeps(profile, baseProfile ??= presetFeatureProfile3D(id, grids.base))) continue
+        // An Ultra/Studio grid that sequences must keep every feature of the fine grid (hence of the baseline)
+        // on its 2:1 coarse stage; otherwise prefer the next candidate (another even grid or a non-sequencing one).
+        if (sequencing && isSequencingGrid3D([candidate.nelx, candidate.nely, candidate.nelz])) {
+          const fine = base ? baseProfile ??= presetFeatureProfile3D(id, grids.base) : profile
+          const coarse = { ...candidate, nelx: candidate.nelx / 2, nely: candidate.nely / 2, nelz: candidate.nelz / 2 }
+          if (fine && !keeps(presetFeatureProfile3D(id, coarse), fine)) continue
+        }
+        proportional = candidate
+        break
+      }
+      proportional ??= grids.base
+    }
+  }
+  return { grid: proportional ?? reference, adjusted: !!proportional || engineering,
+    impossible: !useReference && !proportional }
+}
+
+export function resolvePresetGrid3D(id: Preset3D, resolution: number, adaptive = false, size = presetSize3D(id)): ResolvedPresetGrid3D {
+  const key = `${id}|${resolution}|${adaptive ? 1 : 0}|${size.widthMm}|${size.heightMm}|${size.depthMm}`
+  const cached = resolvePresetGridCache3D.get(key)
+  if (cached) {
+    resolvePresetGridCache3D.delete(key)
+    resolvePresetGridCache3D.set(key, cached)
+    return { grid: { ...cached.grid }, adjusted: cached.adjusted, impossible: cached.impossible }
+  }
+  const resolved = resolvePresetGridUncached3D(id, resolution, adaptive, size)
+  if (resolvePresetGridCache3D.size >= resolvePresetGridCacheLimit3D) {
+    const oldest = resolvePresetGridCache3D.keys().next().value
+    if (oldest !== undefined) resolvePresetGridCache3D.delete(oldest)
+  }
+  resolvePresetGridCache3D.set(key, resolved)
+  return { grid: { ...resolved.grid }, adjusted: resolved.adjusted, impossible: resolved.impossible }
 }
 
 export function presetAdaptiveOptions3D(id: Preset3D, grid: Grid3D): AdaptiveOptions3D {
@@ -175,7 +249,8 @@ type Ring3D = {
 function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   const { widthMm, heightMm, depthMm } = engineeringPresets[id]
   const count = [grid.nelx, grid.nely, grid.nelz]
-  const nominalPitch = [widthMm, heightMm, depthMm].map((span, d) => span / count[d])
+  const [nx, ny, nz] = count
+  const nominalPitch = [widthMm / nx, heightMm / ny, depthMm / nz]
   const pitch = cellSize(grid)
   const solid = new Uint8Array(elementCount(grid))
   const cut = new Uint8Array(solid.length)
@@ -185,14 +260,42 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   const scaled = ([x, y, z]: Vector3D): Vector3D => [x * grid.widthMm / widthMm, y * grid.heightMm / heightMm, z * grid.depthMm / depthMm]
   const scale = scaled([1, 1, 1])
 
-  function visit(select: (point: Vector3D) => boolean, accept: (cell: Vector3D) => void) {
-    for (let z = 0; z < count[2]; z++) for (let y = 0; y < count[1]; y++) for (let x = 0; x < count[0]; x++) {
-      if (select([(x + 0.5) * nominalPitch[0], (y + 0.5) * nominalPitch[1], (z + 0.5) * nominalPitch[2]])) accept([x, y, z])
+  // Precompute 1D nominal and scaled cell-center coordinates to avoid per-cell allocations.
+  const nomX = new Float64Array(nx), nomY = new Float64Array(ny), nomZ = new Float64Array(nz)
+  const sx = new Float64Array(nx), sy = new Float64Array(ny), sz = new Float64Array(nz)
+  for (let x = 0; x < nx; x++) { nomX[x] = (x + 0.5) * nominalPitch[0]; sx[x] = nomX[x] * grid.widthMm / widthMm }
+  for (let y = 0; y < ny; y++) { nomY[y] = (y + 0.5) * nominalPitch[1]; sy[y] = nomY[y] * grid.heightMm / heightMm }
+  for (let z = 0; z < nz; z++) { nomZ[z] = (z + 0.5) * nominalPitch[2]; sz[z] = nomZ[z] * grid.depthMm / depthMm }
+  const nomCoords = [nomX, nomY, nomZ] as const
+
+  const featureHits: number[] = []
+  type Bounds = readonly [number, number, number, number, number, number]
+
+  function visit(select: (point: Vector3D) => boolean, accept: (cell: Vector3D) => void, bounds?: Bounds) {
+    const [x0, x1, y0, y1, z0, z1] = bounds ?? [0, nx - 1, 0, ny - 1, 0, nz - 1]
+    for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      if (select([nomX[x], nomY[y], nomZ[z]])) accept([x, y, z])
     }
   }
 
-  function axiallyInside({ axis, start, end }: Ring3D, point: Vector3D) {
-    return point[axis] >= start && point[axis] <= end
+  function featureBounds(feature: AnalyticalFeature3D): Bounds {
+    let low: Vector3D, high: Vector3D
+    if (feature.kind === 'box') {
+      low = feature.min
+      high = feature.max
+    } else {
+      const axis = 'xyz'.indexOf(feature.axis)
+      const extents = [feature.radius, feature.radius, feature.radius]
+      extents[axis] = feature.halfLength
+      low = [feature.center[0] - extents[0], feature.center[1] - extents[1], feature.center[2] - extents[2]]
+      high = [feature.center[0] + extents[0], feature.center[1] + extents[1], feature.center[2] + extents[2]]
+    }
+    const range = (d: number): [number, number] => [
+      Math.max(0, Math.floor(low[d] / pitch[d] - 1)),
+      Math.min(count[d] - 1, Math.ceil(high[d] / pitch[d] + 1)),
+    ]
+    const [x0, x1] = range(0), [y0, y1] = range(1), [z0, z1] = range(2)
+    return [x0, x1, y0, y1, z0, z1]
   }
 
   function cylinder({ axis, center, start, end }: Ring3D, radius: number, role: AnalyticalFeature3D['role']): AnalyticalFeature3D {
@@ -205,11 +308,59 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
 
   function add(feature: AnalyticalFeature3D) {
     analyticalFeatures.push(feature)
-    visit(point => analyticalFeatureDistance(feature, ...scaled(point)) <= 0, cell => {
-      const e = index(cell)
-      if (feature.role === 'void') cut[e] = 1
-      solid[e] = Number(!cut[e])
-    })
+    let hits = 0
+    const [x0, x1, y0, y1, z0, z1] = featureBounds(feature)
+    const isVoid = feature.role === 'void'
+    if (feature.kind === 'box') {
+      const [minX, minY, minZ] = feature.min
+      const [maxX, maxY, maxZ] = feature.max
+      for (let z = z0; z <= z1; z++) {
+        const pz = sz[z]
+        if (pz < minZ || pz > maxZ) continue
+        const zOff = z * ny
+        for (let y = y0; y <= y1; y++) {
+          const py = sy[y]
+          if (py < minY || py > maxY) continue
+          const yzOff = (zOff + y) * nx
+          for (let x = x0; x <= x1; x++) {
+            const px = sx[x]
+            if (px < minX || px > maxX) continue
+            hits++
+            const e = yzOff + x
+            if (isVoid) { cut[e] = 1; solid[e] = 0 }
+            else if (!cut[e]) solid[e] = 1
+          }
+        }
+      }
+    } else {
+      const [cx, cy, cz] = feature.center
+      const { axis: cylAxis, radius, halfLength } = feature
+      const xLim = cylAxis === 'x' ? halfLength : radius
+      const yLim = cylAxis === 'y' ? halfLength : radius
+      const zLim = cylAxis === 'z' ? halfLength : radius
+      for (let z = z0; z <= z1; z++) {
+        const dz = sz[z] - cz
+        if (Math.abs(dz) > zLim) continue
+        const zOff = z * ny
+        for (let y = y0; y <= y1; y++) {
+          const dy = sy[y] - cy
+          if (Math.abs(dy) > yLim) continue
+          if (cylAxis === 'x' && Math.sqrt(dy * dy + dz * dz) > radius) continue
+          const yzOff = (zOff + y) * nx
+          for (let x = x0; x <= x1; x++) {
+            const dx = sx[x] - cx
+            if (Math.abs(dx) > xLim) continue
+            if (cylAxis === 'y' && Math.sqrt(dx * dx + dz * dz) > radius) continue
+            if (cylAxis === 'z' && Math.sqrt(dx * dx + dy * dy) > radius) continue
+            hits++
+            const e = yzOff + x
+            if (isVoid) { cut[e] = 1; solid[e] = 0 }
+            else if (!cut[e]) solid[e] = 1
+          }
+        }
+      }
+    }
+    featureHits.push(hits)
   }
 
   function ring(feature: Ring3D, outerRadius: number) {
@@ -242,13 +393,19 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   }
 
   function face(axis: Axis, center: Vector3D, axial: number, sign: -1 | 1,
-    select: (point: Vector3D) => boolean): FaceTarget3D {
+    select: (point: Vector3D) => boolean, bounds?: Bounds): FaceTarget3D {
     const facets: number[] = []
     const boundary = Math.ceil(axial / nominalPitch[axis] - 0.5)
     const plane = sign > 0 ? boundary - 1 : boundary
-    visit(select, cell => {
-      if (cell[axis] === plane && solid[index(cell)]) appendFace(facets, cell, axis, sign)
-    })
+    if (plane >= 0 && plane < count[axis]) {
+      const slice: [number, number, number, number, number, number] = bounds
+        ? [...bounds] : [0, nx - 1, 0, ny - 1, 0, nz - 1]
+      slice[2 * axis] = plane
+      slice[2 * axis + 1] = plane
+      visit(select, cell => {
+        if (solid[index(cell)]) appendFace(facets, cell, axis, sign)
+      }, slice)
+    }
     const normal: [number, number, number] = [0, 0, 0]
     const position: [number, number, number] = [...scaled(center)]
     normal[axis] = sign
@@ -260,7 +417,7 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
   function pad(feature: Ring3D, outerRadius: number, sign: -1 | 1) {
     const surface = cylinder(feature, outerRadius, 'solid')
     return face(feature.axis, feature.center, sign > 0 ? feature.end : feature.start, sign,
-      point => analyticalFeatureDistance(surface, ...scaled(point)) <= 0)
+      point => analyticalFeatureDistance(surface, ...scaled(point)) <= 0, featureBounds(surface))
   }
 
   function bore(features: readonly Ring3D[]): BoreTarget3D {
@@ -269,13 +426,37 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
     const facets: number[] = []
     for (const feature of features) {
       const surface = cylinder(feature, feature.radius, 'void')
-      visit(point => axiallyInside(feature, point) && analyticalFeatureDistance(surface, ...scaled(point)) <= 0, cell => {
-        for (const d of axes) if (d !== axis) for (const sign of [-1, 1] as const) {
-          const wall: [number, number, number] = [...cell]
-          wall[d] += sign
-          if (wall[d] >= 0 && wall[d] < count[d] && solid[index(wall)]) appendFace(facets, wall, d, sign > 0 ? -1 : 1)
+      if (surface.kind !== 'cylinder') continue
+      const [x0, x1, y0, y1, z0, z1] = featureBounds(surface)
+      const [cx, cy, cz] = surface.center
+      const { axis: cylAxis, radius: r, halfLength } = surface
+      const xLim = cylAxis === 'x' ? halfLength : r
+      const yLim = cylAxis === 'y' ? halfLength : r
+      const zLim = cylAxis === 'z' ? halfLength : r
+      const axialNom = nomCoords[feature.axis]
+      for (let z = z0; z <= z1; z++) {
+        if (feature.axis === 2 && (axialNom[z] < feature.start || axialNom[z] > feature.end)) continue
+        const dz = sz[z] - cz
+        if (Math.abs(dz) > zLim) continue
+        for (let y = y0; y <= y1; y++) {
+          if (feature.axis === 1 && (axialNom[y] < feature.start || axialNom[y] > feature.end)) continue
+          const dy = sy[y] - cy
+          if (Math.abs(dy) > yLim) continue
+          if (cylAxis === 'x' && Math.sqrt(dy * dy + dz * dz) > r) continue
+          for (let x = x0; x <= x1; x++) {
+            if (feature.axis === 0 && (axialNom[x] < feature.start || axialNom[x] > feature.end)) continue
+            const dx = sx[x] - cx
+            if (Math.abs(dx) > xLim) continue
+            if (cylAxis === 'y' && Math.sqrt(dx * dx + dz * dz) > r) continue
+            if (cylAxis === 'z' && Math.sqrt(dx * dx + dy * dy) > r) continue
+            for (const d of axes) if (d !== axis) for (const sign of [-1, 1] as const) {
+              const wall: [number, number, number] = [x, y, z]
+              wall[d] += sign
+              if (wall[d] >= 0 && wall[d] < count[d] && solid[index(wall)]) appendFace(facets, wall, d, sign > 0 ? -1 : 1)
+            }
+          }
         }
-      })
+      }
     }
     const direction: [number, number, number] = [0, 0, 0]
     const position: [number, number, number] = [...center]
@@ -285,7 +466,7 @@ function presetHardware3D(id: EngineeringPreset3D, grid: Grid3D) {
       radiusMm: radius * Math.min(scale[(axis + 1) % 3], scale[(axis + 2) % 3]),
       lengthMm: (end - start) * scale[axis], facets: Float64Array.from(facets) }
   }
-  return { passive: { solid, void: cut }, analyticalFeatures, ring, drill, box, face, pad, bore }
+  return { passive: { solid, void: cut }, analyticalFeatures, featureHits, ring, drill, box, face, pad, bore }
 }
 
 function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
@@ -419,8 +600,68 @@ function engineeringBoundary3D(id: EngineeringPreset3D, grid: Grid3D) {
     }
   }
 
-  return { passive: hardware.passive, analyticalFeatures: hardware.analyticalFeatures, supports: [], supportRegions,
-    loadCases: cases.map((loads, i) => ({ id: `case-${i + 1}`, forces: [], loads })) }
+  return { passive: hardware.passive, analyticalFeatures: hardware.analyticalFeatures, featureHits: hardware.featureHits,
+    supports: [], supportRegions, loadCases: cases.map((loads, i) => ({ id: `case-${i + 1}`, forces: [], loads })) }
+}
+
+type FeatureProfile3D = { complete: boolean; flags: boolean[] }
+
+function bearingHasLoadedSide(target: BoreTarget3D, vector: Vector3D) {
+  const boreAxis = unit3D(target.axis)
+  const direction = unit3D(vector)
+  for (let i = 0; i < target.facets.length; i += 3) {
+    const radial = unit3D(perpendicular3D(sub3D(xyz3D(target.facets, i), target.center), boreAxis))
+    if (dot3D(radial, direction) > 1e-12) return true
+  }
+  return false
+}
+
+/** Summarize whether a grid preserves a preset's analytical features and boundary regions. */
+function presetFeatureProfile3D(id: Preset3D, grid: Grid3D): FeatureProfile3D | undefined {
+  if (id === 'cantilever3d' || id === 'archBridge3d') return undefined
+  if (id === 'lBracket3d') return { complete: grid.nely >= 2, flags: [grid.nely >= 2] }
+  if (id === 'boltBracket3d') {
+    if (grid.nely < 3 || grid.nelz < 3) return { complete: false, flags: new Array<boolean>(10).fill(false) }
+    const [hx, hy, hz] = cellSize(grid)
+    const flags: boolean[] = [true]
+    let hasPad = false
+    for (const { y: cy, z: cz, ry: radius, depth } of boltBracketBores3D(grid)) {
+      const boss: AnalyticalFeature3D = { kind: 'cylinder', role: 'solid', axis: 'x',
+        center: [depth / 2, cy, cz], radius: radius * 2, halfLength: depth / 2 }
+      const bore: AnalyticalFeature3D = { kind: 'cylinder', role: 'void', axis: 'x',
+        center: [depth * 0.45, cy, cz], radius, halfLength: depth * 0.55 }
+      let boreHit = false, bossHit = false
+      const y0 = Math.max(0, Math.floor((cy - 2 * radius) / hy - 1))
+      const y1 = Math.min(grid.nely - 1, Math.ceil((cy + 2 * radius) / hy + 1))
+      const z0 = Math.max(0, Math.floor((cz - 2 * radius) / hz - 1))
+      const z1 = Math.min(grid.nelz - 1, Math.ceil((cz + 2 * radius) / hz + 1))
+      for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) for (let x = 0; x < grid.nelx && (x + 0.5) * hx <= depth; x++) {
+        const px = (x + 0.5) * hx, py = (y + 0.5) * hy, pz = (z + 0.5) * hz
+        if (analyticalFeatureDistance(bore, px, py, pz) <= 0) boreHit = true
+        else if (analyticalFeatureDistance(boss, px, py, pz) <= 0) {
+          bossHit = true
+          if (x === 0) hasPad = true
+        }
+      }
+      flags.push(boreHit, bossHit)
+    }
+    flags.push(hasPad)
+    return { complete: flags.every(Boolean), flags }
+  }
+  const { passive, featureHits, supportRegions, loadCases } = engineeringBoundary3D(id, grid)
+  const flags: boolean[] = featureHits.map(hits => hits > 0)
+  for (const { target } of supportRegions) {
+    flags.push(target.kind === 'point' || (target.facets.length > 0 && (target.kind !== 'face' || target.areaMm2 > 0)))
+  }
+  for (const loadCase of loadCases) for (const load of loadCase.loads ?? []) {
+    if (load.kind === 'gravity' || load.target.kind === 'point') { flags.push(true); continue }
+    const hasFacets = load.target.facets.length > 0 && (load.target.kind !== 'face' || load.target.areaMm2 > 0)
+    flags.push(hasFacets && (load.kind !== 'bearing' || load.target.kind !== 'bore' || bearingHasLoadedSide(load.target, load.vector)))
+  }
+  let solids = 0
+  for (let i = 0; i < passive.solid.length; i++) solids += passive.solid[i]
+  flags.push(solids <= elementCount(grid) * engineeringPresets[id].defaultVolFrac + 1e-9)
+  return { complete: flags.every(Boolean), flags }
 }
 
 export function makePreset3D(
@@ -429,12 +670,19 @@ export function makePreset3D(
   },
   material: Material = materials.steel, elementType: ElementType3D = 'hex8',
 ): SimpProblem3D {
-  const settings = { grid, params, material, elementType, ...(elementType === 'adaptiveTet4' && { adaptive: presetAdaptiveOptions3D(id, grid) }) }
-  if (isEngineeringPreset3D(id)) return { ...settings, ...engineeringBoundary3D(id, grid) }
   const { nelx: nx, nely: ny, nelz: nz } = grid
+  const cells = elementCount(grid)
+  if (![nx, ny, nz].every(n => Number.isSafeInteger(n) && n >= 1) || !Number.isSafeInteger(cells) || cells > 1_000_000) {
+    throw new RangeError('Invalid preset grid dimensions')
+  }
+  const settings = { grid, params, material, elementType, ...(elementType === 'adaptiveTet4' && { adaptive: presetAdaptiveOptions3D(id, grid) }) }
+  if (isEngineeringPreset3D(id)) {
+    const { featureHits: _hits, ...boundary } = engineeringBoundary3D(id, grid)
+    return { ...settings, ...boundary }
+  }
   const supports: Support3D[] = []
   const forces: Force3D[] = []
-  const solid = new Uint8Array(elementCount(grid))
+  const solid = new Uint8Array(cells)
   const voidMask = new Uint8Array(solid.length)
   const analyticalFeatures: AnalyticalFeature3D[] = []
   const fix = (x: number, y: number, z: number, fixX = true) =>

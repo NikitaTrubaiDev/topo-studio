@@ -3,7 +3,7 @@
 import { generateAdaptiveMesh3D, transferAdaptiveDensity3D } from '../solver3d/adaptiveMesh3d'
 import { preflightAdaptiveSolver3D } from '../solver3d/unstructuredTet4'
 import { continueSimp3D, Simp3D, validateProblem3D } from '../solver3d/simp3d'
-import { SequencedSimp3D } from '../solver3d/sequencing3d'
+import { createSequencedSimp3D, SequencedSimp3D } from '../solver3d/sequencing3d'
 import { initialLevelSet3D, LevelSet3D, levelSetRampIterations3D, type LevelSetSettings3D } from '../solver3d/levelSet3d'
 import { boundaryMaterialTargets3D, effectiveBrickMasks3D } from '../solver3d/loads3d'
 import { overhangStatus3D } from '../solver3d/overhang3d'
@@ -15,6 +15,8 @@ import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from 
 const scope = self as unknown as DedicatedWorkerGlobalScope
 let problem: SimpProblem3D | undefined
 let solver: Simp3D | SequencedSimp3D | LevelSet3D | undefined
+/** Fine-grid solver a sequenced preview built; Start reuses it when the coarse stage falls back. */
+let previewFine: Simp3D | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let running = false
 let finished = false
@@ -44,6 +46,7 @@ function reset() {
   previewNeedsProjection = false
   levelSetSettings = undefined
   solver = undefined
+  previewFine = undefined
   problem = undefined
   finished = false
   latest = undefined
@@ -109,8 +112,9 @@ function preview(requestId: number, next: SimpProblem3D, engine?: SolverEngine3D
           issue: error instanceof ProblemError3D ? error.code : 'workerError' }
       }
     } else if (params.overhang !== undefined || passive?.solid?.some(Boolean) || boundaryMaterialTargets3D(next).length) {
-      const fine = new Simp3D(next)
-      if (!params.sequencing) solver = fine
+      const fine = new Simp3D(params.sequencing ? { ...next, params: { ...params, sequencing: undefined } } : next)
+      if (params.sequencing) previewFine = fine
+      else solver = fine
       const density = fine.initialDensity()
       event = { type: 'preview', requestId, density, passive: fine.passiveMasks,
         ...(params.overhang && { overhang: overhangStatus3D(grid, density, params.overhang, 0.5, fine.passiveMasks) }) }
@@ -173,6 +177,7 @@ function restore({ requestId, frame, solver: saved, mesh, runStress, phi }: Extr
 
   solver?.setBackend()
   solver = next
+  previewFine = undefined
   problem = next.problem
   verificationDensity = frame.density.slice()
   latest = target.mesh ? { iteration: frame.iteration, density: verificationDensity, vonMises: frame.vonMises.slice() } : undefined
@@ -182,8 +187,13 @@ function restore({ requestId, frame, solver: saved, mesh, runStress, phi }: Extr
 }
 
 function ensureSolver() {
-  if (!solver && problem) solver = problem.params.sequencing ? new SequencedSimp3D(problem, backend)
-    : new Simp3D(problem, undefined, undefined, backend)
+  if (!solver && problem) {
+    // A coarse stage that cannot carry the fine boundary falls back to a plain fine-grid run.
+    solver = problem.params.sequencing ? createSequencedSimp3D(problem, backend, previewFine)
+      : new Simp3D(problem, undefined, undefined, backend)
+    previewFine = undefined
+    problem = solver.problem
+  }
   return solver
 }
 

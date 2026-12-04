@@ -7,10 +7,53 @@ export type ModelSize3D = Pick<Grid3D, 'widthMm' | 'heightMm' | 'depthMm'>
 export type GridTier3D = readonly [number, number, number]
 export type MaskMode3D = 'inside' | 'outside'
 
+const coarseSequencingMinElements3D = 90_000
+const coarseSequencingMinCells3D = 8
+
+export function isSequencingGrid3D(counts: readonly number[]) {
+  return counts[0] * counts[1] * counts[2] >= coarseSequencingMinElements3D
+    && counts.every(n => n % 2 === 0 && n >= coarseSequencingMinCells3D)
+}
+
+function pitchAspect(spans: readonly number[], counts: readonly number[]) {
+  const pitch = spans.map((span, axis) => span / counts[axis])
+  return Math.max(...pitch) / Math.min(...pitch)
+}
+
+/** Baseline (multiple = 1) proportional selector. CAD import always uses this grid. */
 export function proportionalGrid3D(size: ModelSize3D, tier: GridTier3D, adaptive = false) {
   const { widthMm, heightMm, depthMm } = size
   const counts = proportionalCounts([widthMm, heightMm, depthMm], tier[0] * tier[1] * tier[2], maxCellAspectRatio3D, adaptive ? 2 : 1)
   if (counts) return { ...size, nelx: counts[0], nely: counts[1], nelz: counts[2] }
+}
+
+/** Preset-only multigrid-preferring selector; never used by CAD import (see voxelizePrepared3D). */
+export function proportionalGridCandidates3D(size: ModelSize3D, tier: GridTier3D, adaptive = false, preferSequencing = false) {
+  const spans = [size.widthMm, size.heightMm, size.depthMm]
+  const budget = tier[0] * tier[1] * tier[2]
+  const base = proportionalCounts(spans, budget, maxCellAspectRatio3D, adaptive ? 2 : 1)
+  if (!base) return undefined
+  const toGrid = (counts: readonly number[]): Grid3D => ({ ...size, nelx: counts[0], nely: counts[1], nelz: counts[2] })
+  const baseGrid = toGrid(base)
+  if (adaptive) return { base: baseGrid, candidates: [baseGrid] }
+  // Prefer 8 -> 4 -> 2 multiples for nested Galerkin multigrid and 2:1 sequencing;
+  // keep >= 75% of the baseline bricks and <= 1.6x its pitch aspect (matches natural tiers).
+  const minCells = 0.75 * base[0] * base[1] * base[2]
+  const maxAspect = 1.6 * pitchAspect(spans, base)
+  const accepted: number[][] = []
+  const same = (a: readonly number[], b: readonly number[]) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2]
+  for (const multiple of [8, 4, 2]) {
+    const candidate = proportionalCounts(spans, budget, maxCellAspectRatio3D, multiple)
+    if (candidate && candidate[0] * candidate[1] * candidate[2] >= minCells && pitchAspect(spans, candidate) <= maxAspect
+      && !accepted.some(seen => same(seen, candidate))) {
+      accepted.push(candidate)
+    }
+  }
+  const ordered = preferSequencing
+    ? [...accepted.filter(isSequencingGrid3D), ...accepted.filter(candidate => !isSequencingGrid3D(candidate))]
+    : accepted
+  if (!ordered.some(seen => same(seen, base))) ordered.push(base)
+  return { base: baseGrid, candidates: ordered.map(toGrid) }
 }
 
 /** Weld coincident CAD face and STL facet vertices, then check closed edge connectivity. */
@@ -173,6 +216,8 @@ export function voxelize3D(mesh: Surface3D, tier: GridTier3D, adaptive = false,
 export function voxelizePrepared3D(mesh: Surface3D, tier: GridTier3D, adaptive: boolean,
   mask?: { mesh: Surface3D; mode: MaskMode3D }) {
   const { origin, spans: [widthMm, heightMm, depthMm] } = bounds3D(mesh.vertices)
+  // Imports keep the baseline grid: a multigrid-aligned grid can erase thin ribs/gaps, so it
+  // needs a topology-preserving check first (follow-up phase, together with CAD sequencing).
   const grid = proportionalGrid3D({ widthMm, heightMm, depthMm }, tier, adaptive)
   if (!grid) throw new GridBudgetError('No proportional grid fits the selected quality')
   const inside = insideMask(mesh, grid, origin)

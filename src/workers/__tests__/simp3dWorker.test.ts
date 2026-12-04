@@ -1,9 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { decodeValue, encodeValue } from '../../project/codec3d'
-import { defaultParams3D, makePreset3D, presetGrid3D } from '../../solver3d/presets3d'
+import { materials } from '../../solver/presets'
+import { defaultParams3D, makePreset3D, presetCoarseSequencingGrid3D, presetGrid3D, presetSymmetry3D, presetVolumeFraction3D,
+  resolvePresetGrid3D, skeletalFilterRadius3D, skeletalParams3D, type Preset3D } from '../../solver3d/presets3d'
 import { SurfacePicking3D, stockSurface3D } from '../../solver3d/surfacePicking3d'
 import { Simp3D } from '../../solver3d/simp3d'
-import { nodeIndex3D, type SimpProblem3D } from '../../solver3d/types3d'
+import { elementCount, nodeIndex3D, squareFootprint3D, type Grid3D, type SimpParams3D, type SimpProblem3D, type Snapshot3D } from '../../solver3d/types3d'
 import type { WorkerCommand3D, WorkerEvent3D } from '../protocol3d'
 
 async function restoreHarness(engine: 'js' | 'wasm' = 'js', steps = 1) {
@@ -622,3 +624,65 @@ it('rejects a continuation on the coarse sequencing stage or while running and k
   expect(events.slice(continued).some(event => event.type === 'paused')).toBe(false)
   expect(events.at(-1)).toMatchObject({ type: 'frame', snapshot: { iteration: 8, stage: 'fine', done: true } })
 })
+
+/** The skeletal (3D Implicit / FEM Skeletal Bionic) problem the workbench builds for a structured preset grid. */
+function skeletalPresetProblem(preset: Preset3D, grid: Grid3D, sequencing = presetCoarseSequencingGrid3D(preset, grid)) {
+  const symmetry = presetSymmetry3D(preset, true)
+  const params: SimpParams3D = { ...defaultParams3D, ...skeletalParams3D, volFrac: presetVolumeFraction3D(preset, true),
+    symmetry: symmetry === 'xzDiag' && !squareFootprint3D(grid) ? 'xz' : symmetry, rmin: skeletalFilterRadius3D(grid),
+    ...(sequencing && { sequencing }) }
+  return makePreset3D(preset, grid, params, materials.steel)
+}
+
+it.each([
+  // Resized Ultra presets that failed on Start with attachment3dError: the resolver now picks non-sequencing grids.
+  ['suspensionUpright', { widthMm: 120, heightMm: 60, depthMm: 120 }, 'resolved', [56, 24, 56], undefined],
+  ['droneFrame', { widthMm: 1000, heightMm: 100, depthMm: 80 }, 'resolved', [248, 25, 20], undefined],
+  // The previously selected grids, whose 2:1 coarse stage loses an attachment: Start falls back to the fine grid.
+  ['suspensionUpright', { widthMm: 120, heightMm: 60, depthMm: 120 }, 'previous', [58, 28, 58], [29, 14, 29]],
+  ['droneFrame', { widthMm: 1000, heightMm: 100, depthMm: 80 }, 'previous', [248, 24, 16], [124, 12, 8]],
+  // A resized preset whose coarse stage stays valid still sequences.
+  ['aeroBracket', { widthMm: 1000, heightMm: 100, depthMm: 80 }, 'resolved', [280, 24, 24], [140, 12, 12]],
+] as const)('previews and starts a resized Ultra Skeletal Bionic %s %o on the %s grid without an error', async (preset, size, mode, counts, coarseGrid) => {
+  vi.useFakeTimers()
+  const events: WorkerEvent3D[] = []
+  const scope = {
+    onmessage: undefined as ((event: { data: WorkerCommand3D }) => void) | undefined,
+    postMessage(event: WorkerEvent3D, transfer: ArrayBuffer[]) { events.push(structuredClone(event, { transfer })) },
+  }
+  vi.stubGlobal('self', scope)
+  await import('../simp3dWorker')
+  // The worker's own module instance: a stub iteration (a multi-case Ultra solve takes minutes in JS) still
+  // goes through the worker's sequencing wrapper, which tags coarse-stage frames with their stage and grid.
+  const workerSimp = (await import('../../solver3d/simp3d')).Simp3D
+  const step = vi.spyOn(workerSimp.prototype, 'step').mockImplementation(function (this: InstanceType<typeof workerSimp>) {
+    const elements = elementCount(this.problem.grid)
+    return { iteration: 1, density: new Float64Array(elements).fill(0.5), vonMises: new Float64Array(0), displacements: [],
+      compliance: 1, volFrac: 0.5, change: 1, maxVonMises: 0, p95VonMises: 0, metrics: {} as Snapshot3D['metrics'], done: false }
+  })
+  const resolved = resolvePresetGrid3D(preset, 3, false, size).grid
+  const grid = mode === 'resolved' ? resolved : { ...size, nelx: counts[0], nely: counts[1], nelz: counts[2] }
+  expect([grid.nelx, grid.nely, grid.nelz]).toEqual(counts)
+  const problem = skeletalPresetProblem(preset, grid, mode === 'resolved' ? undefined : { coarseGrid: [...coarseGrid!], iterations: 40 })
+  expect(problem.params.sequencing?.coarseGrid).toEqual(coarseGrid && [...coarseGrid])
+  const send = (data: WorkerCommand3D) => scope.onmessage!({ data })
+  send({ type: 'preview', problem, requestId: 120 })
+  expect(events.at(-1)).toMatchObject({ type: 'preview', requestId: 120 })
+  expect(events.at(-1)).not.toHaveProperty('issue')
+  send({ type: 'start' })
+  vi.advanceTimersToNextTimer()
+  send({ type: 'pause' })
+  expect(events.filter(event => event.type === 'error')).toEqual([])
+  expect(step).toHaveBeenCalledTimes(1)
+  const frame = events.filter(event => event.type === 'frame').at(-1)
+  if (frame?.type !== 'frame') throw new Error('Missing frame')
+  if (mode === 'resolved' && coarseGrid) {
+    // Sequenced: the first frame runs on the coarse stage.
+    expect(frame.snapshot).toMatchObject({ stage: 'coarse', grid: { nelx: coarseGrid[0], nely: coarseGrid[1], nelz: coarseGrid[2] } })
+  } else {
+    // Not sequenced (or fallen back): a plain fine-grid frame without a stage tag.
+    expect(frame.snapshot.stage).toBeUndefined()
+    expect(frame.snapshot.density).toHaveLength(elementCount(grid))
+  }
+  send({ type: 'reset' })
+}, 120_000)

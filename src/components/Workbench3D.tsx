@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { openAutosave3D } from '../project/autosave3d'
-import { parseProject3D, ProjectError3D, serializeProject3D, type Project3D, type Solved3D } from '../project/project3d'
+import { parseProject3D, ProjectError3D, projectGrid3D, serializeProject3D, type Project3D, type Solved3D } from '../project/project3d'
 import { buildProject3D, projectSlug3D } from '../project/workbenchProject3d'
 import type { WorkbenchProps } from '../App'
 import { useTranslation } from '../i18n'
@@ -512,6 +512,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const nextFeature = useRef(1)
   const nextKeepIn = useRef(1)
   const [size, setSize] = useState<ModelSize3D>(() => presetSize3D(preset))
+  const [presetGridOverride, setPresetGridOverride] = useState<Pick<Grid3D, 'nelx' | 'nely' | 'nelz'>>()
   const [imported, setImported] = useState<ImportResult3D>()
   const [importUnit, setImportUnit] = useState<ImportLengthUnit>('mm')
   const [maskMode, setMaskMode] = useState<MaskMode3D>('outside')
@@ -583,7 +584,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   }>()
   const [lastPreview, setLastPreview] = useState<{ problem: SimpProblem3D; preview: Preview3D }>()
   const fitted = useMemo(() => resolvePresetGrid3D(preset, resolution, isAdaptive, size), [preset, isAdaptive, resolution, size])
-  const grid = imported?.grid ?? fitted.grid
+  const presetGrid = useMemo(() => presetGridOverride ? { ...size, ...presetGridOverride } : fitted.grid, [presetGridOverride, size, fitted.grid])
+  const grid = imported?.grid ?? presetGrid
+  const presetImpossible = !presetGridOverride && fitted.impossible
   const adaptive = useMemo(() => adaptiveOverride ?? (imported ? defaultAdaptiveOptions3D : presetAdaptiveOptions3D(preset, grid)),
     [adaptiveOverride, imported, preset, grid])
   // The 8-way diagonal symmetry needs a square X-Z footprint; fall back to the 4-way mirror when the grid stops being square.
@@ -617,7 +620,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     let next = params
     if (skeletal && !rminManual) next = { ...next, rmin: skeletalFilterRadius3D(grid) }
     if (skeletal && !imported && !isAdaptive) {
-      const sequencing = presetCoarseSequencingGrid3D(preset, grid)
+      const sequencing = presetCoarseSequencingGrid3D(preset, grid, undefined, next.maxIter)
       if (sequencing) next = { ...next, sequencing }
     }
     if (branchingOn && branchingAllowed) {
@@ -1139,9 +1142,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setHistory(current => current && boundaryHistory3D(remapBoundary3D(current.present, grid, nextGrid, voidMask)))
   }
 
-  function remeshPreset(nextSize: ModelSize3D, nextResolution: number, nextType: ElementType3D) {
+  function remeshPreset(nextSize: ModelSize3D, nextResolution: number, nextType: ElementType3D, resolvedGrid?: Grid3D) {
     if (!history) return
-    const nextGrid = resolvePresetGrid3D(preset, nextResolution, nextType === 'adaptiveTet4', nextSize).grid
+    const nextGrid = resolvedGrid ?? resolvePresetGrid3D(preset, nextResolution, nextType === 'adaptiveTet4', nextSize).grid
     const nextPreset = makePreset3D(preset, nextGrid, params, materials[material], nextType)
     remeshBoundary(nextGrid, brickMasks3D(nextPreset).voidMask)
   }
@@ -1159,6 +1162,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       setAdaptive(undefined)
     }
     setImported(undefined)
+    setPresetGridOverride(undefined)
     clearRun()
     // Engineering presets ship 3-6 load cases; the next user case continues after them (never a duplicate id).
     resetBoundaryHistory(presetLoadCaseCount3D(next))
@@ -1209,6 +1213,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           remeshBoundary(result.grid, result.passiveVoid)
         }
         if (result.mask) setMaskMode(result.mask.mode)
+        setPresetGridOverride(undefined)
         setImported(result)
         setResolution(level)
         setElementType(nextElement)
@@ -1226,7 +1231,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
 
   function changeResolution(value: number) {
     if (imported) requestImport(imported.source, imported.mask, value, elementType)
-    else { clearRun(); remeshPreset(size, value, elementType); setResolution(value) }
+    else { clearRun(); setPresetGridOverride(undefined); remeshPreset(size, value, elementType); setResolution(value) }
   }
 
   function changeSize(key: Dimension, value: number) {
@@ -1235,8 +1240,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     const nextGrid = resolvePresetGrid3D(preset, resolution, isAdaptive, next).grid
     if (design.supportRegions?.length || design.loadCases.some(load => load.loads?.length)
       || nextGrid.nelx !== grid.nelx || nextGrid.nely !== grid.nely || nextGrid.nelz !== grid.nelz) {
-      remeshPreset(next, resolution, elementType)
+      remeshPreset(next, resolution, elementType, nextGrid)
     }
+    setPresetGridOverride(undefined)
     setSize(next)
   }
   function changeMaterial(value: MaterialId) { clearRun(); setMaterial(value) }
@@ -1347,12 +1353,12 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
   const canContinueStress = !!frame && (state === 'paused' || state === 'complete') && frame.stage !== 'coarse' && stressLimitAllowed
     && !pendingPreview && !verifying && !restoring && !loadingProject && !solverBlocked && !issue && !!worker.current
   const stressPending = !!(heldStress || continuedStress) && runStressMPa !== selectedStressMPa
-  const canRun = !solverBlocked && !importing && (!!imported || !fitted.impossible) && !pendingPreview && !waitingForEngine && !issue && !verifying && !restoring && !loadingProject
+  const canRun = !solverBlocked && !importing && (!!imported || !presetImpossible) && !pendingPreview && !waitingForEngine && !issue && !verifying && !restoring && !loadingProject
     && (state === 'ready' || state === 'paused')
   const forceMagnitudeError = t('forceMagnitude3dError')
     .replace('{min}', significant(minForceMagnitude3D)).replace('{max}', number(maxForceMagnitude3D))
   const displayedIssue = issue ?? error?.issue
-  const issueText = !imported && fitted.impossible ? t('cadGridBudget') : displayedIssue === 'forceMagnitude3dError' ? forceMagnitudeError
+  const issueText = !imported && presetImpossible ? t('cadGridBudget') : displayedIssue === 'forceMagnitude3dError' ? forceMagnitudeError
     : displayedIssue && t(displayedIssue).replace('{limit}', number(maxCellAspectRatio3D))
   const symmetryNote = preset === 'lBracket3d' ? 'lBracketSymmetry3d' : preset === 'aeroBracket' ? 'aeroBracketSymmetry3d' : undefined
   const meshElements = isAdaptive ? meshStats?.elements : elementCount(grid, elementType)
@@ -1385,13 +1391,20 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
       gravity: draft.load === 'gravity', place: placeBoundary, remove: removeBoundaryFeature, erase },
   }), [tool, chooseBoundaryTool, draft.force, draft.load, activeCase.id, selection, getPicker, radiusMm, highlighted, hoveredLoad, hoveredKeepIn,
     placeBoundary, removeBoundaryFeature, erase])
-  const studioGrid = useMemo(() => presetStudioGrid3D(preset, size), [preset, size])
+  const studioGrid = useMemo(() => {
+    if (!ImplicitSetup && resolution !== studioTier3D) return presetGrid
+    return resolution === studioTier3D && !isAdaptive ? presetGrid : presetStudioGrid3D(preset, size)
+  }, [ImplicitSetup, resolution, isAdaptive, presetGrid, preset, size])
+  const resolutionTierGrids = useMemo(() => ImplicitSetup || imported ? undefined
+    : qualityLabels3D.map((_, i) => i === resolution ? grid : resolvePresetGrid3D(preset, i, isAdaptive, size).grid),
+  [ImplicitSetup, imported, preset, isAdaptive, size, resolution, grid])
   const studio = useMemo(() => studioMemoryGate3D(studioGrid, elementType), [studioGrid, elementType])
   // A preset, size or element-type change can push an already selected Studio tier over the memory budget:
   // step back to Ultra so an over-budget run can never start.
   useEffect(() => {
     if (resolution !== studioTier3D || studio.allowed || imported) return
     clearRun()
+    setPresetGridOverride(undefined)
     remeshPreset(size, studioTier3D - 1, elementType)
     setResolution(studioTier3D - 1)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1462,7 +1475,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     const solver = await captureSolver()
     return buildProject3D({
       mode: projectMode, title: imported?.source.name ?? preset,
-      model: imported ? { kind: 'cad', ...imported } : { kind: 'preset', preset, size },
+      model: imported ? { kind: 'cad', ...imported } : { kind: 'preset', preset, size, grid: { nelx: grid.nelx, nely: grid.nely, nelz: grid.nelz } },
       mesh: { elementType, resolution, adaptive: adaptiveOverride },
       material, params,
       controls: { rminManual, branching: { enabled: branchingOn, strength: branchingStrength },
@@ -1489,11 +1502,16 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
     setProjectNotice('projectLoaded3d')
     const { model, mesh, controls, implicit, view, boundary, solved } = project
     if (model.kind === 'preset') {
+      const restoredGrid = projectGrid3D(project)
+      const resolved = resolvePresetGrid3D(model.preset, mesh.resolution, mesh.elementType === 'adaptiveTet4', model.size).grid
+      const same = restoredGrid.nelx === resolved.nelx && restoredGrid.nely === resolved.nely && restoredGrid.nelz === resolved.nelz
       setImported(undefined)
       setPreset(model.preset)
       setSize(model.size)
+      setPresetGridOverride(same ? undefined : { nelx: restoredGrid.nelx, nely: restoredGrid.nely, nelz: restoredGrid.nelz })
     } else {
       const { kind: _kind, origin, ...cad } = model
+      setPresetGridOverride(undefined)
       setImported({ ...cad, passiveVoid: cad.passiveVoid.slice(), origin: [...origin] })
       setMaskMode(cad.mask?.mode ?? 'outside')
     }
@@ -1777,6 +1795,7 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
               }
               clearRun()
               if (isAdaptive !== (next === 'adaptiveTet4')) {
+                setPresetGridOverride(undefined)
                 remeshPreset(size, 0, next)
                 setResolution(0)
                 setMode('auto')
@@ -1789,8 +1808,9 @@ export default function Workbench3D({ active, header, solverBlocked, onSolverBus
           <LabeledControl id="resolution-3d" name={t('resolution')} tip={isAdaptive ? 'hint3dAdaptiveResolution' : 'hint3dResolution'}>
             <select id="resolution-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
               {(isAdaptive ? adaptiveResolutions3D : resolutions3D).map((value, i) => {
-                const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, isAdaptive, size).grid
-                const divisions = imported ? value : isAdaptive ? [nelx / 2, nely / 2, nelz / 2] : [nelx, nely, nelz]
+                const tierGrid = resolutionTierGrids?.[i]
+                const divisions = imported || !tierGrid ? value
+                  : isAdaptive ? [tierGrid.nelx / 2, tierGrid.nely / 2, tierGrid.nelz / 2] : [tierGrid.nelx, tierGrid.nely, tierGrid.nelz]
                 return <option key={i} value={i}>{t(qualityLabels3D[i])} · {divisions.join(' × ')}</option>
               })}
             </select>

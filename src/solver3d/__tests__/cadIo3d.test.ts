@@ -7,10 +7,10 @@ import { exportStl } from '../../solver/export'
 import { fromMillimeters, lengthUnits, toMillimeters } from '../../solver/lengthUnits'
 import { export3mf3D, exportObj3D, isWatertight } from '../export3d'
 import { importModel3D, parseObj3D, parseStep3D, parseStl3D } from '../import3d'
-import { adaptiveResolutions3D, resolutions3D } from '../presets3d'
+import { adaptiveResolutions3D, resolutions3D, studioResolutions3D } from '../presets3d'
 import type { Surface3D } from '../surface3d'
-import { cellSize, elementCount, elementIndex, type Grid3D } from '../types3d'
-import { GridBudgetError, prepareMesh3D, proportionalGrid3D, voxelize3D } from '../voxelize3d'
+import { cellSize, elementCount, elementIndex, maxCellAspectRatio3D, type Grid3D } from '../types3d'
+import { GridBudgetError, prepareMesh3D, proportionalGrid3D, proportionalGridCandidates3D, voxelize3D } from '../voxelize3d'
 
 const ring = (points: Point2[], hole = false): ContourLoop => ({ points, hole, parent: hole ? 0 : -1 })
 const square: Point2[] = [[0, 0], [8, 0], [8, 8], [0, 8]]
@@ -216,6 +216,181 @@ it.each([[1000, 100, 80], [1200, 100, 80], [5000, 500, 400]])('fits %i × %i × 
       expect(grid.nelx).toBeGreaterThan(grid.nely)
     }
   }
+})
+
+const presetGrid = (size: Parameters<typeof proportionalGridCandidates3D>[0], tier: Parameters<typeof proportionalGridCandidates3D>[1], adaptive = false) =>
+  proportionalGridCandidates3D(size, tier, adaptive)?.candidates[0]
+
+it('prefers multigrid-friendly multiples for preset proportional 3D grids', () => {
+  const structuredTiers = [...resolutions3D, studioResolutions3D.generic] as const
+  for (const [widthMm, heightMm, depthMm] of [[120, 60, 120], [1000, 100, 80], [200, 200, 5], [300, 300, 300]] as const) {
+    let previous = 0
+    for (const [index, tier] of structuredTiers.entries()) {
+      const grid = presetGrid({ widthMm, heightMm, depthMm }, tier)!
+      const counts = [grid.nelx, grid.nely, grid.nelz]
+      const pitch = cellSize(grid)
+      expect(elementCount(grid)).toBeLessThanOrEqual(tier[0] * tier[1] * tier[2])
+      expect(Math.max(...pitch) / Math.min(...pitch)).toBeLessThanOrEqual(maxCellAspectRatio3D)
+      expect(elementCount(grid)).toBeGreaterThan(previous)
+      previous = elementCount(grid)
+      if (index >= 3) {
+        const expectedMultiple = depthMm === 5 && index === 3 ? 4 : 8
+        for (const n of counts) expect(n % expectedMultiple).toBe(0)
+      }
+    }
+    for (const tier of adaptiveResolutions3D) {
+      const grid = presetGrid({ widthMm, heightMm, depthMm }, tier, true)
+      if (!grid) continue
+      for (const n of [grid.nelx, grid.nely, grid.nelz]) expect(n % 2).toBe(0)
+    }
+  }
+  const sheet = presetGrid({ widthMm: 200, heightMm: 200, depthMm: 2 }, resolutions3D[0])!
+  expect(sheet.nelz).toBe(1)
+  expect(elementCount(sheet)).toBeLessThanOrEqual(resolutions3D[0][0] * resolutions3D[0][1] * resolutions3D[0][2])
+})
+
+type Box3D = readonly [number, number, number, number, number, number]
+
+/** Closed mesh from solid boxes plus enclosed pockets (inverted boxes nested in a solid box). */
+function boxesMesh(solids: readonly Box3D[], pockets: readonly Box3D[] = []): Surface3D {
+  const vertices: number[] = [], triangles: number[] = []
+  for (const [index, [x0, y0, z0, x1, y1, z1]] of [...solids, ...pockets].entries()) {
+    const invert = index >= solids.length, offset = vertices.length / 3
+    vertices.push(x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1)
+    for (const [a, b, c] of [
+      [0, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+      [2, 3, 7], [2, 7, 6], [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ]) triangles.push(...(invert ? [a, c, b] : [a, b, c]).map(i => i + offset))
+  }
+  return { vertices: Float64Array.from(vertices), triangles: Uint32Array.from(triangles) }
+}
+
+function hollowBox(width: number, height: number, depth: number, wall: number | readonly number[]) {
+  const [xNeg, yNeg, zNeg, xPos, yPos, zPos] = typeof wall === 'number' ? Array(6).fill(wall) : wall
+  return {
+    solids: [[0, 0, 0, width, height, depth]] as Box3D[],
+    pockets: [[xNeg, yNeg, zNeg, width - xPos, height - yPos, depth - zPos]] as Box3D[],
+  }
+}
+
+const inBox = ([x0, y0, z0, x1, y1, z1]: Box3D, x: number, y: number, z: number) =>
+  x > x0 && x < x1 && y > y0 && y < y1 && z > z0 && z < z1
+
+/** Grid counts produced by the pre-Phase-18.5 (HEAD d2974ba) CAD selector, keyed by tier then model size. */
+const headCadGrids: Record<string, Record<string, readonly [number, number, number]>> = {
+  '32x16x16': { '120x60x120': [25, 13, 25], '1000x100x80': [102, 10, 8] },
+  '48x24x16': { '120x60x120': [33, 16, 33], '1000x100x80': [131, 13, 10] },
+}
+
+/** Independent reference: the fixed HEAD grid sampled at cell centres (meshes start at the origin).
+ * Centres lying exactly on a face plane are ambiguous for ray parity and marked 2 (not compared). */
+function referenceVoxels(solids: readonly Box3D[], pockets: readonly Box3D[], voxelTier: readonly [number, number, number],
+  keepOut?: Box3D) {
+  const max = [0, 1, 2].map(axis => Math.max(...solids.map(box => box[axis + 3])))
+  const [nelx, nely, nelz] = headCadGrids[voxelTier.join('x')][max.join('x')]
+  const grid: Grid3D = { widthMm: max[0], heightMm: max[1], depthMm: max[2], nelx, nely, nelz }
+  const [hx, hy, hz] = cellSize(grid)
+  const passiveVoid = new Uint8Array(elementCount(grid))
+  for (let z = 0; z < grid.nelz; z++) for (let y = 0; y < grid.nely; y++) for (let x = 0; x < grid.nelx; x++) {
+    const [px, py, pz] = [(x + 0.5) * hx, (y + 0.5) * hy, (z + 0.5) * hz]
+    const solid = solids.some(box => inBox(box, px, py, pz)) && !pockets.some(box => inBox(box, px, py, pz))
+      && !(keepOut && inBox(keepOut, px, py, pz))
+    const tie = [...solids, ...pockets, ...(keepOut ? [keepOut] : [])]
+      .some(box => box.some((face, k) => Math.abs([px, py, pz][k % 3] - face) < 1e-9))
+    passiveVoid[elementIndex(grid, x, y, z)] = tie ? 2 : Number(!solid)
+  }
+  return { grid, passiveVoid }
+}
+
+const solidCount = (passiveVoid: ArrayLike<number>) => Array.from(passiveVoid).reduce((sum, empty) => sum + (1 - empty), 0)
+
+describe('CAD import keeps the baseline (multiple = 1) proportional grid', () => {
+  it('resolves 2.45 mm shell walls in every unit, as before Phase 18.5', () => {
+    const thin = hollowBox(120, 60, 120, 2.45)
+    const thinBox = boxesMesh(thin.solids, thin.pockets)
+    const scale = { mm: 1, m: 1000, in: 25.4 } as const
+    for (const unit of ['mm', 'm', 'in'] as const) {
+      const lines = ['solid thin']
+      for (let i = 0; i < thinBox.triangles.length; i += 3) {
+        lines.push('facet normal 0 0 0', 'outer loop')
+        for (let k = 0; k < 3; k++) {
+          const start = 3 * thinBox.triangles[i + k]
+          lines.push('vertex ' + Array.from(thinBox.vertices.slice(start, start + 3), v => v / scale[unit]).join(' '))
+        }
+        lines.push('endloop', 'endfacet')
+      }
+      const stl = new TextEncoder().encode([...lines, 'endsolid thin'].join('\n')).buffer
+      const result = voxelize3D(parseStl3D(stl, unit), resolutions3D[0])
+      expect([result.grid.nelx, result.grid.nely, result.grid.nelz], unit).toEqual([25, 13, 25])
+      expect(solidCount(result.passiveVoid), unit).toBe(2306)
+    }
+  })
+
+  it.each([
+    ['asymmetric 2.45/3 mm', [2.45, 2.45, 2.45, 3, 3, 3]],
+    ['single 2.45 mm wall', [2.45, 3, 3, 3, 3, 3]],
+    ['uniform 3 mm', [3, 3, 3, 3, 3, 3]],
+  ] as const)('keeps all six walls of a %s shell on 25×13×25', (_name, wall) => {
+    const shell = hollowBox(120, 60, 120, wall)
+    const result = voxelize3D(boxesMesh(shell.solids, shell.pockets), resolutions3D[0])
+    expect([result.grid.nelx, result.grid.nely, result.grid.nelz]).toEqual([25, 13, 25])
+    expect(solidCount(result.passiveVoid)).toBe(2306)
+    for (const [x, y, z] of [[1, 30, 60], [119, 30, 60], [60, 1, 60], [60, 59, 60], [60, 30, 1], [60, 30, 119]] as const) {
+      expect(keepAt(result, x, y, z)).toBe(true)
+    }
+    expect(keepAt(result, 60, 30, 60)).toBe(false)
+  })
+
+  it('keeps a 1.1 mm interior rib between two enclosed pockets at Fast', () => {
+    const pockets: Box3D[] = [[18, 9, 19, 49.8, 51, 101], [50.9, 9, 19, 100, 51, 101]]
+    const result = voxelize3D(boxesMesh([[0, 0, 0, 120, 60, 120]], pockets), resolutions3D[0])
+    expect([result.grid.nelx, result.grid.nely, result.grid.nelz]).toEqual([25, 13, 25])
+    const rib = (y: number, z: number) => keepAt(result, 50.4, y, z)
+    for (const [y, z] of [[12, 24], [30, 60], [48, 96]] as const) expect(rib(y, z)).toBe(true)
+    expect(keepAt(result, 30, 30, 60)).toBe(false)
+    expect(keepAt(result, 75, 30, 60)).toBe(false)
+  })
+
+  it('keeps the 1.1 mm void plane between two separate boxes and a keep-out slab at Fast', () => {
+    const twoBoxes = voxelize3D(boxesMesh([[0, 0, 0, 49.8, 60, 120], [50.9, 0, 0, 120, 60, 120]]), resolutions3D[0])
+    const block = boxesMesh([[0, 0, 0, 120, 60, 120]])
+    const keepOut = voxelize3D(block, resolutions3D[0], false,
+      { mesh: boxesMesh([[49.8, -1, -1, 50.9, 61, 121]]), mode: 'outside' })
+    for (const result of [twoBoxes, keepOut]) {
+      const { grid, passiveVoid } = result
+      expect([grid.nelx, grid.nely, grid.nelz]).toEqual([25, 13, 25])
+      const plane = Math.floor(50.4 / cellSize(grid)[0])
+      for (let z = 0; z < grid.nelz; z++) for (let y = 0; y < grid.nely; y++) {
+        expect(passiveVoid[elementIndex(grid, plane, y, z)]).toBe(1)
+      }
+      expect(solidCount(passiveVoid)).toBe(24 * 13 * 25)
+    }
+  })
+
+  it('matches the fixed HEAD grid and cell-centre mask exactly', () => {
+    const shell = hollowBox(120, 60, 120, 2.45)
+    const asym = hollowBox(120, 60, 120, [2.45, 2.45, 2.45, 3, 3, 3])
+    const cases: [string, Box3D[], Box3D[], Box3D?][] = [
+      ['solid block', [[0, 0, 0, 120, 60, 120]], []],
+      ['thin shell', shell.solids, shell.pockets],
+      ['asymmetric shell', asym.solids, asym.pockets],
+      ['ribbed pockets', [[0, 0, 0, 120, 60, 120]], [[18, 9, 19, 49.8, 51, 101], [50.9, 9, 19, 100, 51, 101]]],
+      ['two boxes', [[0, 0, 0, 49.8, 60, 120], [50.9, 0, 0, 120, 60, 120]], []],
+      ['keep-out slab', [[0, 0, 0, 120, 60, 120]], [], [49.8, -1, -1, 50.9, 61, 121]],
+      ['long beam', [[0, 0, 0, 1000, 100, 80]], [[10, 10, 10, 990, 90, 70]]],
+    ]
+    for (const voxelTier of [resolutions3D[0], resolutions3D[1]]) {
+      for (const [name, solids, pockets, keepOut] of cases) {
+        const result = voxelize3D(boxesMesh(solids, pockets), voxelTier, false,
+          keepOut && { mesh: boxesMesh([keepOut]), mode: 'outside' })
+        const expected = referenceVoxels(solids, pockets, voxelTier, keepOut)
+        expect(result.grid, name).toEqual(expected.grid)
+        expect(Array.from(result.passiveVoid, (v, i) => expected.passiveVoid[i] === 2 ? 2 : v), name)
+          .toEqual(Array.from(expected.passiveVoid))
+        expect(expected.passiveVoid.filter(v => v === 2).length, name).toBeLessThan(0.05 * expected.passiveVoid.length)
+      }
+    }
+  })
 })
 
 it('round-trips mm, cm and m at the real-world dimension bounds', () => {

@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import type { WorkbenchProps } from '../App'
 import { fromMillimeters, toMillimeters } from '../solver/lengthUnits'
 import { useTranslation } from '../i18n'
@@ -42,7 +43,16 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
   const studioNumbers = { need: number(Math.round(studio.needMb)), budget: number(Math.round(studio.budgetMb)), ram: number(studio.ramGb) }
   const fill3d = (message: string) => message.replace('{need}', studioNumbers.need).replace('{budget}', studioNumbers.budget)
     .replace('{ram}', studioNumbers.ram)
-  const size = [grid.widthMm, grid.heightMm, grid.depthMm]
+  const { widthMm, heightMm, depthMm, nelx, nely, nelz } = grid
+  const tierDivisions = useMemo(() => {
+    if (importedName) return resolutions3D
+    const size = { widthMm, heightMm, depthMm }
+    return qualityLabels3D.map((_, i) => {
+      const resolved = i === resolution ? { nelx, nely, nelz } : resolvePresetGrid3D(preset, i, false, size).grid
+      return [resolved.nelx, resolved.nely, resolved.nelz] as const
+    })
+  }, [importedName, preset, resolution, widthMm, heightMm, depthMm, nelx, nely, nelz])
+  const size = [widthMm, heightMm, depthMm]
   const metrics = frame?.metrics
   const estimate = fill === undefined ? undefined : fill * size[0] * size[1] * size[2] * materials[material].densityKgM3 / 1e6
   const mass = organic && !infill ? metrics?.mass ?? estimate : estimate
@@ -72,11 +82,9 @@ function ImplicitSetup3D({ preset, selectPreset, grid, material, changeMaterial,
       {importControls}
       <LabeledControl id="implicit-quality-3d" name={t('implicitQuality3d')} tip="hint3dImplicitQuality">
         <select id="implicit-quality-3d" value={resolution} disabled={importing} onChange={event => changeResolution(Number(event.target.value))}>
-          {qualityLabels3D.map((label, i) => {
-            const { nelx, nely, nelz } = resolvePresetGrid3D(preset, i, false, grid).grid
-            const divisions = importedName ? resolutions3D[i] : [nelx, nely, nelz]
-            return <option key={label} value={i}>{t(label)} {divisions.join('×')}</option>
-          })}
+          {qualityLabels3D.map((label, i) => (
+            <option key={label} value={i}>{t(label)} {tierDivisions[i].join('×')}</option>
+          ))}
           {!importedName && <option value={studioTier3D} disabled={!studio.allowed}>
             {t('implicitStudio3d')} {[studioGrid.nelx, studioGrid.nely, studioGrid.nelz].join('×')}
           </option>}
