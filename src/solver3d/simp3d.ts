@@ -16,6 +16,8 @@ import { assembleBoundaryRhs3D, compileBoundaryRegions3D, effectiveBrickMasks3D,
 import type { Stiffness3D } from './stiffness3d'
 import { fixedDofs3D, Pcg3D } from './pcg3d'
 import type { SolverEngine3D, WasmBackend3D, WasmSolver3D } from './wasmBackend'
+import type { ParallelSession3D } from './parallel3d'
+import { mirrorDisplacement3D, mirroredLoadCases3D, mirrorElements3D, symmetricField3D, type MirroredCase3D } from './loadSymmetry3d'
 import {
   buildDirections3D, cellSize, elementCount, maxCellAspectRatio3D, nodeCount, nodeIndex3D, nodePosition, ProblemError3D, foldsXZDiagonal3D, symmetries3D,
   type SimpParams3D, type SimpProblem3D, type Snapshot3D, type StressConstraintParams3D, type StressConstraintStatus3D,
@@ -184,11 +186,30 @@ export function validateProblem3D(problem: SimpProblem3D) {
     brickMasks: { solid, void: voidMask } }
 }
 
+/** Helper-thread sessions of analyses that were collected without `setBackend()`. */
+const sessionCleanup = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry<ParallelSession3D>(session => session.dispose()) : undefined
+
+export type AnalysisOptions3D = {
+  /** Solve load cases concurrently on the backend's helper pool when one is attached. */
+  parallel?: boolean
+  /** Map mirror-image load cases from their solved twin instead of solving them (see loadSymmetry3d). */
+  mirrorLoadCases?: boolean
+}
+
 /** Same-grid engineering analysis. The PCG work vectors and displacements remain warm between calls. */
 export class Analysis3D {
   private pcg?: Pcg3D<Stiffness3D | UnstructuredStiffness3D>
   private wasm?: WasmSolver3D
   private backend?: WasmBackend3D
+  private session?: ParallelSession3D
+  /** Load case whose force occupies each session slot (-1: none). */
+  private sessionForces?: Int32Array
+  /** Mirror pairing of the load cases; null when the problem has none. */
+  private mirrorPlan?: (MirroredCase3D | undefined)[] | null
+  /** Sensitivities of solved cases that mirrored cases map, kept across the sequential loop. */
+  private readonly sourceGradients = new Map<number, Float64Array>()
+  private mirrorScratch?: Float64Array
   private readonly mesh
   /** Element degrees of freedom: 24 for Hex8, 12 for Tet4. */
   readonly width: number
@@ -217,7 +238,7 @@ export class Analysis3D {
 
   constructor(readonly problem: SimpProblem3D, private readonly fixed: Uint8Array, readonly forces: Float64Array[],
     backend?: WasmBackend3D, private readonly directions?: DirectionalConstraints3D, readonly gravity?: GravityIntegration3D,
-    passiveVoid?: Uint8Array) {
+    passiveVoid?: Uint8Array, private readonly options: AnalysisOptions3D = {}) {
     const size = cellSize(problem.grid)
     const { elementType = 'hex8' } = problem
     const mesh = elementType === 'adaptiveTet4' ? problem.mesh ?? generateAdaptiveMesh3D(problem) : undefined
@@ -271,8 +292,83 @@ export class Analysis3D {
     this.wasm = undefined
     this.dofMap = this.templateMap = undefined
     this.backend = backend
+    this.releaseSession()
     previous?.dispose()
     if (backend) this.pcg = undefined
+  }
+
+  private releaseSession() {
+    const session = this.session
+    if (!session) return
+    this.session = undefined
+    sessionCleanup?.unregister(this)
+    session.dispose()
+  }
+
+  /**
+   * Start this solve's load cases on helper threads, before the caller prepares its own
+   * operator. Undefined when no pool, budget or second load case is available.
+   */
+  private dispatch(wasm: WasmSolver3D, density: Float64Array, penal: number, tolerance: number, jobs: number[]) {
+    if (!this.options.parallel || jobs.length < 2) return undefined
+    try {
+      return this.startSession(wasm, density, penal, tolerance, jobs)
+    } catch {
+      // For example an exhausted shared-memory allocation: stay sequential on this backend.
+      this.releaseSession()
+      return undefined
+    }
+  }
+
+  private startSession(wasm: WasmSolver3D, density: Float64Array, penal: number, tolerance: number, jobs: number[]) {
+    if (this.session && !this.session.usable) this.releaseSession()
+    let session = this.session
+    if (!session) {
+      const pool = this.backend?.pool
+      if (!pool?.size || !wasm.plan) return undefined
+      // Owned bytes plus allocator and page-growth slack of a helper instance.
+      session = pool.session(wasm.plan, this.forces.length, jobs.length, 1.25 * wasm.stats.bytes + 2 ** 22)
+      if (!session) return undefined
+      this.session = session
+      this.sessionForces = new Int32Array(this.forces.length).fill(-1)
+      sessionCleanup?.register(this, session, this)
+    }
+    const slots = this.sessionForces!
+    session.density.set(density)
+    const fixed = this.hardFixed ?? this.fixed
+    jobs.forEach((c, job) => {
+      if (this.gravity) {
+        const force = session.force(job)
+        force.set(this.forces[c])
+        this.gravity.addForce(c, force, density)
+        for (let d = 0; d < force.length; d++) if (fixed[d]) force[d] = 0
+      } else if (slots[job] !== c) {
+        session.force(job).set(this.forces[c])
+        slots[job] = c
+      }
+      session.displacement(job).set(this.displacements[c])
+    })
+    const { E0, Emin } = this.problem.material
+    session.dispatch(jobs.length, E0, Emin, penal, tolerance)
+    return session
+  }
+
+  /** Mirrored cases of this density: a pairing applies only while the density is exactly invariant. */
+  private activeMirrors(density: Float64Array) {
+    const { elementType = 'hex8', grid } = this.problem
+    if (!this.options.mirrorLoadCases || !this.backend?.mirrorLoadCases || this.gravity || this.mesh || elementType !== 'hex8') return undefined
+    if (this.mirrorPlan === undefined) {
+      this.mirrorPlan = mirroredLoadCases3D(grid, this.matrices[0], this.fixed, this.passiveVoid, this.forces) ?? null
+    }
+    if (!this.mirrorPlan) return undefined
+    const checked = new Map<MirroredCase3D['symmetry'], boolean>()
+    const active = this.mirrorPlan.map(mirror => {
+      if (!mirror) return undefined
+      let symmetric = checked.get(mirror.symmetry)
+      if (symmetric === undefined) checked.set(mirror.symmetry, symmetric = symmetricField3D(mirror.symmetry, density))
+      return symmetric ? mirror : undefined
+    })
+    return active.some(Boolean) ? active : undefined
   }
 
   solve(density: Float64Array, penal: number, tolerance: number, display = true) {
@@ -284,8 +380,11 @@ export class Analysis3D {
         const wasm = this.wasm ??= mesh && geometry
           ? this.backend.adaptive(fixed, mesh.tetrahedra, geometry.templateIndex, matrices, this.passiveVoid, adaptiveTransfer3D(mesh))
           : this.backend.structured(grid, fixed, elementType, matrices, material.nu, this.passiveVoid)
+        const mirrors = this.activeMirrors(density)
+        const jobs = this.forces.flatMap((_, c) => mirrors?.[c] ? [] : [c])
+        const parallel = this.dispatch(wasm, density, penal, tolerance, jobs)
         wasm.prepare(density, material, penal)
-        const result = this.analyze(density, penal, tolerance, wasm)
+        const result = this.analyze(density, penal, tolerance, wasm, undefined, parallel && { session: parallel, jobs }, mirrors)
         if (display) this.calculateStress()
         return result
       } catch {
@@ -427,7 +526,8 @@ export class Analysis3D {
   }
 
   private analyze(density: Float64Array, penal: number, tolerance: number, wasm?: WasmSolver3D,
-    pcg?: Pcg3D<Stiffness3D | UnstructuredStiffness3D>) {
+    pcg?: Pcg3D<Stiffness3D | UnstructuredStiffness3D>, parallel?: { session: ParallelSession3D; jobs: number[] },
+    mirrors?: (MirroredCase3D | undefined)[]) {
     const { gradient, displacementNodes, matrices, width } = this
     const { E0, Emin } = this.problem.material
     const dofs = pcg?.dofs, fixed = this.hardFixed ?? this.fixed
@@ -440,16 +540,34 @@ export class Analysis3D {
         for (let j = 0; j < corners; j++) displacementNodes[nodes ? nodes[e * corners + j] : dofs![offset + 3 * j] / 3] = 1
       }
     }
+    // Concurrent solves finish first. A failed run is repeated sequentially below: nothing
+    // caller-visible changed, so the repetition matches the sequential path bit for bit.
+    const solved = wasm && parallel?.session.complete(wasm, tolerance) ? parallel.session : undefined
+    const job = parallel ? new Map(parallel.jobs.map((c, j) => [c, j])) : undefined
+    // Solved cases that a mirrored case maps (sequential loop: their sensitivities must outlive the next solve).
+    const sources = new Set(mirrors?.flatMap(mirror => mirror ? [mirror.source] : []))
+    const results: ReturnType<WasmSolver3D['solve']>[] = []
     let compliance = 0, maxDeflection = 0, relativeResidual = 0, iterations = 0
     gradient.fill(0)
     for (let c = 0; c < this.forces.length; c++) {
       const force = this.workingForce ?? this.forces[c], u = this.displacements[c]
-      if (this.gravity) {
+      const mirror = mirrors?.[c]
+      if (this.gravity && !solved) {
         force.set(this.forces[c])
         this.gravity.addForce(c, force, density)
         for (let d = 0; d < force.length; d++) if (fixed[d]) force[d] = 0
       }
-      const wasmResult = wasm?.solve(force, u, tolerance)
+      let partial: Float64Array | undefined
+      if (mirror) {
+        mirrorDisplacement3D(mirror, this.displacements, u)
+        const source = solved ? solved.gradient(job!.get(mirror.source)!) : this.sourceGradients.get(mirror.source)!
+        partial = mirrorElements3D(mirror.symmetry, source, this.mirrorScratch ??= new Float64Array(gradient.length))
+      } else if (solved) {
+        u.set(solved.displacement(job!.get(c)!))
+        partial = solved.gradient(job!.get(c)!)
+      }
+      const wasmResult = mirror ? results[mirror.source] : solved ? solved.result(job!.get(c)!) : wasm?.solve(force, u, tolerance)
+      if (wasmResult) results[c] = wasmResult
       const result = wasmResult ?? pcg!.solve(force, u, tolerance)
       if (!result.converged) throw new ProblemError3D('solve3dError', result.relativeResidual)
       relativeResidual = Math.max(relativeResidual, result.relativeResidual)
@@ -472,7 +590,12 @@ export class Analysis3D {
         gradient[e] -= penal * (E0 - Emin) * density[e] ** (penal - 1) * Math.max(0, energy)
       }
       if (wasm) {
-        const partial = wasm.gradient
+        partial ??= wasm.gradient
+        if (!solved && sources.has(c)) {
+          const kept = this.sourceGradients.get(c) ?? new Float64Array(partial.length)
+          this.sourceGradients.set(c, kept)
+          kept.set(partial)
+        }
         for (let e = 0; e < gradient.length; e++) gradient[e] += partial[e]
       }
       this.gravity?.addGradient(c, gradient, u)
@@ -1085,10 +1208,11 @@ export class Simp3D {
   /** Orbit representative of every element (the element itself without symmetry). */
   get orbitRepresentatives() { return this.setup.representatives.slice() }
 
-  private createAnalysis() {
+  private createAnalysis(parallel = false) {
     return new Analysis3D(this.problem, this.setup.fixed, this.setup.forces, this.backend,
       this.setup.directions, this.setup.gravity,
-      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined)
+      this.adaptiveContinuation && 'voidEliminable' in this.setup && this.setup.voidEliminable ? this.setup.brickMasks.void : undefined,
+      { parallel, mirrorLoadCases: parallel })
   }
 
   /** Trial projection for the volume corrections. Keep the analysis-point
@@ -1273,7 +1397,7 @@ export class Simp3D {
       this.mma?.reset()
     }
     const volume = this.density(this.design, this.physical)
-    const analysis = this.analysis ??= this.createAnalysis()
+    const analysis = this.analysis ??= this.createAnalysis(true)
     const stress = this.stress
     if (stress) this.activateStress(stress, analysis)
     const penalStart = params.penalStart ?? params.penal

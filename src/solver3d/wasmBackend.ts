@@ -3,10 +3,11 @@ import { h8Stiffness } from './elementH8'
 import { tetCorners } from './elementT4'
 import type { AdaptiveTransfer3D } from './adaptiveCoarse3d'
 import { cellSize, type ElementType3D, type Grid3D, type SimpProblem3D } from './types3d'
+import type { SolverPool3D } from './parallel3d'
 
 export type SolverEngine3D = 'wasm' | 'js'
 
-interface SolverExports {
+export interface SolverExports {
   memory: WebAssembly.Memory
   wasm_simd_enabled(): number
   wasm_alloc(bytes: number): number
@@ -136,90 +137,141 @@ export async function loadWasmBackend3D(engine: SolverEngine3D = 'wasm') {
     const module = await (compilation ??= compile())
     const instance = await WebAssembly.instantiate(module)
     const abi = instance.exports as unknown as SolverExports
-    if (abi.wasm_simd_enabled() === 1) return new WasmBackend3D(abi)
+    if (abi.wasm_simd_enabled() === 1) return new WasmBackend3D(abi, module)
   } catch {
     compilation = undefined
   }
   return undefined
 }
 
+/** Every input of one WASM solver construction in ABI layout. A helper thread
+ * that replays it on its own instance builds a bit-identical solver. */
+export type WasmSolverPlan3D = {
+  count: number
+  dofs: number
+  width: number
+  perBrick: number
+  fixed: Uint8Array
+  /** Per-element passive void mask (already expanded for structured Tet4). */
+  passive?: Uint8Array
+} & ({
+  kind: 'structured'
+  dims: [number, number, number]
+  ke: Float64Array
+  corners?: Uint8Array
+  coarseKe: Float64Array
+  levels: number
+} | {
+  kind: 'adaptive'
+  nodes: Uint32Array
+  templates: Int32Array
+  packed: Float64Array
+  templateCount: number
+  transfer?: AdaptiveTransfer3D
+})
+
+function expandPassive(mask: Uint8Array, count: number, perBrick: number) {
+  if (perBrick > 1 && mask.length === count / perBrick) {
+    const expanded = new Uint8Array(count)
+    for (let e = 0; e < mask.length; e++) expanded.fill(mask[e], e * perBrick, (e + 1) * perBrick)
+    mask = expanded
+  }
+  requireLength(mask, count)
+  return mask
+}
+
+export function structuredPlan3D(grid: Grid3D, fixed: Uint8Array, elementType: ElementType3D, matrices: readonly Float64Array[],
+  nu: number, passiveVoid?: Uint8Array): WasmSolverPlan3D {
+  const { nelx, nely, nelz } = grid
+  if (elementType !== 'hex8' && elementType !== 'tet4') throw new RangeError('Expected a structured element type')
+  const tet = elementType === 'tet4'
+  const width = tet ? 12 : 24
+  const count = checkedProduct(nelx, nely, nelz, tet ? 5 : 1)
+  if (count === 0) throw new RangeError('Empty WASM grid')
+  const nodeCount = checkedProduct(nelx + 1, nely + 1, nelz + 1)
+  checkedProduct(nodeCount, 3, 8)
+  checkedProduct(count, width / 3, 4)
+  if (Math.min(nelx, nely, nelz) >= 4) {
+    checkedProduct(nodeCount, tet ? 10 : 14, 9, 4)
+  }
+  requireLength(fixed, nodeCount * 3)
+  if (passiveVoid && passiveVoid.length !== count) requireLength(passiveVoid, count / (tet ? 5 : 1))
+  requireLength(matrices, tet ? 10 : 1)
+  for (const matrix of matrices) requireLength(matrix, width * width)
+  const ke = new Float64Array(matrices.length * width * width)
+  matrices.forEach((matrix, i) => ke.set(matrix, i * width * width))
+  const coarse = []
+  let dims = [nelx, nely, nelz]
+  while (Math.min(...dims) >= 4) {
+    dims = dims.map(n => Math.floor(n / 2))
+    coarse.push(h8Stiffness(1, nu, ...cellSize({ ...grid, nelx: dims[0], nely: dims[1], nelz: dims[2] })))
+  }
+  const coarseKe = new Float64Array(576 * coarse.length)
+  coarse.forEach((matrix, i) => coarseKe.set(matrix, 576 * i))
+  const perBrick = tet ? 5 : 1
+  return { kind: 'structured', dims: [nelx, nely, nelz], fixed, ke, coarseKe, levels: coarse.length,
+    ...(tet && { corners: Uint8Array.from(tetCorners.flat(2)) }), count, dofs: fixed.length, width, perBrick,
+    ...(passiveVoid && { passive: expandPassive(passiveVoid, count, perBrick) }) }
+}
+
+export function adaptivePlan3D(fixed: Uint8Array, nodes: Uint32Array, templates: Int32Array, matrices: readonly Float64Array[],
+  passiveVoid?: Uint8Array, transfer?: AdaptiveTransfer3D): WasmSolverPlan3D {
+  const nodeCount = fixed.length / 3
+  if (!Number.isInteger(nodeCount) || !nodeCount || !templates.length || !matrices.length) {
+    throw new RangeError('Invalid adaptive WASM mesh dimensions')
+  }
+  checkedProduct(fixed.length, 8)
+  checkedProduct(templates.length, 4, 4)
+  checkedProduct(templates.length * 12 + nodeCount, 9, 8)
+  checkedProduct(matrices.length, 16, 9, 8)
+  requireLength(nodes, templates.length * 4)
+  if (nodes.some(node => node >= nodeCount) || templates.some(template => template < 0 || template >= matrices.length)) {
+    throw new RangeError('Adaptive WASM node or template index out of bounds')
+  }
+  for (const matrix of matrices) requireLength(matrix, 144)
+  const packed = new Float64Array(78 * matrices.length)
+  let k = 0
+  for (const matrix of matrices) {
+    for (let i = 0; i < 12; i++) for (let j = i; j < 12; j++) packed[k++] = matrix[12 * i + j]
+  }
+  const count = templates.length
+  return { kind: 'adaptive', fixed, nodes, templates, packed, templateCount: matrices.length, transfer,
+    count, dofs: fixed.length, width: 12, perBrick: 1, ...(passiveVoid && { passive: expandPassive(passiveVoid, count, 1) }) }
+}
+
 export class WasmBackend3D {
-  constructor(readonly abi: SolverExports) {}
+  /** Helper-thread pool for concurrent load cases, attached by `enableParallelSolves3D`. */
+  pool?: SolverPool3D
+  /** Map mirror-image load cases of exactly symmetric problems from their solved twin (Phase 18.6b). */
+  mirrorLoadCases = false
+
+  constructor(readonly abi: SolverExports, readonly module?: WebAssembly.Module) {}
 
   structured(grid: Grid3D, fixed: Uint8Array, elementType: ElementType3D, matrices: readonly Float64Array[], nu: number,
     passiveVoid?: Uint8Array) {
-    const { nelx, nely, nelz } = grid
-    if (elementType !== 'hex8' && elementType !== 'tet4') throw new RangeError('Expected a structured element type')
-    const tet = elementType === 'tet4'
-    const width = tet ? 12 : 24
-    const count = checkedProduct(nelx, nely, nelz, tet ? 5 : 1)
-    if (count === 0) throw new RangeError('Empty WASM grid')
-    const nodeCount = checkedProduct(nelx + 1, nely + 1, nelz + 1)
-    checkedProduct(nodeCount, 3, 8)
-    checkedProduct(count, width / 3, 4)
-    if (Math.min(nelx, nely, nelz) >= 4) {
-      checkedProduct(nodeCount, tet ? 10 : 14, 9, 4)
-    }
-    requireLength(fixed, nodeCount * 3)
-    if (passiveVoid && passiveVoid.length !== count) requireLength(passiveVoid, count / (tet ? 5 : 1))
-    requireLength(matrices, tet ? 10 : 1)
-    for (const matrix of matrices) requireLength(matrix, width * width)
-    const ke = new Float64Array(matrices.length * width * width)
-    matrices.forEach((matrix, i) => ke.set(matrix, i * width * width))
-    const coarse = []
-    let dims = [nelx, nely, nelz]
-    while (Math.min(...dims) >= 4) {
-      dims = dims.map(n => Math.floor(n / 2))
-      coarse.push(h8Stiffness(1, nu, ...cellSize({ ...grid, nelx: dims[0], nely: dims[1], nelz: dims[2] })))
-    }
-    const coarseKe = new Float64Array(576 * coarse.length)
-    coarse.forEach((matrix, i) => coarseKe.set(matrix, 576 * i))
-    const stage = new WasmMemory3D(this.abi)
-    try {
-      const handle = this.abi.solver_structured(nelx, nely, nelz, stage.upload(fixed), stage.upload(ke),
-        tet ? stage.upload(Uint8Array.from(tetCorners.flat(2))) : 0, stage.upload(coarseKe), coarse.length)
-      const solver = new WasmSolver3D(this.abi, handle, count, fixed.length, width, tet ? 5 : 1)
-      try {
-        if (passiveVoid) solver.setPassiveVoid(passiveVoid)
-        return solver
-      } catch (error) {
-        solver.dispose()
-        throw error
-      }
-    } finally {
-      stage.dispose()
-    }
+    return this.create(structuredPlan3D(grid, fixed, elementType, matrices, nu, passiveVoid))
   }
 
   adaptive(fixed: Uint8Array, nodes: Uint32Array, templates: Int32Array, matrices: readonly Float64Array[],
     passiveVoid?: Uint8Array, transfer?: AdaptiveTransfer3D) {
-    const nodeCount = fixed.length / 3
-    if (!Number.isInteger(nodeCount) || !nodeCount || !templates.length || !matrices.length) {
-      throw new RangeError('Invalid adaptive WASM mesh dimensions')
-    }
-    checkedProduct(fixed.length, 8)
-    checkedProduct(templates.length, 4, 4)
-    checkedProduct(templates.length * 12 + nodeCount, 9, 8)
-    checkedProduct(matrices.length, 16, 9, 8)
-    requireLength(nodes, templates.length * 4)
-    if (nodes.some(node => node >= nodeCount) || templates.some(template => template < 0 || template >= matrices.length)) {
-      throw new RangeError('Adaptive WASM node or template index out of bounds')
-    }
-    for (const matrix of matrices) requireLength(matrix, 144)
-    const packed = new Float64Array(78 * matrices.length)
-    let k = 0
-    for (const matrix of matrices) {
-      for (let i = 0; i < 12; i++) for (let j = i; j < 12; j++) packed[k++] = matrix[12 * i + j]
-    }
+    return this.create(adaptivePlan3D(fixed, nodes, templates, matrices, passiveVoid, transfer))
+  }
+
+  /** Build a solver from a plan. `solverHelper3D` replays the same ABI calls on helper threads. */
+  create(plan: WasmSolverPlan3D) {
     const stage = new WasmMemory3D(this.abi)
     try {
-      const handle = this.abi.solver_adaptive(fixed.length, stage.upload(fixed), templates.length,
-        stage.upload(nodes), stage.upload(templates), stage.upload(packed), matrices.length)
-      const solver = new WasmSolver3D(this.abi, handle, templates.length, fixed.length, 12, 1)
+      const handle = plan.kind === 'structured'
+        ? this.abi.solver_structured(...plan.dims, stage.upload(plan.fixed), stage.upload(plan.ke),
+          plan.corners ? stage.upload(plan.corners) : 0, stage.upload(plan.coarseKe), plan.levels)
+        : this.abi.solver_adaptive(plan.fixed.length, stage.upload(plan.fixed), plan.count,
+          stage.upload(plan.nodes), stage.upload(plan.templates), stage.upload(plan.packed), plan.templateCount)
+      const solver = new WasmSolver3D(this.abi, handle, plan.count, plan.dofs, plan.width, plan.perBrick, plan)
       try {
+        const { transfer } = plan.kind === 'adaptive' ? plan : {}
         if (transfer && this.abi.solver_adaptive_coarse(handle, transfer.dofs, stage.upload(transfer.columns),
           stage.upload(transfer.weights)) !== 0) throw new RangeError('WASM solver rejected the adaptive coarse grid')
-        if (passiveVoid) solver.setPassiveVoid(passiveVoid)
+        if (plan.passive) solver.setPassiveVoid(plan.passive)
         return solver
       } catch (error) {
         solver.dispose()
@@ -237,7 +289,9 @@ export class WasmSolver3D {
   private handle: number
 
   constructor(private readonly abi: SolverExports, handle: number, readonly count: number,
-    private readonly dofs: number, readonly width: number, readonly perBrick: number) {
+    private readonly dofs: number, readonly width: number, readonly perBrick: number,
+    /** Construction inputs, replayed by helper threads. */
+    readonly plan?: WasmSolverPlan3D) {
     if (!handle) throw new RangeError('WASM solver rejected its inputs')
     this.handle = handle
     this.memory = new WasmMemory3D(abi)
@@ -261,12 +315,7 @@ export class WasmSolver3D {
 
   /** Accept per-element masks, or per-brick masks for structured Tet4. */
   setPassiveVoid(mask: Uint8Array) {
-    if (this.perBrick > 1 && mask.length === this.count / this.perBrick) {
-      const expanded = new Uint8Array(this.count)
-      for (let e = 0; e < mask.length; e++) expanded.fill(mask[e], e * this.perBrick, (e + 1) * this.perBrick)
-      mask = expanded
-    }
-    requireLength(mask, this.count)
+    mask = expandPassive(mask, this.count, this.perBrick)
     const stage = new WasmMemory3D(this.abi)
     try {
       if (this.abi.solver_passive(this.handle, stage.upload(mask)) !== 0) throw new Error('WASM solver rejected the passive void mask')

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="UTF-8" /><title>Phase 18.6b parallel solver check</title></head>
+  <body>
+    <script type="module">
+      // Drives the real 3D worker (src/workers/simp3dWorker.ts) on the drone frame and records the
+      // compliance of every step. scripts/e2e-phase18_6b.mjs loads this page with and without
+      // cross-origin isolation and requires identical results.
+      import { materials } from '/src/solver/presets.ts'
+      import { defaultParams3D, makePreset3D, presetSize3D, presetSymmetry3D, presetVolumeFraction3D } from '/src/solver3d/presets3d.ts'
+      const params = new URLSearchParams(location.search)
+      const steps = Number(params.get('steps') ?? 6)
+      const [nelx, nely, nelz] = (params.get('grid') ?? '48,16,48').split(',').map(Number)
+      const problem = makePreset3D('droneFrame', { ...presetSize3D('droneFrame'), nelx, nely, nelz },
+        { ...defaultParams3D, volFrac: presetVolumeFraction3D('droneFrame'), symmetry: presetSymmetry3D('droneFrame'), changeTol: 0, maxIter: 60 },
+        materials.steel, 'hex8')
+      const worker = new Worker(new URL('/src/workers/simp3dWorker.ts', location.href), { type: 'module' })
+      const events = []
+      const next = type => new Promise(resolve => {
+        const check = () => { const i = events.findIndex(e => e.type === type || e.type === 'error'); if (i >= 0) resolve(events.splice(i, 1)[0]); else setTimeout(check, 20) }
+        check()
+      })
+      worker.onmessage = ({ data }) => events.push(data)
+      window.__run = async () => {
+        worker.postMessage({ type: 'preview', requestId: 1, problem, engine: 'wasm' })
+        await next('preview')
+        const engine = await next('engine')
+        // Helpers attach in the background after the engine is selected.
+        await new Promise(resolve => setTimeout(resolve, Number(params.get('settle') ?? 1500)))
+        const frames = []
+        for (let i = 0; i < steps; i++) {
+          const start = performance.now()
+          worker.postMessage({ type: 'step' })
+          const frame = await next('frame')
+          if (frame.type === 'error') throw new Error('Worker error: ' + frame.issue)
+          frames.push({ iteration: frame.snapshot.iteration, compliance: frame.snapshot.compliance, volFrac: frame.snapshot.volFrac,
+            change: frame.snapshot.change, ms: performance.now() - start })
+          await next('paused')
+        }
+        return { isolated: self.crossOriginIsolated, engine: engine.engine, frames }
+      }
+      window.__ready = true
+    </script>
+  </body>
+</html>

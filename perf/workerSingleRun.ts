@@ -11,6 +11,7 @@ import {
 import { Simp3D, type Analysis3D } from '../src/solver3d/simp3d'
 import { prolongDesign3D, SequencedSimp3D } from '../src/solver3d/sequencing3d'
 import { loadWasmBackend3D } from '../src/solver3d/wasmBackend'
+import { defaultMirrorLoadCases3D, enableParallelSolves3D } from '../src/solver3d/parallel3d'
 import {
   createImplicitFieldBuilder,
   implicitFieldFactor,
@@ -68,6 +69,8 @@ export interface SingleRunResult {
   cpuLoadPctStart: number
   timestampIso: string
   engine: 'wasm' | 'js'
+  /** Solver threads available to the run (1 = sequential baseline path). */
+  solverThreads?: number
   loadCaseCount: number
   fineGrid: [number, number, number]
   fineElements: number
@@ -216,6 +219,8 @@ export async function runSingleScenario(
   scenarioId: string,
   runIndex: number,
   cpuLoadPctStart: number,
+  threadsArg: string = 'auto',
+  dedupArg?: string,
 ): Promise<SingleRunResult> {
   const spec = SCENARIOS.find(s => s.id === scenarioId)
   if (!spec) throw new Error(`Unknown scenario: ${scenarioId}`)
@@ -243,6 +248,16 @@ export async function runSingleScenario(
   const backend = await loadWasmBackend3D('wasm')
   const wasmInitMs = performance.now() - tWasm0
   if (!backend) throw new Error('Failed to load WASM SIMD backend')
+  // Phase 18.6b: concurrent load cases on helper threads ('1' keeps the sequential baseline path).
+  const requestedThreads = threadsArg === 'auto' ? undefined : Number(threadsArg)
+  if (requestedThreads !== undefined && !(Number.isInteger(requestedThreads) && requestedThreads >= 1)) {
+    throw new Error(`Invalid --threads value: ${threadsArg}`)
+  }
+  const pool = requestedThreads === 1 ? undefined
+    : await enableParallelSolves3D(backend, requestedThreads ? { threads: requestedThreads } : {})
+  const solverThreads = 1 + (pool?.size ?? 0)
+  if (dedupArg !== undefined && dedupArg !== 'on' && dedupArg !== 'off') throw new Error(`Invalid --dedup value: ${dedupArg}`)
+  backend.mirrorLoadCases = dedupArg === undefined ? defaultMirrorLoadCases3D : dedupArg === 'on'
   sampleMemory(peak, backend.abi.memory)
 
   // 2. Preset build (voxelization / analytical hardware / masks / loads)
@@ -334,6 +349,7 @@ export async function runSingleScenario(
     cpuLoadPctStart,
     timestampIso: new Date().toISOString(),
     engine: 'wasm',
+    solverThreads,
     loadCaseCount: problem.loadCases.length,
     fineGrid: [spec.grid.nelx, spec.grid.nely, spec.grid.nelz],
     fineElements: elementCount(spec.grid),

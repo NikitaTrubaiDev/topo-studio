@@ -289,7 +289,7 @@ export class LevelSet3D {
     }
     this.setup = validateProblem3D(problem)
     this.analysis = new Analysis3D(problem, this.setup.fixed, this.setup.forces, backend,
-      this.setup.directions, this.setup.gravity)
+      this.setup.directions, this.setup.gravity, undefined, { parallel: true, mirrorLoadCases: true })
     if (resume && (resume.phi.length !== elementCount(problem.grid) || !resume.phi.every(Number.isFinite) ||
       !Number.isSafeInteger(resume.iteration) || resume.iteration < 0)) throw new ProblemError3D('settings3dError')
     const stock = initialLevelSet3D(problem.grid, this.setup.brickMasks)

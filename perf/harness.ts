@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { defaultMirrorLoadCases3D } from '../src/solver3d/parallel3d'
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -447,20 +448,64 @@ function fmtDur(ms: number): string {
   return `${m}m ${rem.toFixed(0).padStart(2, '0')}s`
 }
 
+type RunMeta = { host: string; cpu: string; cores: number; nodeVersion: string; gitHead: string; generatedAt: string
+  threads?: string; dedup?: string; solverThreads?: Record<string, number> }
+type SavedResults = { meta: RunMeta; scenarios: Record<string, ScenarioAggregate> }
+
+function renderComparison(lines: string[], name: string, before: SavedResults, aggregates: ScenarioAggregate[]) {
+  lines.push(`## 0. Before / After (\`${name}\` → this run)`)
+  lines.push('')
+  lines.push(`Before: \`${before.meta.gitHead}\` (${before.meta.generatedAt}), engine ${before.meta.threads ?? '1 thread'}` +
+    `${before.meta.dedup ? `, dedup ${before.meta.dedup}` : ''}.`)
+  lines.push('')
+  lines.push('| Scenario | Threads | Median Iter before (ms) | after (ms) | Speedup | Loop wall before | after | Speedup | Peak RSS before (MB) | after (MB) | Compliance before | after | Rel. Δ | VolFrac before / after | Steps before / after |')
+  lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|')
+  const row = (label: string, a: ScenarioAggregate, b: ScenarioAggregate, sa: StageSummary, sb: StageSummary | undefined, full: boolean) => {
+    const mb = b.medianSummary, ma = a.medianSummary
+    const rel = (ma.finalCompliance - mb.finalCompliance) / mb.finalCompliance
+    const threads = a.runs[0].solverThreads ?? 1
+    lines.push(`| ${label} | ${threads} | ${fmt(sb?.steadyMedianIterMs, 1)} | ${fmt(sa.steadyMedianIterMs, 1)} | ` +
+      `${sb ? fmt(sb.steadyMedianIterMs / sa.steadyMedianIterMs, 2) + '×' : '—'} | ` +
+      (full ? `${fmtDur(mb.wallTotalMs)} | ${fmtDur(ma.wallTotalMs)} | ${fmt(mb.wallTotalMs / ma.wallTotalMs, 2)}× | ` : '| | | ') +
+      `${fmt(mb.memory.peakRssMB, 0)} | ${fmt(ma.memory.peakRssMB, 0)} | ` +
+      (full ? `${mb.finalCompliance.toExponential(6)} | ${ma.finalCompliance.toExponential(6)} | ${rel.toExponential(2)} | ` +
+        `${fmt(mb.finalVolFrac * 100, 3)}% / ${fmt(ma.finalVolFrac * 100, 3)}% | ${b.runs[0].totalStepsCompleted} / ${a.runs[0].totalStepsCompleted} |`
+        : '| | | | |'))
+  }
+  for (const a of aggregates) {
+    const b = before.scenarios[a.spec.id]
+    if (!b) continue
+    const ma = a.medianSummary, mb = b.medianSummary
+    if (ma.coarse && ma.fine && mb.coarse && mb.fine) {
+      row(`${a.spec.id} [coarse]`, a, b, ma.coarse, mb.coarse, false)
+      row(`${a.spec.id} [fine]`, a, b, ma.fine, mb.fine, false)
+    }
+    row(a.spec.id, a, b, ma.overall, mb.overall, true)
+  }
+  lines.push('')
+  lines.push('"Median Iter" is the steady-state median per scenario (whole run). Speedups are before / after. ' +
+    'Compliance and VolFrac are the final states of the run (20 iterations, or full convergence).')
+  lines.push('')
+}
+
 function renderMarkdown(
-  meta: { host: string; cpu: string; cores: number; nodeVersion: string; gitHead: string; generatedAt: string },
+  meta: RunMeta,
   aggregates: ScenarioAggregate[],
+  compare?: { name: string; results: SavedResults },
 ): string {
   const lines: string[] = []
-  lines.push('# TopoStudio 3D Solver Performance Baseline')
+  lines.push('# TopoStudio 3D Solver Performance')
   lines.push('')
   lines.push(`- **Generated:** ${meta.generatedAt}`)
   lines.push(`- **Git HEAD:** \`${meta.gitHead}\``)
   lines.push(`- **CPU:** ${meta.cpu} (${meta.cores} logical threads)`)
   lines.push(`- **Node:** ${meta.nodeVersion}`)
-  lines.push(`- **Engine:** WASM SIMD128 (single-threaded), exact 3D Implicit (Skeletal Bionic) worker path`)
-  lines.push(`- **Rerun command:** \`node perf/run.mjs\``)
+  const threads = aggregates.map(a => `${a.spec.id}=${a.runs[0].solverThreads ?? 1}`).join(', ')
+  lines.push(`- **Engine:** WASM SIMD128, exact 3D Implicit (Skeletal Bionic) worker path; threads \`${meta.threads ?? 'auto'}\` ` +
+    `(solver threads available: ${threads}); mirrored load cases \`${meta.dedup ?? 'off'}\``)
+  lines.push(`- **Rerun command:** \`node perf/run.mjs --threads=${meta.threads ?? 'auto'} --dedup=${meta.dedup ?? 'off'}\``)
   lines.push('')
+  if (compare) renderComparison(lines, compare.name, compare.results, aggregates)
 
   lines.push('## 1. Scenario Summary (Medians across runs)')
   lines.push('')
@@ -594,7 +639,19 @@ export async function runBenchmarkSuite(options: {
   scenarioFilter?: string[]
   runsOverride?: number
   skipFull?: boolean
+  /** 'auto' (default) or a solver thread count; '1' is the sequential path. */
+  threads?: string
+  /** Mirrored load-case dedup: 'on' or 'off' (default: the product default). */
+  dedup?: string
+  /** Output file stem under perf/results (default 'latest'). */
+  name?: string
+  /** Stem of earlier results for a before/after table (default 'baseline' when present). */
+  compare?: string
 }) {
+  const threads = options.threads ?? 'auto'
+  const dedup = options.dedup ?? (defaultMirrorLoadCases3D ? 'on' : 'off')
+  const name = options.name ?? 'latest'
+  if (!/^[\w.-]+$/.test(name)) throw new Error(`Invalid --name: ${name}`)
   const repoRoot = process.cwd()
   const resultsDir = path.join(repoRoot, 'perf', 'results')
   mkdirSync(resultsDir, { recursive: true })
@@ -640,6 +697,8 @@ export async function runBenchmarkSuite(options: {
             String(cpuLoad),
             '--out',
             tmpOut,
+            `--threads=${threads}`,
+            `--dedup=${dedup}`,
           ],
           { stdio: 'inherit', cwd: repoRoot },
         )
@@ -671,17 +730,26 @@ export async function runBenchmarkSuite(options: {
     nodeVersion: process.version,
     gitHead,
     generatedAt: new Date().toISOString(),
+    threads,
+    dedup,
   }
 
-  const jsonPath = path.join(resultsDir, 'baseline.json')
-  const mdPath = path.join(resultsDir, 'baseline.md')
+  const jsonPath = path.join(resultsDir, `${name}.json`)
+  const mdPath = path.join(resultsDir, `${name}.md`)
   const payload = {
     meta,
     scenarios: Object.fromEntries(aggregates.map(a => [a.spec.id, a])),
   }
+  const compareName = options.compare ?? 'baseline'
+  let compare: { name: string; results: SavedResults } | undefined
+  try {
+    if (compareName !== name) compare = { name: compareName, results: JSON.parse(readFileSync(path.join(resultsDir, `${compareName}.json`), 'utf8')) }
+  } catch {
+    if (options.compare) throw new Error(`Cannot read perf/results/${compareName}.json`)
+  }
 
   writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8')
-  writeFileSync(mdPath, renderMarkdown(meta, aggregates), 'utf8')
+  writeFileSync(mdPath, renderMarkdown(meta, aggregates, compare), 'utf8')
   console.log(`\nWrote ${jsonPath}`)
   console.log(`Wrote ${mdPath}`)
 }

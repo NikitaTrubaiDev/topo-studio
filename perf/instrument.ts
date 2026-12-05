@@ -2,6 +2,7 @@ import { Analysis3D, Simp3D } from '../src/solver3d/simp3d'
 import { SequencedSimp3D } from '../src/solver3d/sequencing3d'
 import { DensityFilter3D } from '../src/solver3d/filter3d'
 import { WasmBackend3D, WasmSolver3D } from '../src/solver3d/wasmBackend'
+import { ParallelSession3D } from '../src/solver3d/parallel3d'
 
 export interface WasmSolverStats {
   mgLevels: number
@@ -23,6 +24,8 @@ export interface IterationTiming {
   solvePerCaseMs: number[]
   pcgItersPerCase: number[]
   residualsPerCase: number[]
+  /** Concurrent runs in this step (0: sequential). */
+  parallelRuns?: number
   sensitivityMs: number
   filterMs: number
   filterForwardMs: number
@@ -70,6 +73,9 @@ interface ActiveStepAccumulator {
   inMatchVolume: boolean
   inSensitivities: boolean
   inAnalysisSolve: boolean
+  /** Inside ParallelSession3D.complete: caller-thread solves are part of the concurrent run. */
+  inParallel: boolean
+  parallelRuns: number
   lastSensTotalMs: number
 }
 
@@ -100,6 +106,8 @@ function emptyAcc(): ActiveStepAccumulator {
     inMatchVolume: false,
     inSensitivities: false,
     inAnalysisSolve: false,
+    inParallel: false,
+    parallelRuns: 0,
     lastSensTotalMs: 0,
   }
 }
@@ -174,9 +182,34 @@ export function installInstrumentation() {
     const t0 = performance.now()
     const res = origWasmSolve.call(this, force, displacements, tolerance, limit)
     const dt = performance.now() - t0
-    if (active && !active.inTransition) {
+    if (active && !active.inTransition && !active.inParallel) {
       active.solveMs += dt
       active.solvePerCaseMs.push(dt)
+      active.pcgItersPerCase.push(res.iterations)
+      active.residualsPerCase.push(res.relativeResidual)
+    }
+    return res
+  }
+
+  // Phase 18.6b: a concurrent run counts as solve time from the caller's claims to the last helper.
+  // Per-case PCG data comes from the reduction, which reads every solved job once.
+  const origComplete = ParallelSession3D.prototype.complete
+  ParallelSession3D.prototype.complete = function (solver, tolerance) {
+    if (!active || active.inTransition) return origComplete.call(this, solver, tolerance)
+    active.inParallel = true
+    const t0 = performance.now()
+    try {
+      return origComplete.call(this, solver, tolerance)
+    } finally {
+      active.inParallel = false
+      active.solveMs += performance.now() - t0
+      active.parallelRuns++
+    }
+  }
+  const origResult = ParallelSession3D.prototype.result
+  ParallelSession3D.prototype.result = function (job) {
+    const res = origResult.call(this, job)
+    if (active && !active.inTransition) {
       active.pcgItersPerCase.push(res.iterations)
       active.residualsPerCase.push(res.relativeResidual)
     }
@@ -417,6 +450,7 @@ export function timedStep(
     solvePerCaseMs: acc.solvePerCaseMs,
     pcgItersPerCase: acc.pcgItersPerCase,
     residualsPerCase: acc.residualsPerCase,
+    parallelRuns: acc.parallelRuns,
     sensitivityMs,
     filterMs: acc.filterMs,
     filterForwardMs: acc.filterForwardMs,

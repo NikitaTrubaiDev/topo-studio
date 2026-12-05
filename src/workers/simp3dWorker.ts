@@ -10,6 +10,7 @@ import { overhangStatus3D } from '../solver3d/overhang3d'
 import { elementCount, ProblemError3D, type SimpProblem3D } from '../solver3d/types3d'
 import { loadWasmBackend3D, type SolverEngine3D, type WasmBackend3D } from '../solver3d/wasmBackend'
 import { verifyDesign3D } from '../solver3d/verify3d'
+import { defaultMirrorLoadCases3D, enableParallelSolves3D } from '../solver3d/parallel3d'
 import type { Preview3D, TimedSnapshot3D, WorkerCommand3D, WorkerEvent3D } from './protocol3d'
 
 const scope = self as unknown as DedicatedWorkerGlobalScope
@@ -59,6 +60,11 @@ async function selectEngine(engine: SolverEngine3D) {
   const request = ++engineRequest
   const next = engine === 'wasm' && !previewNeedsProjection ? backend ?? await loadWasmBackend3D() : undefined
   if (request !== engineRequest) return
+  if (next && next !== backend) {
+    next.mirrorLoadCases = defaultMirrorLoadCases3D
+    // Helper threads attach in the background; until then (or without cross-origin isolation) solves stay sequential.
+    if (typeof WorkerGlobalScope !== 'undefined') void enableParallelSolves3D(next)
+  }
   backend = next
   solver?.setBackend(backend)
   send({ type: 'engine', engine: solver?.engine ?? (backend ? 'wasm' : 'js') })

@@ -17,8 +17,16 @@ function occtWorkerBrowserBuiltins(): Plugin {
   }
 }
 
+// Cross-origin isolation enables SharedArrayBuffer for the parallel 3D solver (Phase 18.6b).
+// All app resources are same-origin, so require-corp blocks nothing.
+const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' }
+
 export default defineConfig({
   base: process.env.GITHUB_ACTIONS ? '/topo-studio/' : '/',
+  // GitHub Pages cannot send headers: that build registers public/coi-sw.js instead.
+  define: { __COI_SERVICE_WORKER__: JSON.stringify(!!process.env.GITHUB_ACTIONS) },
+  server: { headers: isolation },
+  preview: { headers: isolation },
   worker: { format: 'es', plugins: () => [occtWorkerBrowserBuiltins()] },
   plugins: [react(), tailwindcss()],
   // Pre-bundle OCCT on the dev server to avoid reloading the page on the first STEP import.
